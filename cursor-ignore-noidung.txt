@@ -1,0 +1,26 @@
+# Noi dung dan vao file .cursorignore (tao file .cursorignore o thu muc goc project)
+
+# Thu muc can bo qua theo yeu cau de tranh AI doc
+engineer/slot/
+engineer/templates/
+
+__pycache__/
+*.py[cod]
+*.pyo
+venv/
+.venv/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+*.tmp
+*.temp
+*.bak
+*.cache
+node_modules/
+.git/
+*.part
+nssm/
+nssm.exe

@@ -1,0 +1,1016 @@
+﻿from __future__ import annotations
+
+import gc
+import configparser
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from ._deps import (
+    hot_swap_precheck,
+    kill_existing_terminal,
+    mt5,
+    mt5_login_with_timeout,
+    prepare_files,
+    verify_login_session,
+)
+from .env_helpers import _runner_env_storage, _warm_inbox_after_detach
+from .events import _make_error_event, _push_event
+from .heartbeat import _heartbeat_extra_from_job, _heartbeat_loop
+from .lifecycle import (
+    _detach_signal_watcher,
+    _emit_ready_or_prepared,
+    _hold_prepared_session,
+    _perform_soft_detach_cleanup,
+)
+from .mt5_core import _safe_mt5_init_with_retry, _wait_for_broker_connection
+from .slot_health import _mark_slot_unhealthy
+from .strategy import _run_strategy
+
+
+def _read_json_file(path: Path) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as fp:
+        data = json.load(fp)
+    return data if isinstance(data, dict) else {}
+
+
+def _read_text_auto(path: Path) -> str:
+    raw = path.read_bytes()
+    for enc in ("utf-16le", "utf-8", "utf-8-sig", "cp1252"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _load_slot_credentials_from_terminal(terminal_path: str) -> dict[str, Any]:
+    terminal = str(terminal_path or "").strip()
+    if not terminal:
+        return {}
+    slot_dir = Path(terminal).resolve().parent
+    if not slot_dir.is_dir():
+        return {}
+
+    candidates = [
+        slot_dir / "config" / "common.ini",
+        slot_dir / "config" / "config.ini",
+    ]
+    for fp in candidates:
+        if not fp.is_file():
+            continue
+        try:
+            text = _read_text_auto(fp)
+        except Exception:
+            continue
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read_string(text)
+        except Exception:
+            continue
+        if not parser.has_section("Common"):
+            continue
+        common = parser["Common"]
+        login_raw = str(common.get("Login", "") or "").strip()
+        password = str(common.get("Password", "") or "").strip()
+        server = str(common.get("Server", "") or "").strip()
+        try:
+            login = int(login_raw) if login_raw else 0
+        except Exception:
+            login = 0
+        if login > 0 and password and server:
+            return {
+                "account_login": login,
+                "account_password": password,
+                "account_server": server,
+                "_cred_source": fp.name,
+            }
+    return {}
+
+
+def _write_json_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fp:
+        json.dump(data, fp, ensure_ascii=False)
+    os.replace(str(tmp), str(path))
+
+
+def _active_job_path(profile_id: str) -> Path:
+    return _runner_env_storage().active_jobs_dir().resolve() / f"{profile_id}.json"
+
+
+def _update_active_job(profile_id: str, log, **patch: Any) -> None:
+    path = _active_job_path(profile_id)
+    if not path.exists():
+        return
+    my_pid = os.getpid()
+    try:
+        data = _read_json_file(path)
+    except Exception as e:
+        log.debug("[ACTIVE_JOB] read failed profile_id=%s err=%s", profile_id, e)
+        data = {"profile_id": profile_id}
+    recorded_pid = data.get("pid")
+    try:
+        recorded_pid_int = int(recorded_pid) if recorded_pid is not None else 0
+    except Exception:
+        recorded_pid_int = 0
+    if recorded_pid_int > 0 and recorded_pid_int != my_pid:
+        log.debug(
+            "[ACTIVE_JOB] skip foreign owner update profile_id=%s my_pid=%s recorded_pid=%s",
+            profile_id,
+            my_pid,
+            recorded_pid_int,
+        )
+        return
+    if recorded_pid_int <= 0:
+        data["pid"] = my_pid
+    data.update({k: v for k, v in patch.items() if v is not None})
+    try:
+        _write_json_file(path, data)
+    except Exception as e:
+        log.debug("[ACTIVE_JOB] write failed profile_id=%s err=%s", profile_id, e)
+
+
+def _mark_active_job_fatal(
+    profile_id: str,
+    log,
+    *,
+    reason: str,
+    message: str | None = None,
+    block_sec: float | None = None,
+) -> None:
+    if block_sec is None:
+        try:
+            block_sec = max(300.0, float(os.getenv("MT5_FATAL_RECOVERY_BLOCK_SEC", "900") or 900.0))
+        except Exception:
+            block_sec = 900.0
+    try:
+        _update_active_job(
+            profile_id,
+            log,
+            pid=0,
+            spawn_pending=False,
+            watch_mode="fatal_blocked",
+            runtime_state="fatal_login_error",
+            last_failure_reason=str(reason or "").strip() or "fatal_login_error",
+            last_failure_message=str(message or "").strip(),
+            fatal_recovery_block_until=time.time() + float(block_sec),
+        )
+    except Exception as e:
+        log.debug("[ACTIVE_JOB] fatal mark failed profile_id=%s reason=%s err=%s", profile_id, reason, e)
+
+
+def _mark_active_job_terminal(
+    profile_id: str,
+    log,
+    *,
+    reason: str,
+    runtime_state: str = "stopped",
+    message: str | None = None,
+) -> None:
+    try:
+        _update_active_job(
+            profile_id,
+            log,
+            pid=0,
+            spawn_pending=False,
+            watch_mode="",
+            runtime_state=runtime_state,
+            last_failure_reason=str(reason or "").strip() or runtime_state,
+            last_failure_message=str(message or "").strip(),
+        )
+    except Exception as e:
+        log.debug("[ACTIVE_JOB] terminal mark failed profile_id=%s reason=%s err=%s", profile_id, reason, e)
+
+
+def _prepared_start_path(profile_id: str) -> Path:
+    return _runner_env_storage().pending_jobs_dir().resolve() / f"{profile_id}.json"
+
+
+def _consume_prepared_start_job(profile_id: str, slot_id: str, terminal_path: str, log) -> dict[str, Any] | None:
+    path = _prepared_start_path(profile_id)
+    if not path.is_file():
+        return None
+    try:
+        job = _read_json_file(path)
+    except Exception as e:
+        log.warning("[PREPARED] start read failed profile_id=%s err=%s", profile_id, e)
+        try:
+            path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return None
+    if str(job.get("cmd_type") or "").strip().lower() != "start_bot":
+        return None
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    job.update({
+        "profile_id": profile_id,
+        "slot_id": slot_id,
+        "terminal_path": terminal_path,
+        "runtime_attach": "prepared",
+    })
+    return job
+
+
+def _fail_pending_start_job(profile_id: str, reason: str, message: str, log) -> None:
+    path = _prepared_start_path(profile_id)
+    if not path.is_file():
+        return
+    try:
+        pending_job = _read_json_file(path)
+    except Exception as e:
+        log.debug("[PREPARED] pending start read failed profile_id=%s err=%s", profile_id, e)
+        pending_job = {}
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    if str(pending_job.get("cmd_type") or "").strip().lower() == "start_bot":
+        _push_event(_make_error_event(pending_job, reason, message, "start_bot"))
+
+
+def _cleanup_failed_mt5_session(
+    job: dict[str, Any],
+    log,
+    terminal_path: str,
+    slot_dir: str,
+    profile_id: str,
+    slot_id: str,
+    *,
+    reason: str,
+) -> None:
+    try:
+        from worker.mt5_parking import no_parking_session_end_cleanup
+    except ImportError:
+        from runner.app.worker.mt5_parking import no_parking_session_end_cleanup
+
+    log.info(
+        "[TERMINAL_KILL_CLEANUP] begin cmd_id=%s cmd_type=%s profile_id=%s slot_id=%s reason=%s",
+        job.get("cmd_id"),
+        job.get("cmd_type"),
+        profile_id,
+        slot_id,
+        reason,
+    )
+    try:
+        no_parking_session_end_cleanup(
+            log,
+            _runner_env_storage(),
+            terminal_path,
+            slot_dir,
+            profile_id,
+            slot_id,
+            reason=reason,
+        )
+    except Exception as e:
+        log.warning(
+            "[TERMINAL_KILL_CLEANUP] failed cmd_id=%s profile_id=%s slot_id=%s err=%s",
+            job.get("cmd_id"),
+            profile_id,
+            slot_id,
+            e,
+        )
+    else:
+        log.info(
+            "[TERMINAL_KILL_CLEANUP] complete cmd_id=%s profile_id=%s slot_id=%s",
+            job.get("cmd_id"),
+            profile_id,
+            slot_id,
+        )
+
+
+def _verify_prepared_runtime(job: dict[str, Any], log, profile_id: str, slot_id: str) -> bool:
+    login = int(job.get("account_login") or job.get("login") or 0)
+    server = str(job.get("account_server") or job.get("server") or "").strip()
+    ok_v, why_v = verify_login_session(mt5, int(login), server, log, slot_id, profile_id)
+    if not ok_v:
+        _push_event(_make_error_event(job, "mt5_login_failed", why_v, "start_bot"))
+        return False
+    return True
+
+def run_bot(
+    job: dict[str, Any],
+    log,
+    already_initialized: bool = False,
+    startup_watchdog_cancel: threading.Event | None = None,
+    *,
+    prepared_session: bool = False,
+    _recovery_depth: int = 0,
+) -> str | None:
+    cmd_type = str(job.get("cmd_type") or "").strip().lower()
+    prepare_only = cmd_type == "prepare_account"
+
+    terminal_path = str(job.get("terminal_path", "")).strip()
+    login = int(job.get("account_login") or job.get("login") or 0)
+    password = str(job.get("account_password") or job.get("password") or "").strip()
+    server = str(job.get("account_server") or job.get("server") or "").strip()
+    profile_id = str(job.get("profile_id") or "").strip()
+    slot_id = str(job.get("slot_id") or "01")
+    slot_dir = str(Path(terminal_path).parent)
+    config_path = os.path.join(slot_dir, "config", "config.ini")
+    t0 = time.monotonic()
+
+    def _ph(phase: str, result: str = "ok") -> None:
+        log.info(
+            "[RUNTIME] phase=%s result=%s cmd_id=%s profile_id=%s slot_id=%s pid=%s cmd_type=%s elapsed_ms=%s",
+            phase,
+            result,
+            job.get("cmd_id"),
+            profile_id,
+            slot_id,
+            os.getpid(),
+            cmd_type,
+            int((time.monotonic() - t0) * 1000),
+        )
+
+    boot_timeout_sec = float(os.getenv("MT5_BOOT_TIMEOUT_SEC", "45"))
+    boot_wait_sec = min(8.0, max(5.0, float(os.getenv("MT5_INIT_BOOT_WAIT_SEC", "6"))))
+    connect_timeout_sec = float(os.getenv("MT5_CONNECT_TIMEOUT_SEC", "30"))
+    init_retry_count = int(os.getenv("MT5_INIT_RETRY_COUNT", "2"))
+    templates_root = os.getenv("TEMPLATES_ROOT", "")
+
+    log.info(
+        "[MT5_RUNTIME] start cmd_id=%s cmd_type=%s profile_id=%s slot_id=%s telegram_id=%s server=%s path=%s initialized=%s prepared_session=%s",
+        job.get("cmd_id"),
+        cmd_type,
+        profile_id,
+        slot_id,
+        job.get("telegram_id"),
+        server,
+        terminal_path,
+        already_initialized,
+        prepared_session,
+    )
+    _ph("run_bot_enter")
+
+    if not terminal_path:
+        log.error("[MINIAPP_LOGIN] ERROR missing_terminal_path profile_id=%s slot_id=%s", profile_id, slot_id)
+        _push_event(_make_error_event(job, "missing_terminal_path", "missing terminal path", cmd_type))
+        return
+
+    if not login or not password or not server:
+        fallback = _load_slot_credentials_from_terminal(terminal_path)
+        if fallback:
+            login = int(fallback.get("account_login") or login or 0)
+            password = str(fallback.get("account_password") or password or "").strip()
+            server = str(fallback.get("account_server") or server or "").strip()
+            if login and password and server:
+                job["account_login"] = login
+                job["account_password"] = password
+                job["account_server"] = server
+                try:
+                    _update_active_job(
+                        profile_id,
+                        log,
+                        account_login=login,
+                        account_password=password,
+                        account_server=server,
+                    )
+                except Exception:
+                    pass
+                log.info(
+                    "[MINIAPP_LOGIN] credentials backfilled from slot config profile_id=%s slot_id=%s source=%s",
+                    profile_id,
+                    slot_id,
+                    fallback.get("_cred_source") or "config.ini",
+                )
+
+    if not login or not password or not server:
+        log.error("[MINIAPP_LOGIN] ERROR missing_credentials profile_id=%s login=%s server=%s", profile_id, login, server)
+        _mark_active_job_fatal(profile_id, log, reason="missing_credentials", message="missing_credentials")
+        _push_event(_make_error_event(job, "missing_credentials"))
+        return
+
+    if prepare_only:
+        _update_active_job(
+            profile_id,
+            log,
+            runtime_state="preparing",
+            cmd_id=job.get("cmd_id"),
+            cmd_type="prepare_account",
+            requested_cmd_type=job.get("requested_cmd_type") or job.get("_incoming_cmd_type") or "prepare_account",
+            created_at=job.get("created_at"),
+            slot_id=slot_id,
+            terminal_path=terminal_path,
+        )
+
+    max_rec = int(os.getenv("MT5_COLD_RECOVERY_MAX", "1"))
+    if _recovery_depth > max_rec:
+        log.error(
+            "[MT5_RUN] cold_recovery_exhausted slot=%s profile_id=%s cmd_type=%s depth=%s max=%s",
+            slot_id,
+            profile_id,
+            cmd_type,
+            _recovery_depth,
+            max_rec,
+        )
+        _push_event(_make_error_event(job, "cold_recovery_exhausted", str(_recovery_depth)))
+        return
+
+    def _cold_fallback_from_hot(reason: str, detail: str | None = None) -> str | None:
+        log.info(
+            "[COLD_FALLBACK] slot=%s profile_id=%s cmd_type=%s login=%s server=%s reason=%s detail=%s recovery_depth=%s max_rec=%s",
+            slot_id,
+            profile_id,
+            cmd_type,
+            login,
+            server,
+            reason,
+            detail,
+            _recovery_depth,
+            max_rec,
+        )
+        if _recovery_depth >= max_rec:
+            log.error("[COLD_FALLBACK] exhausted slot=%s profile_id=%s reason=%s", slot_id, profile_id, reason)
+            _push_event(_make_error_event(job, reason, detail or reason))
+            _cleanup_failed_mt5_session(
+                job,
+                log,
+                terminal_path,
+                slot_dir,
+                profile_id,
+                slot_id,
+                reason=reason,
+            )
+            return None
+        try:
+            kill_existing_terminal(slot_dir)
+        except Exception as ex:
+            log.warning("[COLD_FALLBACK] kill_failed slot=%s err=%s", slot_id, ex)
+        time.sleep(1.5)
+        return run_bot(
+            job,
+            log,
+            already_initialized=False,
+            startup_watchdog_cancel=startup_watchdog_cancel,
+            prepared_session=False,
+            _recovery_depth=_recovery_depth + 1,
+        )
+
+    if already_initialized:
+        log.info("[HOT_SWAP] profile_id=%s slot_id=%s login=%s (no shutdown/kill terminal)", profile_id, slot_id, login)
+    else:
+        log.info("[COLD_START] profile_id=%s slot_id=%s login=%s", profile_id, slot_id, login)
+
+    if cmd_type == "start_bot":
+        if already_initialized:
+            log.info("[START_RUNTIME_REUSE] profile_id=%s slot_id=%s terminal_reused=1", profile_id, slot_id)
+        else:
+            log.info(
+                "[START_LAZY_ATTACH] profile_id=%s slot_id=%s mt5_launch=1 login=1 verify=1",
+                profile_id,
+                slot_id,
+            )
+
+    if prepared_session:
+        log.info("[START_RUNTIME_REUSE] profile_id=%s slot_id=%s prepared_session=1", profile_id, slot_id)
+        _ph("prepared_runtime_reuse_begin")
+        if not _verify_prepared_runtime(job, log, profile_id, slot_id):
+            _cleanup_failed_mt5_session(
+                job,
+                log,
+                terminal_path,
+                slot_dir,
+                profile_id,
+                slot_id,
+                reason="prepared_start_verify_failed",
+            )
+            return
+        _ph("prepared_runtime_reuse_end")
+    else:
+        zero_disk = already_initialized and os.getenv("HOT_SWAP_ZERO_DISK", "1").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        _defer_cfg_write = (
+            already_initialized
+            and not zero_disk
+            and os.getenv("HOT_SWAP_DEFER_CONFIG_WRITE", "1").strip().lower() in ("1", "true", "yes", "on")
+        )
+
+        log.info(
+            "[WARM_PATH] slot=%s profile_id=%s cmd_type=%s already_initialized=%s zero_disk=%s defer_cfg_write=%s login=%s server=%s",
+            slot_id,
+            profile_id,
+            cmd_type,
+            already_initialized,
+            zero_disk,
+            _defer_cfg_write,
+            login,
+            server,
+        )
+
+        _ph("prepare_files_begin")
+        try:
+            # Hot swap: MT5 already running â€” do NOT copy_template (disk contention while terminal holds files).
+            # HOT_SWAP_ZERO_DISK=1 (default): no config.ini / terminal.ini / bases during hot-swap (see mt5_surgeon hot_swap_diskless).
+            # Config may be deferred post-login when HOT_SWAP_DEFER_CONFIG_WRITE=1 and not zero_disk.
+            tpl = templates_root if not already_initialized else None
+            prepare_files(
+                slot_dir=slot_dir,
+                login=login,
+                password=password,
+                server=server,
+                templates_root=tpl,
+                kill_first=False,
+                warm_mode=False,
+                runtime_log=log,
+                profile_id=profile_id,
+                slot_id=slot_id,
+                skip_bases_cleanup=already_initialized and not zero_disk,
+                hot_swap_skip_terminal_patch=already_initialized and not zero_disk,
+                hot_swap_skip_config_write=(not zero_disk) and _defer_cfg_write,
+                hot_swap_diskless=zero_disk,
+            )
+        except Exception as e:
+            _ph("prepare_files_end", "fail")
+            log.exception("[MINIAPP_LOGIN] ERROR prepare_files_failed profile_id=%s slot_id=%s error=%s", profile_id, slot_id, e)
+            _mark_active_job_fatal(profile_id, log, reason="prepare_terminal_failed", message=str(e))
+            _push_event(_make_error_event(job, "prepare_terminal_failed", str(e)))
+            if prepare_only:
+                _fail_pending_start_job(profile_id, "prepare_terminal_failed", str(e), log)
+            _cleanup_failed_mt5_session(
+                job,
+                log,
+                terminal_path,
+                slot_dir,
+                profile_id,
+                slot_id,
+                reason="prepare_terminal_failed",
+            )
+            return
+
+        _ph("prepare_files_end")
+
+        time.sleep(1.0)
+
+        log.info(
+            "[MT5_INIT] slot check profile_id=%s slot_id=%s terminal_path=%s slot_dir=%s config_path=%s terminal_exists=%s config_exists=%s",
+            profile_id, slot_id, terminal_path, slot_dir, config_path,
+            os.path.isfile(terminal_path), os.path.isfile(config_path),
+        )
+
+        _ph("mt5_init_begin")
+        if not _safe_mt5_init_with_retry(
+            terminal_path=terminal_path,
+            slot_dir=slot_dir,
+            timeout_sec=boot_timeout_sec,
+            config_path=config_path,
+            log=log,
+            boot_wait_sec=boot_wait_sec,
+            max_retries=init_retry_count,
+            kill_terminal_on_retry=False,
+            spawn_terminal=not already_initialized,
+        ):
+            err = mt5.last_error() if mt5 else None
+            err_msg = (err[1] if isinstance(err, (tuple, list)) and len(err) > 1 else str(err)) if err else "unknown"
+            log.error(
+                "[MINIAPP_LOGIN] ERROR mt5_initialize_failed profile_id=%s slot_id=%s terminal_path=%s slot_dir=%s config_path=%s last_error=%s",
+                profile_id, slot_id, terminal_path, slot_dir, config_path, err,
+            )
+            _mark_active_job_fatal(profile_id, log, reason="mt5_initialize_failed", message=err_msg)
+            _push_event(_make_error_event(job, "mt5_initialize_failed", err_msg))
+            if prepare_only:
+                _fail_pending_start_job(profile_id, "mt5_initialize_failed", err_msg, log)
+            _cleanup_failed_mt5_session(
+                job,
+                log,
+                terminal_path,
+                slot_dir,
+                profile_id,
+                slot_id,
+                reason="mt5_initialize_failed",
+            )
+            return
+
+        _ph("mt5_init_end")
+        # Always call mt5.login after successful initialize. Hot-swap: timeout + verify; on hang/mismatch, cold restart.
+        if mt5:
+            _ph("mt5_login_begin")
+            mode = "hot_swap" if already_initialized else "cold_start"
+            login_timeout_sec = float(os.getenv("MT5_LOGIN_TIMEOUT_SEC", "120"))
+
+            if already_initialized and _recovery_depth == 0:
+                ok_pre, why_pre = hot_swap_precheck(mt5, job, server, log, slot_id, profile_id)
+                if not ok_pre:
+                    ret_fb = _cold_fallback_from_hot("hot_swap_precheck_failed", why_pre)
+                    return ret_fb
+
+            ok_l, why_l = mt5_login_with_timeout(
+                mt5, login, password, server, login_timeout_sec, log, slot_id, profile_id
+            )
+            if not ok_l:
+                err = mt5.last_error() if mt5 else None
+                em = (err[1] if isinstance(err, (tuple, list)) and len(err) > 1 else str(err)) if err else "unknown"
+                if why_l == "login_timeout" and already_initialized:
+                    reason = "login_timeout"
+                    log.error(
+                        "[MT5_LOGIN] timeout requires worker recycle mode=%s cmd_type=%s profile_id=%s slot_id=%s login=%s server=%s",
+                        mode,
+                        cmd_type,
+                        profile_id,
+                        slot_id,
+                        login,
+                        server,
+                    )
+                    _push_event(_make_error_event(job, reason, em))
+                    if prepare_only:
+                        _fail_pending_start_job(profile_id, reason, em, log)
+                    _cleanup_failed_mt5_session(
+                        job,
+                        log,
+                        terminal_path,
+                        slot_dir,
+                        profile_id,
+                        slot_id,
+                        reason=reason,
+                    )
+                    return "worker_recycle"
+                if already_initialized and _recovery_depth < max_rec:
+                    ret_fb = _cold_fallback_from_hot("hot_swap_login_failed", why_l)
+                    return ret_fb
+                log.error(
+                    "[MINIAPP_LOGIN] ERROR mt5_login_failed mode=%s cmd_type=%s profile_id=%s slot_id=%s login=%s server=%s why=%s last_error=%s",
+                    mode,
+                    cmd_type,
+                    profile_id,
+                    slot_id,
+                    login,
+                    server,
+                    why_l,
+                    err,
+                )
+                reason = "login_timeout" if why_l == "login_timeout" else ("hot_swap_login_failed" if already_initialized else "mt5_login_failed")
+                _mark_active_job_fatal(profile_id, log, reason=reason, message=em)
+                _push_event(_make_error_event(job, reason, em))
+                if prepare_only:
+                    _fail_pending_start_job(profile_id, reason, em, log)
+                _cleanup_failed_mt5_session(
+                    job,
+                    log,
+                    terminal_path,
+                    slot_dir,
+                    profile_id,
+                    slot_id,
+                    reason=reason,
+                )
+                return
+
+            ok_v, why_v = verify_login_session(mt5, int(login), server, log, slot_id, profile_id)
+            if not ok_v:
+                if already_initialized and _recovery_depth < max_rec:
+                    ret_fb = _cold_fallback_from_hot("mt5_verify_failed", why_v)
+                    return ret_fb
+                log.error(
+                    "[MT5_VERIFY] failed mode=%s cmd_type=%s profile_id=%s slot_id=%s login=%s server=%s why=%s",
+                    mode,
+                    cmd_type,
+                    profile_id,
+                    slot_id,
+                    login,
+                    server,
+                    why_v,
+                )
+                _mark_active_job_fatal(profile_id, log, reason="mt5_verify_failed", message=why_v)
+                _push_event(_make_error_event(job, "mt5_verify_failed", why_v))
+                if prepare_only:
+                    _fail_pending_start_job(profile_id, "mt5_verify_failed", why_v, log)
+                _cleanup_failed_mt5_session(
+                    job,
+                    log,
+                    terminal_path,
+                    slot_dir,
+                    profile_id,
+                    slot_id,
+                    reason="mt5_verify_failed",
+                )
+                return
+
+            try:
+                ai = mt5.account_info()
+                cur = int(getattr(ai, "login", 0) or 0) if ai else 0
+                log.info(
+                    "[MT5_LOGIN] mode=%s cmd_type=%s mt5.login ok profile_id=%s slot_id=%s account_info.login=%s expected=%s verify=%s",
+                    mode,
+                    cmd_type,
+                    profile_id,
+                    slot_id,
+                    cur,
+                    login,
+                    why_v,
+                )
+                if ai:
+                    _tm = getattr(ai, "trade_mode", None)
+                    _mm = getattr(ai, "margin_mode", None)
+                    log.info(
+                        "[MT5_LOGIN] account_diag trade_mode=%s margin_mode=%s server=%s | "
+                        "If parking account and user account differ NETTING vs HEDGING, MT5 may hang switching â€” align broker account types for PARKING_* and users.",
+                        _tm,
+                        _mm,
+                        getattr(ai, "server", None),
+                    )
+            except Exception as e:
+                log.debug("[MT5_LOGIN] account_info after login skipped: %s", e)
+            _ph("mt5_login_end")
+            if _defer_cfg_write:
+                _delay_persist = float(os.getenv("HOT_SWAP_CONFIG_PERSIST_DELAY_SEC", "5") or "5")
+
+                def _persist_hot_swap_config() -> None:
+                    time.sleep(_delay_persist)
+                    try:
+                        try:
+                            from worker.mt5_surgeon import write_config_ini
+                        except ImportError:
+                            from runner.app.worker.mt5_surgeon import write_config_ini
+                        write_config_ini(
+                            terminal_path=terminal_path,
+                            login=int(login),
+                            password=password,
+                            server=server,
+                            warm_mode=False,
+                        )
+                        log.info(
+                            "[MT5_LOGIN] hot_swap deferred config.ini persisted profile_id=%s slot_id=%s delay_sec=%s",
+                            profile_id,
+                            slot_id,
+                            _delay_persist,
+                        )
+                    except Exception as ex:
+                        log.warning(
+                            "[MT5_LOGIN] hot_swap deferred config.ini failed profile_id=%s slot_id=%s err=%s",
+                            profile_id,
+                            slot_id,
+                            ex,
+                        )
+
+                threading.Thread(
+                    target=_persist_hot_swap_config,
+                    daemon=True,
+                    name="hot_swap_persist_config",
+                ).start()
+            # After parkingâ†’user (hot_swap), MT5 may sync heavy history/symbols; a short pause before
+            # broker_ready reduces UI freeze / spinner. Default 0 â€” set POST_LOGIN_SETTLE_SEC=2 in .env if needed.
+            _settle = float(os.getenv("POST_LOGIN_SETTLE_SEC", "0") or 0)
+            if _settle > 0:
+                log.info(
+                    "[MT5_LOGIN] post_login_settle_sec=%s mode=%s profile_id=%s slot_id=%s",
+                    _settle,
+                    mode,
+                    profile_id,
+                    slot_id,
+                )
+                time.sleep(_settle)
+
+    if not _wait_for_broker_connection(
+        profile_id=profile_id,
+        slot_id=slot_id,
+        slot_dir=slot_dir,
+        timeout_sec=connect_timeout_sec,
+        log=log,
+    ):
+        _ph("broker_wait_end", "fail")
+        _push_event(_make_error_event(job, "connection_timeout"))
+        if prepare_only:
+            _fail_pending_start_job(profile_id, "connection_timeout", "broker connection timeout", log)
+        _cleanup_failed_mt5_session(
+            job,
+            log,
+            terminal_path,
+            slot_dir,
+            profile_id,
+            slot_id,
+            reason="connection_timeout",
+        )
+        return
+
+    _ph("broker_wait_end")
+    if prepare_only:
+        cfg_hold = _runner_env_storage()
+        prepared_expires_at = int(time.time() + float(getattr(cfg_hold, "prepared_session_ttl_sec", 300.0) or 300.0))
+        _update_active_job(
+            profile_id,
+            log,
+            runtime_state="prepared_waiting",
+            prepared_at=int(time.time()),
+            prepared_expires_at=prepared_expires_at,
+            cmd_id=job.get("cmd_id"),
+            cmd_type="prepare_account",
+            requested_cmd_type=job.get("requested_cmd_type") or job.get("_incoming_cmd_type") or "prepare_account",
+            slot_id=slot_id,
+            terminal_path=terminal_path,
+        )
+        _emit_ready_or_prepared(job, profile_id, slot_id, terminal_path, True, log)
+        log.info(
+            "[PREPARED] account_prepared emitted cmd_id=%s profile_id=%s slot_id=%s expires_at=%s",
+            job.get("cmd_id"),
+            profile_id,
+            slot_id,
+            prepared_expires_at,
+        )
+
+        if startup_watchdog_cancel is not None:
+            startup_watchdog_cancel.set()
+            _ph("startup_watchdog_cancel")
+
+        detach_requested = threading.Event()
+        stop_prepare_watch = threading.Event()
+        threading.Thread(
+            target=_detach_signal_watcher,
+            args=(profile_id, stop_prepare_watch, detach_requested, log),
+            daemon=True,
+        ).start()
+        hold_result = _hold_prepared_session(
+            job,
+            profile_id,
+            slot_id,
+            log,
+            detach_requested=detach_requested,
+            start_loader=lambda: _consume_prepared_start_job(profile_id, slot_id, terminal_path, log),
+        )
+        stop_prepare_watch.set()
+
+        if isinstance(hold_result, dict) and hold_result:
+            start_job = hold_result
+            _update_active_job(
+                profile_id,
+                log,
+                runtime_state="starting_from_prepared",
+                cmd_id=start_job.get("cmd_id"),
+                cmd_type=start_job.get("cmd_type") or "start_bot",
+                requested_cmd_type=start_job.get("requested_cmd_type") or start_job.get("_incoming_cmd_type") or "start_bot",
+                deployment_id=start_job.get("deployment_id"),
+                telegram_id=start_job.get("telegram_id"),
+                created_at=start_job.get("created_at"),
+                strategy_id=start_job.get("strategy_id") or start_job.get("bot_code"),
+                terminal_path=terminal_path,
+                slot_id=slot_id,
+            )
+            return run_bot(
+                start_job,
+                log,
+                already_initialized=True,
+                startup_watchdog_cancel=None,
+                prepared_session=True,
+            )
+
+        if hold_result == "detach":
+            _update_active_job(profile_id, log, runtime_state="detaching_prepared")
+            _fail_pending_start_job(profile_id, "detached_before_start", "prepared session detached before start", log)
+            detach_cleanup_ok = _perform_soft_detach_cleanup(job, log, terminal_path, slot_dir, profile_id, slot_id)
+            return "warm_loop" if detach_cleanup_ok and _warm_inbox_after_detach(_runner_env_storage()) else None
+
+        log.info(
+            "[PREPARED] ttl expired cmd_id=%s profile_id=%s slot_id=%s -> cleanup without event",
+            job.get("cmd_id"),
+            profile_id,
+            slot_id,
+        )
+        _mark_active_job_terminal(
+            profile_id,
+            log,
+            reason="prepared_session_expired",
+            runtime_state="stopped",
+            message="prepared_session_expired",
+        )
+        _cleanup_failed_mt5_session(
+            job,
+            log,
+            terminal_path,
+            slot_dir,
+            profile_id,
+            slot_id,
+            reason="prepared_session_expired",
+        )
+        return None
+
+    _emit_ready_or_prepared(job, profile_id, slot_id, terminal_path, False, log)
+    log.info("[MINIAPP_LOGIN] bot_ready emitted profile_id=%s slot_id=%s", profile_id, slot_id)
+
+    if startup_watchdog_cancel is not None:
+        startup_watchdog_cancel.set()
+        _ph("startup_watchdog_cancel")
+
+    strategy_id = str(job.get("strategy_id") or job.get("bot_code") or "").strip()
+    if not strategy_id:
+        log.error("[START_BOT] missing strategy_id profile_id=%s slot_id=%s", profile_id, slot_id)
+        _push_event(_make_error_event(job, "missing_strategy_id", "start_bot job missing strategy_id/bot_code", "start_bot"))
+        return
+
+    stop_hb = threading.Event()
+    detach_requested = threading.Event()
+    hb_thread = threading.Thread(
+        target=_heartbeat_loop,
+        args=(
+            slot_id,
+            profile_id,
+            stop_hb,
+            float(os.getenv("HEARTBEAT_SEC", "5")),
+            _heartbeat_extra_from_job(
+                job,
+                cmd_type=cmd_type or "start_bot",
+                prepared=False,
+                terminal_path=terminal_path,
+            ),
+        ),
+        daemon=True,
+    )
+    hb_thread.start()
+    threading.Thread(
+        target=_detach_signal_watcher,
+        args=(profile_id, stop_hb, detach_requested, log),
+        daemon=True,
+    ).start()
+
+    # Strategy must not block the main thread: otherwise Telegram detach sets stop_hb but `finally`
+    # (parking / soft_detach) only runs after mod.run() returns. If a bot ignores stop_event, MT5
+    # keeps trading until the process ends. Main thread waits here so detach can reach parking.
+    strategy_err: list[BaseException | None] = [None]
+
+    def _strategy_worker() -> None:
+        try:
+            _run_strategy(strategy_id, job, log, stop_event=stop_hb)
+        except BaseException as e:
+            strategy_err[0] = e
+            log.exception(
+                "[START_BOT] strategy thread failed profile_id=%s slot_id=%s error=%s",
+                profile_id,
+                slot_id,
+                e,
+            )
+
+    str_thread = threading.Thread(target=_strategy_worker, name="strategy_run", daemon=False)
+    str_thread.start()
+    detach_grace_sec = float(os.getenv("STRATEGY_DETACH_JOIN_TIMEOUT_SEC", "45"))
+
+    try:
+        while str_thread.is_alive():
+            if detach_requested.is_set():
+                try:
+                    from worker.mt5_parking import disable_algo_trading_if_enabled
+                except ImportError:
+                    from runner.app.worker.mt5_parking import disable_algo_trading_if_enabled
+                try:
+                    disable_algo_trading_if_enabled(terminal_path, log, _runner_env_storage())
+                except Exception as e:
+                    log.debug("[DETACH] early disable_algo skipped profile_id=%s err=%s", profile_id, e)
+                log.info(
+                    "[DETACH] waiting for strategy thread profile_id=%s slot_id=%s grace_sec=%s",
+                    profile_id,
+                    slot_id,
+                    detach_grace_sec,
+                )
+                str_thread.join(timeout=detach_grace_sec)
+                if str_thread.is_alive():
+                    log.warning(
+                        "[DETACH] strategy still running after grace; proceeding to parking anyway profile_id=%s slot_id=%s",
+                        profile_id,
+                        slot_id,
+                    )
+                break
+            time.sleep(0.15)
+    finally:
+        err = strategy_err[0]
+        detach_cleanup_ok = False
+        if err is not None:
+            _push_event(_make_error_event(job, "strategy_runtime_failed", str(err), "start_bot"))
+        if detach_requested.is_set():
+            try:
+                detach_cleanup_ok = _perform_soft_detach_cleanup(job, log, terminal_path, slot_dir, profile_id, slot_id)
+            except Exception as e:
+                log.exception("[SOFT_DETACH] cleanup failed profile_id=%s err=%s", profile_id, e)
+        else:
+            try:
+                from worker.mt5_parking import transition_terminal_to_parking_standby
+            except ImportError:
+                from runner.app.worker.mt5_parking import transition_terminal_to_parking_standby
+            try:
+                cfg_end = _runner_env_storage()
+                if not transition_terminal_to_parking_standby(
+                    log, cfg_end, terminal_path, slot_dir, profile_id, slot_id
+                ):
+                    log.warning(
+                        "[PARKING_STANDBY] bot ended without detach; parking failed profile_id=%s",
+                        profile_id,
+                    )
+            except Exception as e:
+                log.exception("[PARKING_STANDBY] bot end profile_id=%s err=%s", profile_id, e)
+        stop_hb.set()
+        if hb_thread.is_alive():
+            hb_thread.join(timeout=1.0)
+        gc.collect()
+    if detach_requested.is_set():
+        return "warm_loop" if detach_cleanup_ok and _warm_inbox_after_detach(_runner_env_storage()) else None
+    return None
+
+
+
+

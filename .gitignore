@@ -1,0 +1,38 @@
+# OS / Editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+.cursor/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.venv/
+venv/
+ENV/
+env/
+
+# Secrets / env
+.env
+.env.*
+*.env
+*.key
+*.pem
+secrets.json
+
+# Runtime artifacts
+*.log
+runner/logs/
+engineer/slots/
+runner/app/storage/
+system_monitor.log
+user_login.log
+
+# Large binaries / temp
+engineer/templates/exness/terminal64.exe
+engineer/templates/exness/temp/

@@ -1,0 +1,24 @@
+# Thu muc can bo qua theo yeu cau
+engineer/slot/
+engineer/templates/
+
+# File rac he dieu hanh, moi truong va cache
+__pycache__/
+*.py[cod]
+*.pyo
+venv/
+.venv/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+*.tmp
+*.temp
+*.bak
+*.cache
+node_modules/
+.git/
+*.part
+nssm/
+nssm.exe
