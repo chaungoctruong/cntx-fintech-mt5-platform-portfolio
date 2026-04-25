@@ -1,0 +1,81 @@
+name: runner-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Cancel older in-progress runs of the same ref to save minutes.
+concurrency:
+  group: runner-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-tests:
+    name: Windows runner tests (py3.12)
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      # Tests use temp directories from runner_test_env(); they do NOT need a
+      # real templates root, but ensure_required_env() is bypassed inside the
+      # fixture context. These two vars are only set so any direct invocation
+      # of ensure_required_env() during import does not abort.
+      NODE_ID: "ci-runner"
+      TEMPLATES_ROOT: "${{ github.workspace }}/.ci/templates_root_stub"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Stub TEMPLATES_ROOT (CI only, never used at runtime)
+        shell: pwsh
+        run: |
+          $stub = "${{ github.workspace }}/.ci/templates_root_stub"
+          New-Item -ItemType Directory -Force -Path $stub | Out-Null
+          # ensure_required_env() requires terminal64.exe to exist; create a
+          # 0-byte placeholder. CI never executes MT5 — tests use mocks.
+          New-Item -ItemType File -Force -Path (Join-Path $stub 'terminal64.exe') | Out-Null
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile runner package
+        shell: pwsh
+        run: python -m compileall -q runner
+
+      - name: Run unit tests (full discovery)
+        shell: pwsh
+        run: |
+          # -v gives per-test status; tee output to file for artifact on failure.
+          $logPath = "$env:RUNNER_TEMP/runner_tests_output.log"
+          python -m unittest discover -s tests -p "test_*.py" -v 2>&1 | Tee-Object -FilePath $logPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload test output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-tests-output
+          path: ${{ runner.temp }}/runner_tests_output.log
+          retention-days: 14
+
+      - name: Print runner build identity
+        if: always()
+        shell: pwsh
+        run: python -m runner.tools.print_version --pretty
