@@ -32,6 +32,8 @@ engineer/slots/
 runner/app/storage/
 system_monitor.log
 user_login.log
+logs/*.json
+logs/*.jsonl
 
 # Large binaries / temp
 engineer/templates/exness/terminal64.exe
