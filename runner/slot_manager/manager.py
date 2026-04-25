@@ -134,6 +134,14 @@ class SlotManager:
                 )
             )
 
+    def _publish_state_change_async(self, record: SlotRuntimeRecord, previous: SlotState, reason: str) -> None:
+        threading.Thread(
+            target=self._publish_state_change,
+            args=(record, previous, reason),
+            daemon=True,
+            name=f"slot_state_change_publish_{record.slot_id}_{record.state.value}",
+        ).start()
+
     def _machine(self, record: SlotRuntimeRecord) -> SlotStateMachine:
         return SlotStateMachine(record, persist=self._state_store.save, emit=self._publish_state_change)
 
@@ -551,6 +559,9 @@ class SlotManager:
         attempt: int = 0,
         terminal_path: str = "",
     ) -> SlotRuntimeRecord:
+        publish_record: SlotRuntimeRecord | None = None
+        publish_previous: SlotState | None = None
+        publish_reason = ""
         with self._lock:
             record = self._record_for_slot(slot_id)
             verification_job_id = str(record.metadata.get("verification_job_id") or "").strip()
@@ -561,7 +572,8 @@ class SlotManager:
                 raise RuntimeError(reason)
             if terminal_path:
                 record.terminal_path = str(terminal_path).strip()
-            machine = self._machine(record)
+            publish_previous = record.state
+            machine = SlotStateMachine(record, persist=self._state_store.save, emit=None)
             machine.transition(
                 SlotState.VERIFYING,
                 reason="verification_started",
@@ -574,7 +586,12 @@ class SlotManager:
                     "verification_started_at": time.time(),
                 },
             )
-            return record.clone()
+            publish_record = record.clone()
+            publish_reason = "verification_started"
+            result = record.clone()
+        if publish_record is not None and publish_previous is not None:
+            self._publish_state_change_async(publish_record, publish_previous, publish_reason)
+        return result
 
     def finish_verification(
         self,
