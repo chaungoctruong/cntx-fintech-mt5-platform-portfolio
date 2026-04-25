@@ -36,3 +36,7 @@ user_login.log
 # Large binaries / temp
 engineer/templates/exness/terminal64.exe
 engineer/templates/exness/temp/
+
+# Archived runner/logs evidence (operator history, not for git tracking)
+archive/runner_logs_evidence_*/*
+!archive/runner_logs_evidence_*/README.md
