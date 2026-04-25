@@ -2,19 +2,22 @@
 
 import contextlib
 import importlib
+import importlib.util
 import json
 import logging
 import os
 import sys
 import threading
+import inspect
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from dotenv import dotenv_values
 
+from . import SPIDER_ROOT, ensure_spider_root_on_path
 from ._deps import mt5
-from ._paths import SPIDER_ROOT, ensure_spider_root_on_path
 from .context import StrategyContext, _StreamToLogger
 from .events import _make_error_event, _push_event
 
@@ -22,6 +25,21 @@ try:
     from shared.logger import attach_handlers_to_named_loggers, detach_named_logger_handlers
 except Exception:
     from runner.app.shared.logger import attach_handlers_to_named_loggers, detach_named_logger_handlers
+
+try:
+    from runner.runtime_launcher.snapshot_store import load_snapshot_envelope, save_snapshot_envelope
+except Exception:
+    _snapshot_store_path = Path(__file__).resolve().parents[3] / "runtime_launcher" / "snapshot_store.py"
+    _snapshot_spec = importlib.util.spec_from_file_location(
+        "runner.runtime_launcher.snapshot_store",
+        str(_snapshot_store_path),
+    )
+    if _snapshot_spec is None or _snapshot_spec.loader is None:
+        raise
+    _snapshot_module = importlib.util.module_from_spec(_snapshot_spec)
+    _snapshot_spec.loader.exec_module(_snapshot_module)
+    load_snapshot_envelope = _snapshot_module.load_snapshot_envelope
+    save_snapshot_envelope = _snapshot_module.save_snapshot_envelope
 
 
 def _mirror_slot_handlers_to_loggers(slot_log: logging.Logger, *logger_names: str) -> dict[str, list[logging.Handler]]:
@@ -114,7 +132,9 @@ def _mark_active_job_running(job: dict[str, Any], log: logging.Logger) -> None:
         log.debug("[ACTIVE_JOB] running mark read failed profile_id=%s err=%s", profile_id, e)
         data = {"profile_id": profile_id}
 
-    my_pid = os.getppid() or os.getpid()
+    # The active job records the worker process PID.  Using the parent PID here
+    # leaves the job stuck in bootstrapping even after the strategy is alive.
+    my_pid = os.getpid()
     recorded_pid = data.get("pid")
     try:
         recorded_pid_int = int(recorded_pid) if recorded_pid is not None else 0
@@ -130,10 +150,14 @@ def _mark_active_job_running(job: dict[str, Any], log: logging.Logger) -> None:
         )
         return
 
+    now = time.time()
     data.update({
         "pid": my_pid,
         "spawn_pending": False,
         "runtime_state": "running",
+        "runtime_started_at": now,
+        "heartbeat_at": now,
+        "updated_at": now,
         "watch_mode": "",
         "slot_id": str(job.get("slot_id") or data.get("slot_id") or "").strip(),
         "terminal_path": str(job.get("terminal_path") or data.get("terminal_path") or "").strip(),
@@ -145,6 +169,60 @@ def _mark_active_job_running(job: dict[str, Any], log: logging.Logger) -> None:
     })
     for key in ("fatal_recovery_block_until", "prepared_at", "prepared_expires_at"):
         data.pop(key, None)
+
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
+def _mark_active_job_fatal(job: dict[str, Any], log: logging.Logger, *, reason: str, message: str = "") -> None:
+    profile_id = str(job.get("profile_id") or "").strip()
+    if not profile_id:
+        return
+    path = _active_job_path(profile_id)
+    if not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {"profile_id": profile_id}
+    except Exception as e:
+        log.debug("[ACTIVE_JOB] fatal mark read failed profile_id=%s err=%s", profile_id, e)
+        data = {"profile_id": profile_id}
+
+    my_pid = os.getpid()
+    recorded_pid = data.get("pid")
+    try:
+        recorded_pid_int = int(recorded_pid) if recorded_pid is not None else 0
+    except Exception:
+        recorded_pid_int = 0
+    if recorded_pid_int > 0 and recorded_pid_int != my_pid:
+        log.debug(
+            "[ACTIVE_JOB] fatal mark skip foreign owner profile_id=%s my_pid=%s recorded_pid=%s",
+            profile_id,
+            my_pid,
+            recorded_pid_int,
+        )
+        return
+
+    clean_reason = str(reason or "strategy_load_failed").strip() or "strategy_load_failed"
+    data.update({
+        "pid": my_pid,
+        "spawn_pending": False,
+        "runtime_state": f"fatal_{clean_reason}",
+        "last_failure_reason": clean_reason,
+        "last_failure_message": str(message or "").strip(),
+        "slot_id": str(job.get("slot_id") or data.get("slot_id") or "").strip(),
+        "terminal_path": str(job.get("terminal_path") or data.get("terminal_path") or "").strip(),
+        "cmd_type": str(job.get("cmd_type") or data.get("cmd_type") or "start_bot").strip(),
+        "requested_cmd_type": str(
+            job.get("requested_cmd_type")
+            or job.get("_incoming_cmd_type")
+            or data.get("requested_cmd_type")
+            or data.get("cmd_type")
+            or "start_bot"
+        ).strip(),
+    })
 
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -243,6 +321,155 @@ def _start_bot_alive_heartbeat(
     return hb_stop, th
 
 
+def _call_snapshot_hook(mod: Any, ctx: StrategyContext) -> Any | None:
+    hook = getattr(mod, "snapshot", None)
+    if callable(hook):
+        try:
+            return hook(ctx)
+        except TypeError:
+            return hook()
+    for owner in (ctx, getattr(ctx, "cfg", None)):
+        hook = getattr(owner, "snapshot", None)
+        if callable(hook):
+            try:
+                return hook()
+            except TypeError:
+                try:
+                    return hook(ctx)
+                except TypeError:
+                    continue
+    for owner in (ctx, getattr(ctx, "cfg", None)):
+        for attr in ("strategy_state", "runtime_state", "state", "bot_state"):
+            if owner is None or not hasattr(owner, attr):
+                continue
+            value = getattr(owner, attr)
+            if value is not None:
+                return value
+    return None
+
+
+def _call_restore_hook(mod: Any, ctx: StrategyContext, snapshot_payload: Any) -> bool:
+    for owner in (mod, ctx, getattr(ctx, "cfg", None)):
+        hook = getattr(owner, "restore", None)
+        if not callable(hook):
+            continue
+        try:
+            signature = inspect.signature(hook)
+            positional = [
+                p for p in signature.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if len(positional) >= 2:
+                hook(ctx, snapshot_payload)
+            else:
+                hook(snapshot_payload)
+            return True
+        except TypeError:
+            try:
+                hook(snapshot_payload)
+                return True
+            except Exception:
+                raise
+    try:
+        setattr(ctx, "restored_snapshot", snapshot_payload)
+    except Exception:
+        pass
+    try:
+        setattr(ctx.cfg, "restored_snapshot", snapshot_payload)
+    except Exception:
+        pass
+    return False
+
+
+def _attempt_snapshot_restore(mod: Any, ctx: StrategyContext, job: dict[str, Any], log: logging.Logger) -> dict[str, Any]:
+    envelope = load_snapshot_envelope(job)
+    if envelope is None:
+        return {"available": False, "restored": False}
+    restored = False
+    error_text = ""
+    try:
+        restored = _call_restore_hook(mod, ctx, envelope.snapshot)
+    except Exception as exc:
+        error_text = str(exc)
+        log.warning(
+            "[SNAPSHOT] restore failed profile_id=%s slot_id=%s deployment_id=%s err=%s",
+            job.get("profile_id"),
+            job.get("slot_id"),
+            envelope.deployment_id,
+            exc,
+        )
+    else:
+        log.info(
+            "[SNAPSHOT] restore applied profile_id=%s slot_id=%s deployment_id=%s strategy_id=%s restored=%s reason=%s",
+            job.get("profile_id"),
+            job.get("slot_id"),
+            envelope.deployment_id,
+            envelope.strategy_id,
+            restored,
+            envelope.reason,
+        )
+    metadata = envelope.metadata()
+    metadata["restored"] = restored
+    metadata["error"] = error_text
+    return metadata
+
+
+def _save_runtime_snapshot(mod: Any, ctx: StrategyContext, job: dict[str, Any], log: logging.Logger, *, reason: str) -> None:
+    snapshot = _call_snapshot_hook(mod, ctx)
+    if snapshot in (None, "", {}, []):
+        return
+    envelope = save_snapshot_envelope(job, snapshot, reason=reason)
+    log.info(
+        "[SNAPSHOT] saved profile_id=%s slot_id=%s deployment_id=%s strategy_id=%s reason=%s path_key=%s",
+        job.get("profile_id"),
+        job.get("slot_id"),
+        envelope.deployment_id,
+        envelope.strategy_id,
+        reason,
+        envelope.snapshot_key,
+    )
+
+
+def _start_snapshot_loop(
+    mod: Any,
+    ctx: StrategyContext,
+    job: dict[str, Any],
+    log: logging.Logger,
+    stop_event: threading.Event,
+) -> tuple[threading.Event, threading.Thread] | tuple[None, None]:
+    try:
+        interval_sec = float(os.getenv("RUNNER_BOT_SNAPSHOT_SEC", "30") or 30.0)
+    except Exception:
+        interval_sec = 30.0
+    if interval_sec <= 0:
+        return None, None
+
+    snapshot_stop = threading.Event()
+
+    def _loop() -> None:
+        while not snapshot_stop.is_set() and not stop_event.is_set():
+            snapshot_stop.wait(interval_sec)
+            if snapshot_stop.is_set() or stop_event.is_set():
+                break
+            try:
+                _save_runtime_snapshot(mod, ctx, job, log, reason="periodic")
+            except Exception as exc:
+                log.debug(
+                    "[SNAPSHOT] periodic save failed profile_id=%s slot_id=%s err=%s",
+                    job.get("profile_id"),
+                    job.get("slot_id"),
+                    exc,
+                )
+
+    thread = threading.Thread(
+        target=_loop,
+        name="snapshot_%s" % (job.get("profile_id") or "unknown"),
+        daemon=True,
+    )
+    thread.start()
+    return snapshot_stop, thread
+
+
 def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event | None = None) -> None:
     root = str(Path(SPIDER_ROOT).resolve())
     if root not in sys.path:
@@ -269,6 +496,20 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
 
         if not run_py.exists():
             log.error("[STRATEGY] missing runner_impl.py strategy_id=%s src=%s", strategy_id, src)
+            _mark_active_job_fatal(
+                job,
+                log,
+                reason="strategy_missing_runner_impl",
+                message=f"missing runner_impl.py for {strategy_id}",
+            )
+            _push_event(
+                _make_error_event(
+                    job,
+                    "strategy_load_failed",
+                    f"missing runner_impl.py for {strategy_id}",
+                    "start_bot",
+                )
+            )
             log.info(
                 "[RUNTIME] phase=strategy_init_fail result=no_runner_impl profile_id=%s slot_id=%s pid=%s strategy_id=%s",
                 job.get("profile_id"),
@@ -350,6 +591,7 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
                     job.get("profile_id"),
                     strategy_id,
                 )
+                _mark_active_job_fatal(job, log, reason="missing_symbol", message="job missing symbol")
                 _push_event(_make_error_event(job, "missing_symbol", "job missing symbol", "start_bot"))
                 return
 
@@ -573,6 +815,8 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
                 mt5_cfg=mt5_cfg_ctx,
                 mt5_client=mt5_client_ctx,
             )
+            restore_metadata = _attempt_snapshot_restore(mod, ctx, job, log)
+            job["_snapshot_restore"] = restore_metadata
 
             mirrored_handlers = _mirror_slot_handlers_to_loggers(
                 log,
@@ -588,6 +832,7 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
             _stdout = _StreamToLogger(log, "info")
             _stderr = _StreamToLogger(log, "error")
             hb_stop_evt, hb_thread = _start_bot_alive_heartbeat(job, log, stop_evt)
+            snapshot_stop_evt, snapshot_thread = _start_snapshot_loop(mod, ctx, job, log, stop_evt)
 
             try:
                 with contextlib.redirect_stdout(_stdout), contextlib.redirect_stderr(_stderr):
@@ -600,20 +845,49 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
                     os.getpid(),
                     strategy_id,
                 )
+                _save_runtime_snapshot(mod, ctx, job, log, reason="strategy_returned")
                 _emit_bot_event(job, event="bot_stopped", status="stopped", reason="strategy_returned")
             finally:
                 hb_stop_evt.set()
+                if snapshot_stop_evt is not None:
+                    snapshot_stop_evt.set()
                 try:
                     hb_thread.join(timeout=2.0)
                 except Exception:
                     pass
+                if snapshot_thread is not None:
+                    try:
+                        snapshot_thread.join(timeout=2.0)
+                    except Exception:
+                        pass
                 _unmirror_slot_handlers(mirrored_handlers)
                 _stdout.flush()
                 _stderr.flush()
         else:
             log.error("[STRATEGY] runner missing run(ctx) strategy_id=%s path=%s", strategy_id, run_py)
+            _mark_active_job_fatal(
+                job,
+                log,
+                reason="strategy_missing_run",
+                message=f"runner missing run(ctx): {run_py}",
+            )
+            _push_event(
+                _make_error_event(
+                    job,
+                    "strategy_load_failed",
+                    f"runner missing run(ctx): {run_py}",
+                    "start_bot",
+                )
+            )
 
     except Exception as e:
+        try:
+            ctx_for_snapshot = locals().get("ctx")
+            if ctx_for_snapshot is not None and locals().get("mod") is not None:
+                _save_runtime_snapshot(mod, ctx_for_snapshot, job, log, reason="strategy_exception")
+        except Exception:
+            pass
+        _mark_active_job_fatal(job, log, reason="strategy_load_failed", message=str(e))
         log.error("[MINIAPP_LOGIN] ERROR strategy_load_failed strategy_id=%s error=%s", strategy_id, e)
         _emit_bot_event(job, event="bot_stopped", status="stopped", reason="strategy_exception", error=str(e))
         _push_event(_make_error_event(job, "strategy_load_failed", str(e), "start_bot"))

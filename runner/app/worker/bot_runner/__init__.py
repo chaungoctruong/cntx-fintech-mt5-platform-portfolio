@@ -1,14 +1,62 @@
 """MT5 bot worker: start_bot, warm pool, strategy load. Split package; public API unchanged."""
 from __future__ import annotations
 
-from ._paths import APP_DIR, SPIDER_ROOT, bootstrap_sys_path, ensure_spider_root_on_path, resolve_spider_root, runner_root_path
+import sys
+from pathlib import Path
+
+_PKG = Path(__file__).resolve().parent
+APP_DIR: str = str(_PKG.parents[2])
+_DEFAULT_SPIDER_ROOT = str(_PKG.parents[3])
+
+try:
+    from shared.config import RunnerEnv
+
+    _cfg = RunnerEnv()
+    SPIDER_ROOT: str = str(_cfg.spider_root)
+except Exception:
+    SPIDER_ROOT = _DEFAULT_SPIDER_ROOT
+
+
+def bootstrap_sys_path() -> None:
+    if SPIDER_ROOT not in sys.path:
+        sys.path.insert(0, SPIDER_ROOT)
+    if APP_DIR not in sys.path:
+        sys.path.insert(0, APP_DIR)
+
+
+def resolve_spider_root() -> str:
+    try:
+        from shared.config import RunnerEnv, find_project_root
+
+        project_root = find_project_root().resolve()
+        if project_root.is_dir():
+            return str(project_root)
+        cfg = RunnerEnv()
+        root = getattr(cfg, "spider_root", None)
+        if root:
+            p = Path(root).resolve()
+            if p.is_dir():
+                return str(p)
+    except Exception:
+        pass
+    return _DEFAULT_SPIDER_ROOT
+
+
+def ensure_spider_root_on_path(root: str) -> None:
+    if root in sys.path:
+        sys.path.remove(root)
+    sys.path.insert(0, root)
+
+
+def runner_root_path() -> Path:
+    return _PKG.parents[3]
 
 _resolve_spider_root = resolve_spider_root
 _ensure_spider_root_on_path = ensure_spider_root_on_path
 bootstrap_sys_path()
 
 from .context import StrategyContext, _StreamToLogger
-from .env_helpers import _runner_env_storage, _warm_inbox_after_detach, _warm_inbox_after_ttl
+from .env_helpers import _warm_inbox_after_detach, _warm_inbox_after_ttl
 from .events import _make_error_event, _push_event
 from .heartbeat import _heartbeat_extra_from_job, _heartbeat_loop
 from .lifecycle import (

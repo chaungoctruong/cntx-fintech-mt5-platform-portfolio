@@ -1,7 +1,9 @@
 ﻿from __future__ import annotations
 
+import contextlib
 import gc
 import configparser
+import importlib.util
 import json
 import os
 import threading
@@ -19,6 +21,7 @@ from ._deps import (
 )
 from .env_helpers import _runner_env_storage, _warm_inbox_after_detach
 from .events import _make_error_event, _push_event
+from .execution_bridge import start_worker_execution_bridge
 from .heartbeat import _heartbeat_extra_from_job, _heartbeat_loop
 from .lifecycle import (
     _detach_signal_watcher,
@@ -27,8 +30,27 @@ from .lifecycle import (
     _perform_soft_detach_cleanup,
 )
 from .mt5_core import _safe_mt5_init_with_retry, _wait_for_broker_connection
-from .slot_health import _mark_slot_unhealthy
 from .strategy import _run_strategy
+
+try:
+    from runner.runtime_launcher.snapshot_store import (
+        load_snapshot_envelope,
+        save_snapshot_envelope,
+        snapshot_path_for_job,
+    )
+except Exception:
+    _snapshot_store_path = Path(__file__).resolve().parents[3] / "runtime_launcher" / "snapshot_store.py"
+    _snapshot_spec = importlib.util.spec_from_file_location(
+        "runner.runtime_launcher.snapshot_store",
+        str(_snapshot_store_path),
+    )
+    if _snapshot_spec is None or _snapshot_spec.loader is None:
+        raise
+    _snapshot_module = importlib.util.module_from_spec(_snapshot_spec)
+    _snapshot_spec.loader.exec_module(_snapshot_module)
+    load_snapshot_envelope = _snapshot_module.load_snapshot_envelope
+    save_snapshot_envelope = _snapshot_module.save_snapshot_envelope
+    snapshot_path_for_job = _snapshot_module.snapshot_path_for_job
 
 
 def _read_json_file(path: Path) -> dict[str, Any]:
@@ -892,6 +914,36 @@ def run_bot(
         )
         return None
 
+    stop_hb = threading.Event()
+    worker_exec_bridge_thread: threading.Thread | None = None
+    worker_exec_bridge_enabled = already_initialized and os.getenv(
+        "RUNNER_WORKER_EXECUTION_BRIDGE_ENABLED", "1"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    if worker_exec_bridge_enabled:
+        try:
+            _, worker_exec_bridge_thread = start_worker_execution_bridge(
+                _runner_env_storage(),
+                slot_id=slot_id,
+                account_id=profile_id,
+                log=log,
+                stop_event=stop_hb,
+            )
+            log.info(
+                "[WORKER_EXEC_BRIDGE] enabled profile_id=%s slot_id=%s attached_terminal=%s",
+                profile_id,
+                slot_id,
+                already_initialized,
+            )
+        except Exception as exc:
+            log.exception(
+                "[WORKER_EXEC_BRIDGE] start failed profile_id=%s slot_id=%s err=%s",
+                profile_id,
+                slot_id,
+                exc,
+            )
+            _push_event(_make_error_event(job, "worker_execution_bridge_failed", str(exc), cmd_type))
+            return
+
     _emit_ready_or_prepared(job, profile_id, slot_id, terminal_path, False, log)
     log.info("[MINIAPP_LOGIN] bot_ready emitted profile_id=%s slot_id=%s", profile_id, slot_id)
 
@@ -903,9 +955,14 @@ def run_bot(
     if not strategy_id:
         log.error("[START_BOT] missing strategy_id profile_id=%s slot_id=%s", profile_id, slot_id)
         _push_event(_make_error_event(job, "missing_strategy_id", "start_bot job missing strategy_id/bot_code", "start_bot"))
+        stop_hb.set()
+        if worker_exec_bridge_thread is not None:
+            try:
+                worker_exec_bridge_thread.join(timeout=2.0)
+            except Exception:
+                pass
         return
 
-    stop_hb = threading.Event()
     detach_requested = threading.Event()
     hb_thread = threading.Thread(
         target=_heartbeat_loop,
@@ -1006,6 +1063,11 @@ def run_bot(
         stop_hb.set()
         if hb_thread.is_alive():
             hb_thread.join(timeout=1.0)
+        if worker_exec_bridge_thread is not None:
+            try:
+                worker_exec_bridge_thread.join(timeout=2.0)
+            except Exception:
+                pass
         gc.collect()
     if detach_requested.is_set():
         return "warm_loop" if detach_cleanup_ok and _warm_inbox_after_detach(_runner_env_storage()) else None

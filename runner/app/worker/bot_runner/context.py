@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -10,10 +11,55 @@ from ._deps import mt5
 class _StreamToLogger:
     """Capture print/stdout from strategy modules into slot logger."""
 
-    def __init__(self, logger, level_fn: str = "info"):
+    _local = threading.local()
+
+    def __init__(self, logger, level_fn: str = "info", fallback=None):
         self._logger = logger
         self._level_fn = level_fn
         self._buf = ""
+        self._fallback = fallback if fallback is not None else sys.__stderr__
+
+    @staticmethod
+    def _looks_like_logging_internal(line: str) -> bool:
+        text = str(line or "").strip()
+        return (
+            text.startswith("--- Logging error ---")
+            or text.startswith("Traceback (most recent call last):")
+            or text.startswith("Call stack:")
+            or text.startswith("Message:")
+            or text.startswith("Arguments:")
+            or text.startswith("File \"")
+        )
+
+    def _write_fallback(self, s: str) -> None:
+        stream = self._fallback
+        if stream is None or stream is self:
+            return
+        try:
+            stream.write(s)
+            flush = getattr(stream, "flush", None)
+            if callable(flush):
+                flush()
+        except Exception:
+            pass
+
+    def _emit_line(self, line: str) -> None:
+        if not line:
+            return
+        # Python logging writes its own internal handler failures to sys.stderr.
+        # During strategy runs stderr is redirected here, so logging those lines
+        # back through the same logger recursively hides the real stack trace and
+        # floods slot logs with repeated "--- Logging error ---" entries.
+        if getattr(self._local, "active", False) or self._looks_like_logging_internal(line):
+            self._write_fallback(line + "\n")
+            return
+        self._local.active = True
+        try:
+            getattr(self._logger, self._level_fn)("[STRATEGY] %s", line)
+        except Exception as exc:
+            self._write_fallback(f"[strategy-stream-log-failed] {type(exc).__name__}: {exc}\n{line}\n")
+        finally:
+            self._local.active = False
 
     def write(self, s: str) -> int:
         if not s:
@@ -22,14 +68,12 @@ class _StreamToLogger:
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
             line = line.rstrip("\r")
-            if line:
-                getattr(self._logger, self._level_fn)("[STRATEGY] %s", line)
+            self._emit_line(line)
         return len(s)
 
     def flush(self) -> None:
         line = self._buf.strip()
-        if line:
-            getattr(self._logger, self._level_fn)("[STRATEGY] %s", line)
+        self._emit_line(line)
         self._buf = ""
 
 

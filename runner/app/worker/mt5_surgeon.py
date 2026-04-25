@@ -318,7 +318,7 @@ def wait_for_slot_processes_stopped(slot_dir: str | Path, *, timeout_sec: float 
 
 
 def cleanup_stale_mt5_ipc_artifacts(slot_dir: str | Path) -> list[str]:
-    root = Path(slot_dir).resolve() if slot_dir else Path()
+    root = Path(slot_dir) if slot_dir else Path()
     if not root.is_dir():
         return []
 
@@ -360,7 +360,7 @@ def _clear_directory_contents(root: Path) -> list[str]:
 
 
 def cleanup_mt5_runtime_state(slot_dir: str | Path) -> list[str]:
-    root = Path(slot_dir).resolve() if slot_dir else Path()
+    root = Path(slot_dir) if slot_dir else Path()
     if not root.is_dir():
         return []
 
