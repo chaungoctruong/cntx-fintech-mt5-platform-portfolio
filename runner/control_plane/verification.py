@@ -1,0 +1,717 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+try:
+    import MetaTrader5 as mt5
+except ImportError:
+    mt5 = None
+
+from runner.app.shared.config import RunnerEnv
+from runner.app.shared.mt5_bootstrap_contract import (
+    clear_slot_execution_artifacts,
+    initialize_mt5_with_retry as _safe_mt5_init_with_retry,
+    kill_existing_terminal,
+    login_with_timeout as mt5_login_with_timeout,
+    prepare_files,
+    sanitize_slot_for_verification,
+    sanitize_slot_for_warm_prewarm,
+    terminal_running as _terminal_running,
+    verify_login_session,
+    wait_for_broker_connection as _wait_for_broker_connection,
+)
+from runner.models.slot_contract import slot_contract_id, slot_storage_id
+
+log = logging.getLogger("runner.control_plane.verification")
+
+
+def _verification_mt5_init_lock_path(env: RunnerEnv) -> Path:
+    return (env.storage_dir / "control_plane" / "verification_mt5_init.lock").resolve()
+
+
+@contextmanager
+def _verification_mt5_init_lock(
+    env: RunnerEnv,
+    *,
+    timeout_sec: float,
+    poll_sec: float = 0.2,
+    stale_sec: float = 300.0,
+):
+    lock_path = _verification_mt5_init_lock_path(env)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "pid": os.getpid(),
+            "acquired_at": time.time(),
+        },
+        ensure_ascii=False,
+    )
+    deadline = time.monotonic() + max(1.0, float(timeout_sec))
+    acquired = False
+
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                stat = lock_path.stat()
+                if (time.time() - float(stat.st_mtime)) > max(30.0, float(stale_sec)):
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            time.sleep(max(0.05, float(poll_sec)))
+
+    if not acquired:
+        raise TimeoutError("verification_mt5_init_lock_timeout")
+
+    try:
+        yield str(lock_path)
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class AccountVerifier:
+    def __init__(self, env: RunnerEnv, *, execution_adapter=None, slot_manager=None, interactive_consumer: bool = False) -> None:
+        self._env = env
+        self._execution_adapter = execution_adapter
+        self._slot_manager = slot_manager
+        self._interactive_consumer = bool(interactive_consumer)
+
+    def _select_slot_id(self, bundle: dict[str, Any]) -> str:
+        sticky = dict(bundle.get("sticky_binding") or {})
+        slot_id = str(bundle.get("slot_id") or bundle.get("preferred_slot_id") or sticky.get("slot_id") or "").strip()
+        if slot_id:
+            return slot_contract_id(slot_id)
+        if self._slot_manager is not None:
+            try:
+                for record in self._slot_manager.list_records():
+                    if record.account_id == str(bundle.get("account_id") or "").strip():
+                        return slot_contract_id(record.slot_id)
+                for record in self._slot_manager.list_records():
+                    if record.state.value in {"EMPTY", "STOPPED", "READY"}:
+                        return slot_contract_id(record.slot_id)
+            except Exception:
+                pass
+        return "slot-01"
+
+    def _resolve_terminal_path(self, slot_id: str) -> str:
+        if self._execution_adapter is not None:
+            try:
+                return str(self._execution_adapter.resolve_terminal_path(slot_id) or "")
+            except Exception:
+                pass
+        base = (self._env.mt5_instances_dir or "").strip()
+        if not base:
+            base = str((Path(__file__).resolve().parents[2] / "engineer" / "slots").resolve())
+        return str((Path(base) / slot_storage_id(slot_id) / "terminal64.exe").resolve())
+
+    def _trace_path(self) -> Path | None:
+        raw = str(os.getenv("RUNNER_VERIFICATION_TRACE_FILE") or "").strip()
+        if not raw:
+            return None
+        try:
+            return Path(raw).resolve()
+        except Exception:
+            return None
+
+    def _write_trace(self, payload: dict[str, Any]) -> None:
+        trace_path = self._trace_path()
+        if trace_path is None:
+            return
+        try:
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            trace_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _record_step(self, payload: dict[str, Any], step: str, status: str, *, started_at: float | None = None, **extra: Any) -> None:
+        entry = {
+            "step": str(step or "").strip(),
+            "status": str(status or "").strip(),
+            "at": time.time(),
+        }
+        if started_at is not None:
+            entry["elapsed_ms"] = int(max(0.0, time.monotonic() - started_at) * 1000)
+        for key, value in extra.items():
+            if value is None:
+                continue
+            entry[key] = value
+        steps = list(payload.get("steps") or [])
+        steps.append(entry)
+        payload["steps"] = steps[-100:]
+        self._write_trace(payload)
+
+    @contextmanager
+    def _trace_step(self, payload: dict[str, Any], step: str, **extra: Any):
+        started_at = time.monotonic()
+        self._record_step(payload, step, "start", **extra)
+        try:
+            yield
+        except Exception as exc:
+            self._record_step(payload, step, "exception", started_at=started_at, error=str(exc)[:500])
+            raise
+        else:
+            self._record_step(payload, step, "end", started_at=started_at)
+
+    def _set_phase(self, payload: dict[str, Any], phase: str, **extra: Any) -> None:
+        payload["phase"] = str(phase or "").strip()
+        payload["updated_at"] = time.time()
+        for key, value in extra.items():
+            if value is None:
+                continue
+            payload[key] = value
+        self._write_trace(payload)
+
+    def _subprocess_enabled(self) -> bool:
+        if self._interactive_consumer:
+            return False
+        raw = str(os.getenv("RUNNER_VERIFICATION_SUBPROCESS_ENABLED") or "").strip().lower()
+        if raw:
+            return raw in {"1", "true", "yes", "on"}
+        return bool(getattr(self._env, "verification_subprocess_enabled", True))
+
+    def _verification_work_dir(self) -> Path:
+        root = (self._env.storage_dir / "verification_subprocess").resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    @staticmethod
+    def _bundle_deadline_at(bundle: dict[str, Any]) -> float:
+        for key in ("verification_deadline_at", "hard_deadline_at", "deadline_at"):
+            try:
+                value = float(bundle.get(key) or 0.0)
+            except Exception:
+                value = 0.0
+            if value > 0.0:
+                return value
+        return 0.0
+
+    @staticmethod
+    def _deadline_remaining_sec(deadline_at: float, *, default_sec: float) -> float:
+        if deadline_at <= 0.0:
+            return max(0.0, float(default_sec))
+        return max(0.0, float(deadline_at) - time.time())
+
+    @staticmethod
+    def _template_terminal_error(templates_root: str | Path | None) -> str:
+        raw = str(templates_root or "").strip()
+        if not raw:
+            return "terminal_template_invalid:TEMPLATES_ROOT_missing"
+        root = Path(raw).expanduser()
+        if not root.is_absolute():
+            root = (Path.cwd() / root).resolve()
+        if not root.is_dir():
+            return f"terminal_template_invalid:TEMPLATES_ROOT_missing:{root}"
+        if not (root / "terminal64.exe").is_file():
+            return f"terminal_template_invalid:terminal64.exe_missing:{root}"
+        return ""
+
+    @staticmethod
+    def _build_subprocess_code() -> str:
+        return r"""
+import json
+import os
+import sys
+from pathlib import Path
+
+payload_path = Path(sys.argv[1])
+bundle = json.loads(payload_path.read_text(encoding='utf-8'))
+os.environ['RUNNER_VERIFICATION_SUBPROCESS_ENABLED'] = '0'
+
+from runner.app.shared.config import RunnerEnv, load_env
+from runner.control_plane.verification import AccountVerifier
+from runner.mt5_adapter.worker_managed import WorkerManagedMT5Adapter
+
+load_env()
+env = RunnerEnv()
+verifier = AccountVerifier(env, execution_adapter=WorkerManagedMT5Adapter(env), slot_manager=None)
+result = verifier.verify(bundle)
+sys.stdout.write(json.dumps(result, ensure_ascii=False))
+"""
+
+    def _verify_in_subprocess(self, bundle: dict[str, Any]) -> dict[str, Any]:
+        work_dir = self._verification_work_dir()
+        suffix = uuid.uuid4().hex
+        payload_path = work_dir / f"{suffix}.json"
+        trace_path = work_dir / f"{suffix}.trace.json"
+        payload_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+        trace_path.write_text("{}", encoding="utf-8")
+
+        child_env = dict(os.environ)
+        child_env["RUNNER_VERIFICATION_SUBPROCESS_ENABLED"] = "0"
+        child_env["RUNNER_VERIFICATION_TRACE_FILE"] = str(trace_path)
+        configured_timeout = max(1.0, float(getattr(self._env, "verification_subprocess_timeout_sec", 10.0) or 10.0))
+        try:
+            bundle_timeout = float(bundle.get("verification_subprocess_timeout_sec") or 0.0)
+        except Exception:
+            bundle_timeout = 0.0
+        if bundle_timeout > 0.0:
+            configured_timeout = min(configured_timeout, max(1.0, bundle_timeout))
+        deadline_at = self._bundle_deadline_at(bundle)
+        remaining_sec = self._deadline_remaining_sec(deadline_at, default_sec=configured_timeout)
+        if deadline_at > 0.0 and remaining_sec < 1.0:
+            slot_id = self._select_slot_id(bundle)
+            return {
+                "account_id": str(bundle.get("account_id") or ""),
+                "slot_id": slot_contract_id(slot_id),
+                "runner_id": self._env.node_id,
+                "broker": str(bundle.get("broker") or ""),
+                "server": str((bundle.get("account") or {}).get("server") or bundle.get("server") or ""),
+                "login": str((bundle.get("account") or {}).get("login") or bundle.get("login") or ""),
+                "verified": False,
+                "reason": "verification_hard_timeout",
+                "phase": "verification_hard_timeout",
+                "verification_deadline_at": deadline_at,
+                "verification_remaining_sec": remaining_sec,
+            }
+        timeout_sec = min(configured_timeout, remaining_sec)
+
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-c", self._build_subprocess_code(), str(payload_path)],
+                cwd=str(Path(__file__).resolve().parents[2]),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            terminal_path = str(bundle.get("terminal_path") or self._resolve_terminal_path(self._select_slot_id(bundle)) or "").strip()
+            slot_id = self._select_slot_id(bundle)
+            try:
+                trace_payload = json.loads(trace_path.read_text(encoding="utf-8"))
+            except Exception:
+                trace_payload = {}
+            last_phase = str(trace_payload.get("phase") or "").strip() if isinstance(trace_payload, dict) else ""
+            trace_updated_at = trace_payload.get("updated_at") if isinstance(trace_payload, dict) else None
+            timeout_payload = dict(trace_payload) if isinstance(trace_payload, dict) else {}
+            timeout_payload.update(
+                {
+                    "phase": "verification_subprocess_timeout",
+                    "subprocess_timeout_sec": timeout_sec,
+                    "subprocess_timeout_last_phase": last_phase,
+                    "subprocess_timeout_trace_updated_at": trace_updated_at,
+                    "subprocess_timeout_child_killed": True,
+                    "updated_at": time.time(),
+                }
+            )
+            try:
+                trace_path.write_text(json.dumps(timeout_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            except Exception:
+                pass
+            return {
+                "account_id": str(bundle.get("account_id") or ""),
+                "slot_id": slot_contract_id(slot_id),
+                "runner_id": self._env.node_id,
+                "broker": str(bundle.get("broker") or ""),
+                "server": str((bundle.get("account") or {}).get("server") or bundle.get("server") or ""),
+                "login": str((bundle.get("account") or {}).get("login") or bundle.get("login") or ""),
+                "verified": False,
+                "reason": "verification_subprocess_timeout",
+                "terminal_path": terminal_path,
+                "phase": "verification_subprocess_timeout",
+                "subprocess_timeout_last_phase": last_phase,
+                "subprocess_timeout_sec": timeout_sec,
+                "subprocess_timeout_child_killed": True,
+            }
+
+        stdout = str(completed.stdout or "").strip()
+        stderr = str(completed.stderr or "").strip()
+        if not stdout:
+            result = {
+                "account_id": str(bundle.get("account_id") or ""),
+                "slot_id": slot_contract_id(self._select_slot_id(bundle)),
+                "runner_id": self._env.node_id,
+                "broker": str(bundle.get("broker") or ""),
+                "server": str((bundle.get("account") or {}).get("server") or bundle.get("server") or ""),
+                "login": str((bundle.get("account") or {}).get("login") or bundle.get("login") or ""),
+                "verified": False,
+                "reason": f"verification_subprocess_exit_{completed.returncode}",
+                "phase": "verification_subprocess_failed",
+            }
+            if stderr:
+                result["stderr"] = stderr
+        else:
+            try:
+                parsed = json.loads(stdout)
+            except Exception:
+                parsed = {
+                    "account_id": str(bundle.get("account_id") or ""),
+                    "slot_id": slot_contract_id(self._select_slot_id(bundle)),
+                    "runner_id": self._env.node_id,
+                    "verified": False,
+                    "reason": "verification_subprocess_invalid_json",
+                    "phase": "verification_subprocess_failed",
+                    "stdout": stdout[:500],
+                }
+                if stderr:
+                    parsed["stderr"] = stderr
+            result = dict(parsed) if isinstance(parsed, dict) else {}
+
+        try:
+            trace_payload = json.loads(trace_path.read_text(encoding="utf-8"))
+        except Exception:
+            trace_payload = {}
+        if isinstance(trace_payload, dict) and trace_payload:
+            for key in ("phase", "updated_at", "mt5_last_error", "config_path", "terminal_path"):
+                if key not in result and trace_payload.get(key) is not None:
+                    result[key] = trace_payload.get(key)
+        return result
+
+    @staticmethod
+    def _stringify_mt5_error(raw: Any) -> str:
+        if raw in (None, "", ()):
+            return ""
+        try:
+            if isinstance(raw, (tuple, list)) and len(raw) >= 2:
+                return f"{raw[0]}:{raw[1]}"
+        except Exception:
+            pass
+        return str(raw)
+
+    def _verify_with_runtime_bootstrap(
+        self,
+        *,
+        account_id: str,
+        login: str,
+        password: str,
+        server: str,
+        broker: str,
+        slot_id: str,
+        terminal_path: str,
+        deadline_at: float = 0.0,
+    ) -> dict[str, Any]:
+        profile_id = account_id or login or "verification"
+        storage_slot_id = slot_storage_id(slot_id)
+        slot_dir = str(Path(terminal_path).resolve().parent)
+        payload = {
+            "account_id": account_id,
+            "slot_id": slot_contract_id(slot_id),
+            "runner_id": self._env.node_id,
+            "broker": broker,
+            "server": server,
+            "login": login,
+            "verified": False,
+            "reason": "",
+            "terminal_path": terminal_path,
+            "phase": "bootstrap_pending",
+        }
+        self._set_phase(payload, "bootstrap_pending")
+        if mt5 is None:
+            payload["reason"] = "mt5_library_unavailable"
+            self._set_phase(payload, "mt5_library_unavailable")
+            return payload
+
+        def remaining(default_sec: float, *, min_required_sec: float = 0.5, phase: str = "verification_hard_timeout") -> float | None:
+            value = self._deadline_remaining_sec(deadline_at, default_sec=default_sec)
+            if deadline_at > 0.0 and value < min_required_sec:
+                payload["reason"] = "verification_hard_timeout"
+                self._set_phase(payload, phase, verification_deadline_at=deadline_at, verification_remaining_sec=value)
+                return None
+            return max(min_required_sec, min(float(default_sec), value))
+
+        try:
+            config_path = str((Path(slot_dir) / "config" / "config.ini").resolve())
+            configured_init_timeout_sec = max(
+                float(self._env.mt5_boot_timeout_sec),
+                float(getattr(self._env, "verification_mt5_init_timeout_sec", self._env.mt5_boot_timeout_sec)),
+            )
+            init_timeout_value = remaining(configured_init_timeout_sec, phase="verification_hard_timeout_before_mt5_init")
+            if init_timeout_value is None:
+                return payload
+            init_timeout_sec = init_timeout_value
+            init_retry_count = max(0, int(getattr(self._env, "verification_mt5_init_retry_count", 1)))
+            lock_timeout_value = remaining(init_timeout_sec, min_required_sec=1.0, phase="verification_hard_timeout_before_mt5_lock")
+            if lock_timeout_value is None:
+                return payload
+            lock_timeout_sec = lock_timeout_value
+            self._set_phase(
+                payload,
+                "mt5_init_lock_wait",
+                mt5_init_lock_timeout_sec=lock_timeout_sec,
+                mt5_init_timeout_sec=init_timeout_sec,
+                mt5_init_retry_count=init_retry_count,
+            )
+            try:
+                with _verification_mt5_init_lock(self._env, timeout_sec=lock_timeout_sec) as lock_path:
+                    self._set_phase(payload, "mt5_init_lock_acquired", mt5_init_lock_path=lock_path)
+                    warm_attach = _terminal_running(terminal_path)
+                    initialized = False
+                    warm_attach_timeout_sec = min(
+                        init_timeout_sec,
+                        max(1.0, float(getattr(self._env, "verification_warm_attach_timeout_sec", 5.0) or 5.0)),
+                    )
+                    if warm_attach:
+                        self._set_phase(payload, "mt5_initialize", config_path=config_path, mt5_init_mode="warm_attach")
+                        with self._trace_step(
+                            payload,
+                            "mt5_initialize_warm_attach",
+                            terminal_running=True,
+                            timeout_sec=warm_attach_timeout_sec,
+                        ):
+                            initialized = _safe_mt5_init_with_retry(
+                                terminal_path=terminal_path,
+                                slot_dir=slot_dir,
+                                timeout_sec=warm_attach_timeout_sec,
+                                config_path=config_path,
+                                log=log,
+                                boot_wait_sec=self._env.mt5_init_boot_wait_sec,
+                                max_retries=0,
+                                kill_terminal_on_retry=False,
+                                spawn_terminal=False,
+                                login=None,
+                                password="",
+                                server="",
+                            )
+                        if not initialized:
+                            last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
+                            self._set_phase(payload, "warm_attach_failed", mt5_last_error=last_error)
+                            if login and password and server:
+                                self._set_phase(
+                                    payload,
+                                    "mt5_initialize",
+                                    config_path=config_path,
+                                    mt5_init_mode="warm_attach_direct_credentials",
+                                )
+                                with self._trace_step(
+                                    payload,
+                                    "mt5_initialize_warm_attach_direct_credentials",
+                                    terminal_running=True,
+                                    timeout_sec=warm_attach_timeout_sec,
+                                ):
+                                    initialized = _safe_mt5_init_with_retry(
+                                        terminal_path=terminal_path,
+                                        slot_dir=slot_dir,
+                                        timeout_sec=warm_attach_timeout_sec,
+                                        config_path=config_path,
+                                        log=log,
+                                        boot_wait_sec=0.0,
+                                        max_retries=0,
+                                        kill_terminal_on_retry=False,
+                                        spawn_terminal=False,
+                                        login=login,
+                                        password=password,
+                                        server=server,
+                                    )
+                                if not initialized:
+                                    direct_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
+                                    if "authorization failed" in direct_error.lower():
+                                        payload["reason"] = "login_returned_false"
+                                        self._set_phase(payload, "mt5_login_failed", mt5_last_error=direct_error)
+                                        return payload
+                                    self._set_phase(payload, "warm_attach_direct_credentials_failed", mt5_last_error=direct_error)
+
+                    if not initialized:
+                        template_error = self._template_terminal_error(self._env.templates_root)
+                        if template_error:
+                            payload["reason"] = template_error
+                            self._set_phase(payload, "terminal_template_invalid", terminal_template_error=template_error)
+                            return payload
+                        self._set_phase(payload, "slot_cleanup_start")
+                        with self._trace_step(payload, "slot_cleanup_runtime"):
+                            self._cleanup_slot_runtime(slot_id=slot_id, terminal_path=terminal_path)
+                        init_timeout_value = remaining(configured_init_timeout_sec, phase="verification_hard_timeout_before_spawn")
+                        if init_timeout_value is None:
+                            return payload
+                        init_timeout_sec = init_timeout_value
+                        self._set_phase(payload, "slot_cleanup_end")
+                        self._set_phase(payload, "prepare_files")
+                        with self._trace_step(payload, "prepare_files"):
+                            prepare_files(
+                                slot_dir=slot_dir,
+                                login=int(login),
+                                password=password,
+                                server=server,
+                                templates_root=self._env.templates_root,
+                                runtime_log=log,
+                                profile_id=profile_id,
+                                slot_id=storage_slot_id,
+                            )
+                        self._set_phase(payload, "sanitize_verification_slot")
+                        with self._trace_step(payload, "sanitize_verification_slot"):
+                            sanitize_slot_for_verification(
+                                terminal_path,
+                                server=server,
+                                templates_root=self._env.templates_root,
+                            )
+                        self._set_phase(payload, "mt5_initialize", config_path=config_path, mt5_init_mode="spawn_then_login")
+                        with self._trace_step(payload, "mt5_initialize_spawn_then_login", terminal_running=_terminal_running(terminal_path)):
+                            initialized = _safe_mt5_init_with_retry(
+                                terminal_path=terminal_path,
+                                slot_dir=slot_dir,
+                                timeout_sec=init_timeout_sec,
+                                config_path=config_path,
+                                log=log,
+                                boot_wait_sec=self._env.mt5_init_boot_wait_sec,
+                                max_retries=init_retry_count,
+                                kill_terminal_on_retry=False,
+                                cleanup_on_ipc_retry=False,
+                                spawn_terminal=True,
+                                login=login,
+                                password=password,
+                                server=server,
+                            )
+                    if not initialized:
+                        last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
+                        payload["reason"] = f"terminal_initialize_failed:{last_error}" if last_error else "terminal_initialize_failed"
+                        self._set_phase(payload, "mt5_initialize_failed", mt5_last_error=last_error)
+                        return payload
+                    configured_login_timeout_sec = max(1.0, float(getattr(self._env, "mt5_login_timeout_sec", self._env.mt5_boot_timeout_sec)))
+                    login_timeout_value = remaining(configured_login_timeout_sec, min_required_sec=1.0, phase="verification_hard_timeout_before_login")
+                    if login_timeout_value is None:
+                        return payload
+                    login_timeout_sec = login_timeout_value
+                    self._set_phase(payload, "mt5_login", login_timeout_sec=login_timeout_sec)
+                    with self._trace_step(payload, "mt5_login", login_timeout_sec=login_timeout_sec):
+                        ok_login, why_login = mt5_login_with_timeout(
+                            mt5,
+                            int(login),
+                            password,
+                            server,
+                            login_timeout_sec,
+                            log,
+                            storage_slot_id,
+                            profile_id,
+                        )
+                    if not ok_login:
+                        payload["reason"] = why_login or "mt5_login_failed"
+                        last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
+                        self._set_phase(payload, "mt5_login_failed", mt5_last_error=last_error)
+                        return payload
+                    self._set_phase(payload, "verify_login_session")
+                    with self._trace_step(payload, "verify_login_session"):
+                        ok_verify, why_verify = verify_login_session(
+                            mt5,
+                            int(login),
+                            server,
+                            log,
+                            storage_slot_id,
+                            profile_id,
+                        )
+                    if not ok_verify:
+                        payload["reason"] = why_verify or "mt5_verify_failed"
+                        self._set_phase(payload, "verify_login_failed")
+                        return payload
+            except TimeoutError:
+                payload["reason"] = "verification_mt5_init_lock_timeout"
+                self._set_phase(payload, "mt5_init_lock_timeout")
+                return payload
+            self._set_phase(payload, "broker_wait")
+            broker_timeout_value = remaining(float(self._env.mt5_connect_timeout_sec), min_required_sec=0.5, phase="verification_hard_timeout_before_broker_wait")
+            if broker_timeout_value is None:
+                return payload
+            with self._trace_step(payload, "broker_wait", timeout_sec=broker_timeout_value):
+                connected = _wait_for_broker_connection(
+                    profile_id=profile_id,
+                    slot_id=storage_slot_id,
+                    slot_dir=slot_dir,
+                    timeout_sec=broker_timeout_value,
+                    log=log,
+                )
+            if not connected:
+                payload["reason"] = "broker_connection_timeout"
+                self._set_phase(payload, "broker_wait_failed")
+                return payload
+            payload["verified"] = True
+            payload["reason"] = "ok"
+            with self._trace_step(payload, "account_info"):
+                account_info = mt5.account_info()
+            with self._trace_step(payload, "terminal_info"):
+                terminal_info = mt5.terminal_info()
+            if account_info is not None:
+                try:
+                    payload["account_info"] = account_info._asdict()
+                except Exception:
+                    payload["account_info"] = {}
+            if terminal_info is not None:
+                try:
+                    payload["terminal_info"] = terminal_info._asdict()
+                except Exception:
+                    payload["terminal_info"] = {}
+            self._set_phase(payload, "verified")
+            return payload
+        except Exception as exc:
+            payload["reason"] = str(exc) or "verification_bootstrap_failed"
+            self._set_phase(payload, "exception")
+            return payload
+        finally:
+            self._write_trace(payload)
+            try:
+                if mt5 is not None:
+                    mt5.shutdown()
+            except Exception:
+                pass
+
+    def _cleanup_slot_runtime(self, *, slot_id: str, terminal_path: str) -> None:
+        slot_root = str(Path(terminal_path).resolve().parent)
+        try:
+            kill_existing_terminal(slot_root)
+        except Exception:
+            pass
+        try:
+            sanitize_slot_for_warm_prewarm(
+                str(Path(slot_root) / "terminal64.exe"),
+                server=str(getattr(self._env, "mt5_warm_server", "") or "").strip(),
+                templates_root=getattr(self._env, "templates_root", None),
+            )
+        except Exception:
+            pass
+        try:
+            clear_slot_execution_artifacts(self._env, slot_id)
+        except Exception:
+            pass
+
+    def verify(self, bundle: dict[str, Any]) -> dict[str, Any]:
+        account = dict(bundle.get("account") or bundle.get("bundle") or bundle)
+        account_id = str(account.get("account_id") or bundle.get("account_id") or "").strip()
+        login = str(account.get("login") or "").strip()
+        password = str(account.get("password") or "").strip()
+        server = str(account.get("server") or "").strip()
+        broker = str(account.get("broker") or bundle.get("broker") or "").strip()
+        slot_id = self._select_slot_id(bundle)
+        terminal_path = self._resolve_terminal_path(slot_id)
+
+        payload = {
+            "account_id": account_id,
+            "slot_id": slot_contract_id(slot_id),
+            "runner_id": self._env.node_id,
+            "broker": broker,
+            "server": server,
+            "login": login,
+            "verified": False,
+            "reason": "",
+            "terminal_path": terminal_path,
+        }
+        if not login or not password or not server:
+            payload["reason"] = "account_bundle_incomplete"
+            return payload
+        if self._subprocess_enabled():
+            return self._verify_in_subprocess(bundle)
+        return self._verify_with_runtime_bootstrap(
+            account_id=account_id,
+            login=login,
+            password=password,
+            server=server,
+            broker=broker,
+            slot_id=slot_id,
+            terminal_path=terminal_path,
+            deadline_at=self._bundle_deadline_at(bundle),
+        )

@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from runner.models.slot_runtime import SlotFailureCategory, SlotRuntimeRecord, SlotState
+
+
+def _slot_number(slot_id: Any) -> int | None:
+    raw = str(slot_id or "").strip().lower()
+    if not raw:
+        return None
+    digits = ""
+    if raw.startswith(("slot-", "slot_")):
+        digits = raw[5:]
+    elif raw.startswith("slot"):
+        digits = raw[4:]
+    elif raw.isdigit():
+        digits = raw
+    digits = "".join(ch for ch in digits if ch.isdigit())
+    if not digits:
+        return None
+    try:
+        return int(digits)
+    except Exception:
+        return None
+
+
+def slot_storage_id(slot_id: Any) -> str:
+    raw = str(slot_id or "").strip()
+    if not raw:
+        return ""
+    number = _slot_number(raw)
+    if number is not None:
+        return f"slot_{number:02d}"
+    return raw.replace("-", "_")
+
+
+def slot_contract_id(slot_id: Any) -> str:
+    raw = str(slot_id or "").strip()
+    if not raw:
+        return ""
+    number = _slot_number(raw)
+    if number is not None:
+        return f"slot-{number:02d}"
+    return raw.replace("_", "-")
+
+
+def slot_control_plane_state(state: SlotState | str | None) -> str:
+    raw = str(state.value if isinstance(state, SlotState) else state or "").strip().upper()
+    if raw in {SlotState.EMPTY.value, SlotState.READY.value, SlotState.STOPPED.value}:
+        return "ready"
+    if raw in {SlotState.PREPARING.value, SlotState.VERIFYING.value, SlotState.ACTIVE.value, SlotState.STOPPING.value}:
+        return "allocated"
+    if raw in {SlotState.DEGRADED.value, SlotState.REBUILDING.value}:
+        return "degraded"
+    if raw == SlotState.BROKEN.value:
+        return "broken"
+    return raw.lower() or "unknown"
+
+
+def _safe_float(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _available_for_new_account(record: SlotRuntimeRecord) -> bool:
+    if slot_control_plane_state(record.state) != "ready":
+        return False
+    if record.binding:
+        return False
+    if str(record.sticky_account_id or "").strip():
+        return False
+    return True
+
+
+def slot_inventory_entry(
+    record: SlotRuntimeRecord,
+    *,
+    now: float | None = None,
+    recent_recovery_window_sec: float = 180.0,
+) -> dict[str, Any]:
+    observed_at = float(now if now is not None else time.time())
+    liveness = dict(record.metadata.get("mt5_liveness") or {})
+    liveness_state = str(liveness.get("state") or "").strip().lower()
+    liveness_reason = str(liveness.get("reason") or "").strip()
+    recycle = dict(liveness.get("recycle") or {})
+    recovery_status = str(record.metadata.get("mt5_recovery_status") or "").strip().lower()
+    recovery_attempts = int(record.metadata.get("mt5_recovery_attempts") or 0)
+    retry_after = _safe_float(record.metadata.get("mt5_recovery_retry_after"))
+    last_attempt_at = _safe_float(record.metadata.get("mt5_recovery_last_attempt_at"))
+    last_failed_at = _safe_float(record.metadata.get("mt5_recovery_last_failed_at"))
+    last_recovered_at = _safe_float(record.metadata.get("mt5_recovery_last_recovered_at"))
+    last_healthy_at = _safe_float(record.metadata.get("mt5_last_healthy_at"))
+    bound_account_id = record.binding.account_id if record.binding else ""
+    bound_deployment_id = record.binding.deployment_id if record.binding else ""
+    active_account_id = bound_account_id if record.binding and record.state == SlotState.ACTIVE else ""
+    parking_state = str(record.metadata.get("parking_state") or "").strip()
+    parking_login = str(record.metadata.get("parking_login") or "").strip()
+    parking_server = str(record.metadata.get("parking_server") or "").strip()
+    verification_account_id = str(record.metadata.get("verification_account_id") or "").strip()
+    verification_job_id = str(record.metadata.get("verification_job_id") or "").strip()
+    verification_trace_id = str(record.metadata.get("verification_trace_id") or "").strip()
+    verification_status = str(record.metadata.get("verification_status") or "").strip()
+    account_id = bound_account_id or (verification_account_id if record.state == SlotState.VERIFYING else "")
+    if not liveness_state and record.failure_category == SlotFailureCategory.MT5:
+        liveness_state = "broken" if record.state == SlotState.BROKEN else "degraded"
+    if not liveness_reason and record.failure_category == SlotFailureCategory.MT5:
+        liveness_reason = str(record.last_reason or "").strip()
+    retry_pending = retry_after > observed_at
+    recently_recovered = last_recovered_at > 0.0 and (observed_at - last_recovered_at) <= max(30.0, float(recent_recovery_window_sec))
+    mt5_observed = bool(record.binding or liveness or recovery_status or retry_after or last_recovered_at or record.failure_category == SlotFailureCategory.MT5)
+    return {
+        "slot_id": slot_contract_id(record.slot_id),
+        "storage_slot_id": slot_storage_id(record.slot_id),
+        "runner_state": record.state.value,
+        "control_plane_state": slot_control_plane_state(record.state),
+        "state_version": int(record.state_version or 0),
+        "account_id": account_id,
+        "active_account_id": active_account_id,
+        "deployment_id": bound_deployment_id,
+        "sticky_account_id": record.sticky_account_id,
+        "parking_login": parking_login,
+        "parking_server": parking_server,
+        "parking_state": parking_state,
+        "parking_is_sticky_owner": bool(record.metadata.get("parking_is_sticky_owner", False)),
+        "parking_allow_trading": bool(record.metadata.get("parking_allow_trading", False)),
+        "terminal_path": record.terminal_path,
+        "worker_pid": record.worker_pid,
+        "last_reason": record.last_reason,
+        "last_error": record.last_error,
+        "failure_category": record.failure_category,
+        "updated_at": record.updated_at,
+        "has_binding": bool(record.binding),
+        "available_for_new_account": _available_for_new_account(record),
+        "verification_job_id": verification_job_id,
+        "verification_account_id": verification_account_id,
+        "verification_trace_id": verification_trace_id,
+        "verification_status": verification_status,
+        "verification_attempt": int(record.metadata.get("verification_attempt") or 0),
+        "verification_failure_count": int(record.metadata.get("verification_failure_count") or 0),
+        "mt5_observed": mt5_observed,
+        "mt5_liveness_state": liveness_state,
+        "mt5_liveness_reason": liveness_reason,
+        "mt5_recycle_required": bool(recycle.get("required")),
+        "mt5_recycle_scope": str(recycle.get("scope") or "").strip().lower(),
+        "mt5_recovery_status": recovery_status,
+        "mt5_recovery_attempts": recovery_attempts,
+        "mt5_recovery_retry_after": retry_after,
+        "mt5_recovery_retry_pending": retry_pending,
+        "mt5_recovery_last_attempt_at": last_attempt_at,
+        "mt5_recovery_last_failed_at": last_failed_at,
+        "mt5_recovery_last_recovered_at": last_recovered_at,
+        "mt5_last_healthy_at": last_healthy_at,
+        "mt5_last_recovery_reason": str(record.metadata.get("last_mt5_recovery_reason") or "").strip(),
+        "mt5_last_recovery_error": str(record.metadata.get("last_mt5_recovery_error") or "").strip(),
+        "mt5_recently_recovered": recently_recovered,
+    }
+
+
+def summarize_mt5_recovery(
+    records: list[SlotRuntimeRecord],
+    *,
+    now: float | None = None,
+    recent_recovery_window_sec: float = 180.0,
+) -> dict[str, Any]:
+    observed_at = float(now if now is not None else time.time())
+    summary = {
+        "observed_slots": 0,
+        "healthy_slots": 0,
+        "degraded_slots": 0,
+        "broken_slots": 0,
+        "recovering_slots": 0,
+        "failed_slots": 0,
+        "retry_pending_slots": 0,
+        "recently_recovered_slots": 0,
+        "problem_slots": [],
+    }
+    for record in records:
+        entry = slot_inventory_entry(
+            record,
+            now=observed_at,
+            recent_recovery_window_sec=recent_recovery_window_sec,
+        )
+        if not bool(entry.get("mt5_observed")):
+            continue
+        summary["observed_slots"] += 1
+        state = str(entry.get("mt5_liveness_state") or "").strip().lower()
+        if state == "healthy":
+            summary["healthy_slots"] += 1
+        elif state == "degraded":
+            summary["degraded_slots"] += 1
+        elif state == "broken":
+            summary["broken_slots"] += 1
+
+        status = str(entry.get("mt5_recovery_status") or "").strip().lower()
+        if status == "recovering":
+            summary["recovering_slots"] += 1
+        if status == "failed":
+            summary["failed_slots"] += 1
+        if bool(entry.get("mt5_recovery_retry_pending")):
+            summary["retry_pending_slots"] += 1
+        if bool(entry.get("mt5_recently_recovered")):
+            summary["recently_recovered_slots"] += 1
+
+        if (
+            state in {"degraded", "broken"}
+            or status in {"recovering", "failed"}
+            or bool(entry.get("mt5_recovery_retry_pending"))
+        ):
+            summary["problem_slots"].append(
+                {
+                    "slot_id": entry["slot_id"],
+                    "storage_slot_id": entry["storage_slot_id"],
+                    "account_id": entry["account_id"],
+                    "deployment_id": entry["deployment_id"],
+                    "control_plane_state": entry["control_plane_state"],
+                    "mt5_liveness_state": entry["mt5_liveness_state"],
+                    "mt5_liveness_reason": entry["mt5_liveness_reason"],
+                    "mt5_recovery_status": entry["mt5_recovery_status"],
+                    "mt5_recovery_retry_pending": entry["mt5_recovery_retry_pending"],
+                    "mt5_last_recovery_error": entry["mt5_last_recovery_error"],
+                }
+            )
+    return summary
