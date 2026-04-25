@@ -186,22 +186,22 @@ Note: `node_watchdog.py` was archived on 2026-04-25 to
 `archive/dead_telegram_20260425/runner/app/orchestrator/node_watchdog.py`
 because no runtime path imported it.
 
-Auxiliary app scripts:
+Auxiliary app scripts (runtime-adjacent helpers, not operator tooling):
 
 - `runner/app/check_connectivity.py`
-- `runner/app/engine_loader.py`
-- `runner/app/gateway/command_normalize.py`
-- `runner/app/gateway/redis_listener.py`
+- `runner/app/engine_loader.py` (now also owns `get_base_dir`, formerly in
+  `runner/app/slot_discovery.py`; merged on 2026-04-25 by cleanup commit 4)
+- `runner/app/gateway/command_normalize.py` (LEGACY split-stack)
+- `runner/app/gateway/redis_listener.py` (LEGACY split-stack)
 - `runner/app/recycle_slots.py`
-- `runner/app/slot_discovery.py`
 - `runner/app/session_shards.py`
 - `runner/app/session_shard_report.py`
-- `runner/app/register_runner.py`
-- `runner/app/seed_slots.py`
-- `runner/app/sandbox_recovery_flow.py`
-- `runner/app/stress_watch.py`
-- `runner/app/verification_probe.py`
-- `runner/app/verification_stress.py`
+
+Operator entrypoints now live exclusively under `runner/tools/`. The legacy
+`runner/app/*.py` re-export shims (`register_runner`, `seed_slots`,
+`stress_watch`, `sandbox_recovery_flow`, `verification_probe`,
+`verification_stress`) were removed on 2026-04-25 by cleanup commit 4. Use
+`python -m runner.tools.<name>` instead.
 
 ## 11. Shared Runtime Utilities
 

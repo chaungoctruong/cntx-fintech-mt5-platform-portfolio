@@ -13,14 +13,29 @@ import os
 import sys
 from pathlib import Path
 
-try:
-    from .slot_discovery import get_base_dir
-except Exception:
-    # Support running this module from within `runner/app` (top-level import context)
-    from slot_discovery import get_base_dir
-
-RUNNER_AVAILABLE_BOTS_KEY = "runner:available_bots"
 log = logging.getLogger(__name__)
+
+
+def get_base_dir(this_file: Path) -> Path:
+    """
+    Resolve project root (the directory that contains `engineer/`) to avoid
+    `spider/spider` double-nesting. Walks up from `this_file` until a parent
+    contains an `engineer/` subdir. Falls back to two levels up if no such
+    parent is found, which mirrors the original layout where this file sits at
+    `spider/runner/app/engine_loader.py` and the project root is `spider/`.
+
+    This used to live in the now-removed `runner/app/slot_discovery.py`; it
+    was inlined here on 2026-04-25 because `engine_loader` was its only caller.
+    """
+    this_file = Path(this_file).resolve()
+    for p in this_file.parents:
+        try:
+            engineer_dir = p / "engineer"
+            if engineer_dir.exists() and engineer_dir.is_dir():
+                return p.resolve()
+        except (OSError, RuntimeError):
+            continue
+    return this_file.parents[2] if len(this_file.parents) > 2 else this_file.parent
 
 
 def get_project_root() -> Path:
@@ -30,14 +45,14 @@ def get_project_root() -> Path:
         p = Path(env_root).resolve()
         if p.is_dir():
             return p
-    # Giống slot_discovery: đi lên từ file này đến khi gặp thư mục có con "engineer" → đọc được engineer dù chạy từ NSSM/CWD khác
+    # Đi lên từ file này đến khi gặp thư mục có con "engineer" → đọc được engineer dù chạy từ NSSM/CWD khác.
     this_file = Path(__file__).resolve()
     base = get_base_dir(this_file)
     return base
 
 
 # Fallback cố định khi chạy từ NSSM/khác thư mục (runner luôn tìm đến engineer đúng chỗ)
-_ENGINEER_FALLBACK = Path(r"C:\he_thong_spider\spider\spider\engineer")
+_ENGINEER_FALLBACK = get_project_root() / "engineer"
 
 
 def get_engineer_dir() -> Path:
@@ -117,51 +132,6 @@ def get_engine_src_path(bot_code: str) -> Path:
             f"[CRITICAL] Khong tim thay code cho bot '{bot_code}'. Vui long kiem tra ten folder trong thu muc engineer."
         )
     return root
-
-
-def get_strategy_mapping() -> dict[str, str]:
-    """
-    Quét engineer/, chỉ nhận folder bot hợp lệ (có bootstrap.py + runner_impl/runner).
-    Với mỗi bot: đọc .env hoặc bot_framework.env, lấy BOT_ID (ưu tiên) hoặc STRATEGY_ID.
-    Trả về { id_từ_env: đường_dẫn_tuyệt_đối_của_bot_root }.
-    Luôn thêm mapping folder_name -> path để tương thích ngược.
-    """
-    result: dict[str, str] = {}
-    engineer_dir = get_engineer_dir()
-    if not engineer_dir.exists() or not engineer_dir.is_dir():
-        return result
-    for bot_code in get_available_bot_codes():
-        try:
-            root = _resolve_bot_root(engineer_dir, bot_code)
-        except Exception:
-            continue
-        if root is None:
-            continue
-        path_abs = str(root.resolve())
-        result[bot_code] = path_abs
-        bot_folder = engineer_dir / bot_code
-        env_id: str | None = None
-        for env_name in (".env", "bot_framework.env"):
-            env_file = bot_folder / env_name
-            if not env_file.exists() or not env_file.is_file():
-                continue
-            try:
-                content = env_file.read_text(encoding="utf-8", errors="ignore")
-                for line in content.splitlines():
-                    s = line.strip()
-                    if s.startswith("BOT_ID="):
-                        env_id = s.split("=", 1)[1].strip().strip("'\"").strip()
-                        break
-                    if s.startswith("STRATEGY_ID=") and env_id is None:
-                        env_id = s.split("=", 1)[1].strip().strip("'\"").strip()
-                if env_id:
-                    break
-            except Exception:
-                continue
-        if env_id and env_id not in result:
-            result[env_id] = path_abs
-        log.info("[STRATEGY_MAP] Loaded ID '%s' -> %s", env_id or bot_code, path_abs)
-    return result
 
 
 def add_engine_to_syspath(bot_code: str) -> None:
