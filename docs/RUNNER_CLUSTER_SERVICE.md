@@ -97,6 +97,22 @@ The installer resolves repo-relative defaults first and supports env overrides:
 - `RUNNER_PROFILE_CLASS`
 - `RUNNER_API_PORT`
 - `RUNNER_BRIDGE_PORT`
+- `RUNNER_VERSION`     (defaults to repo-root `VERSION` file content)
+- `RUNNER_GIT_SHA`     (defaults to `git rev-parse --short HEAD` if git is available)
+- `RUNNER_BUILD_TIME`  (defaults to current UTC ISO8601 at install time)
+
+The 3 `RUNNER_*` build identity vars are stamped into the NSSM service
+environment so `node_control` reports them in the heartbeat / runner
+registration payload (`payload.version` and `payload.capabilities.runner_*`).
+This lets the Linux control plane canary deploy by version per runner node
+and block routing to runners running stale code.
+
+To verify the current runner build identity:
+
+```powershell
+cd C:\hethongspider\spider-windows
+python -m runner.tools.print_version --pretty
+```
 
 Typical override example:
 

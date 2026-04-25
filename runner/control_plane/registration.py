@@ -7,6 +7,7 @@ import threading
 import time
 from typing import Any, Iterable
 
+from runner._version import runner_version_info
 from runner.models.slot_contract import slot_contract_id, slot_control_plane_state, slot_inventory_entry
 from runner.models.slot_runtime import RunnerProfileClass, SlotRuntimeRecord, runner_profile_supports
 
@@ -82,6 +83,7 @@ def build_runner_registration_payload(
         _slot_registration(record, runner_profile=runner_profile, now=observed_at)
         for record in records
     ]
+    version = runner_version_info()
     capabilities = {
         "control_plane_consumer_count": int(env.control_plane_consumer_count),
         "heartbeat_sec": int(env.heartbeat_sec),
@@ -89,6 +91,9 @@ def build_runner_registration_payload(
         "bot_snapshot_sec": float(env.bot_snapshot_sec),
         "max_slots": int(env.max_slots),
         "scale_vps": scale,
+        "runner_version": version["runner_version"],
+        "runner_git_sha": version["runner_git_sha"],
+        "runner_build_time": version["runner_build_time"],
     }
     return {
         "runner_id": runner_id,
@@ -103,10 +108,12 @@ def build_runner_registration_payload(
             "python",
             "watchdog",
             f"profile:{str(runner_profile or '').lower()}",
+            f"version:{version['runner_version']}",
         ],
         "capabilities": capabilities,
         "max_slots": int(env.max_slots),
         "slots": slots,
+        "version": version,
     }
 
 

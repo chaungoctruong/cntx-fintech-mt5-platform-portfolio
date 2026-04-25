@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 import time
@@ -474,6 +475,48 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertEqual(normal["slots"][0]["allowed_profile_classes"], ["light", "normal"])
             self.assertEqual(heavy["supported_profiles"], ["light", "normal", "heavy"])
             self.assertEqual(heavy["slots"][0]["allowed_profile_classes"], ["light", "normal", "heavy"])
+
+    def test_build_runner_registration_payload_includes_version_metadata(self) -> None:
+        from runner import _version as runner_version_module
+
+        with runner_test_env(max_slots=1, extra_env={"NODE_ID": "runner-win-01"}) as (env, _root):
+            record = SlotRuntimeRecord(
+                slot_id="slot_01",
+                runner_id=env.node_id,
+                runner_profile="normal",
+                state=SlotState.READY,
+            )
+            previous_env = {
+                "RUNNER_VERSION": os.environ.get("RUNNER_VERSION"),
+                "RUNNER_GIT_SHA": os.environ.get("RUNNER_GIT_SHA"),
+                "RUNNER_BUILD_TIME": os.environ.get("RUNNER_BUILD_TIME"),
+            }
+            os.environ["RUNNER_VERSION"] = "1.2.3"
+            os.environ["RUNNER_GIT_SHA"] = "deadbee"
+            os.environ["RUNNER_BUILD_TIME"] = "2026-04-25T10:42:11Z"
+            runner_version_module.reset_cache_for_tests()
+            try:
+                payload = build_runner_registration_payload(
+                    env=env,
+                    runner_id=env.node_id,
+                    runner_profile="normal",
+                    records=[record],
+                    scale_vps={"accepting_new_accounts": True},
+                )
+                self.assertEqual(payload["version"]["runner_version"], "1.2.3")
+                self.assertEqual(payload["version"]["runner_git_sha"], "deadbee")
+                self.assertEqual(payload["version"]["runner_build_time"], "2026-04-25T10:42:11Z")
+                self.assertEqual(payload["capabilities"]["runner_version"], "1.2.3")
+                self.assertEqual(payload["capabilities"]["runner_git_sha"], "deadbee")
+                self.assertEqual(payload["capabilities"]["runner_build_time"], "2026-04-25T10:42:11Z")
+                self.assertIn("version:1.2.3", payload["capability_tags"])
+            finally:
+                for key, original in previous_env.items():
+                    if original is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = original
+                runner_version_module.reset_cache_for_tests()
 
     def test_registration_agent_posts_only_when_signature_changes(self) -> None:
         with runner_test_env(

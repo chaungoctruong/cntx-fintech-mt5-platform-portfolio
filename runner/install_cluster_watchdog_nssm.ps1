@@ -4,6 +4,9 @@ param(
     [string]$RunnerProfile,
     [int]$ApiPort,
     [int]$BridgePort,
+    [string]$RunnerVersion,
+    [string]$RunnerGitSha,
+    [string]$RunnerBuildTime,
     [switch]$StartNow,
     [switch]$Remove,
     [switch]$NoAutoStart
@@ -27,6 +30,39 @@ if (-not $PSBoundParameters.ContainsKey('BridgePort')) {
 $runnerRoot = (Resolve-Path (Join-Path $PSScriptRoot '.')).Path
 $repoRoot = (Resolve-Path (Join-Path $runnerRoot '..')).Path
 $serviceLogDir = Join-Path $runnerRoot 'logs\service'
+
+function Get-RepoVersion {
+    param([string]$RepoRoot)
+    $versionFile = Join-Path $RepoRoot 'VERSION'
+    if (Test-Path $versionFile) {
+        $text = (Get-Content -Raw -Path $versionFile -ErrorAction SilentlyContinue).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($text)) { return $text }
+    }
+    return 'unknown'
+}
+
+function Get-RepoGitSha {
+    param([string]$RepoRoot)
+    try {
+        $sha = git -C $RepoRoot rev-parse --short HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($sha)) {
+            return $sha.Trim()
+        }
+    } catch {
+        # git not available; fall through
+    }
+    return 'unknown'
+}
+
+if ([string]::IsNullOrWhiteSpace($RunnerVersion)) {
+    $RunnerVersion = if ($env:RUNNER_VERSION) { $env:RUNNER_VERSION } else { Get-RepoVersion -RepoRoot $repoRoot }
+}
+if ([string]::IsNullOrWhiteSpace($RunnerGitSha)) {
+    $RunnerGitSha = if ($env:RUNNER_GIT_SHA) { $env:RUNNER_GIT_SHA } else { Get-RepoGitSha -RepoRoot $repoRoot }
+}
+if ([string]::IsNullOrWhiteSpace($RunnerBuildTime)) {
+    $RunnerBuildTime = if ($env:RUNNER_BUILD_TIME) { $env:RUNNER_BUILD_TIME } else { (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") }
+}
 
 function Resolve-SpiderPath {
     param(
@@ -210,7 +246,10 @@ Set-NssmValue -NssmPath $nssmPath -Arguments @(
     ("RUNNER_BRIDGE_PORT={0}" -f $BridgePort),
     ("SPIDER_CLUSTER_SERVICE={0}" -f $ServiceName),
     ("SPIDER_WATCHDOG={0}" -f $watchdogPath),
-    ("SPIDER_PYTHON={0}" -f $pythonPath)
+    ("SPIDER_PYTHON={0}" -f $pythonPath),
+    ("RUNNER_VERSION={0}" -f $RunnerVersion),
+    ("RUNNER_GIT_SHA={0}" -f $RunnerGitSha),
+    ("RUNNER_BUILD_TIME={0}" -f $RunnerBuildTime)
 )
 
 if ($StartNow) {
@@ -231,4 +270,7 @@ $status = Get-Service -Name $ServiceName -ErrorAction Stop
     api_port = $ApiPort
     bridge_port = $BridgePort
     log_dir = $serviceLogDir
+    runner_version = $RunnerVersion
+    runner_git_sha = $RunnerGitSha
+    runner_build_time = $RunnerBuildTime
 } | Format-List
