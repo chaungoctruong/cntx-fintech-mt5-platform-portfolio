@@ -216,6 +216,22 @@ def setup_isolated_logger(
     return log
 
 
+def close_logger_handlers(log: logging.Logger) -> None:
+    for handler in list(log.handlers):
+        try:
+            handler.flush()
+        except Exception:
+            pass
+        try:
+            handler.close()
+        except Exception:
+            pass
+        try:
+            log.removeHandler(handler)
+        except Exception:
+            pass
+
+
 def get_gateway_logger(logs_dir: Path) -> logging.Logger:
     return setup_isolated_logger(
         "gateway",
@@ -362,17 +378,3 @@ def detach_named_logger_handlers(attached: dict[str, list[logging.Handler]] | No
                 lg.removeHandler(handler)
 
 
-def get_account_trade_logger(
-    slot_id: str,
-    account_login: str,
-    profile_id: str,
-    logs_dir: Path,
-) -> logging.Logger:
-    safe = sanitize_account_login_for_filename(account_login, profile_id)
-    accounts_dir = logs_dir / "accounts"
-    _ensure_dir(accounts_dir)
-    return setup_isolated_logger(
-        "trade_acct_%s" % safe,
-        accounts_dir / ("%s.log" % safe),
-        level=_env_log_level(logging.INFO),
-    )

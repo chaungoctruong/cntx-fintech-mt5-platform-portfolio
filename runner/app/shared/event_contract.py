@@ -3,18 +3,55 @@ from __future__ import annotations
 import time
 from typing import Any, Mapping
 
+try:
+    from runner.models.slot_contract import slot_contract_id, slot_storage_id
+except Exception:
+    def _slot_number(slot_id: Any) -> int | None:
+        raw = str(slot_id or "").strip().lower()
+        if not raw:
+            return None
+        digits = ""
+        if raw.startswith(("slot-", "slot_")):
+            digits = raw[5:]
+        elif raw.startswith("slot"):
+            digits = raw[4:]
+        elif raw.isdigit():
+            digits = raw
+        digits = "".join(ch for ch in digits if ch.isdigit())
+        if not digits:
+            return None
+        try:
+            return int(digits)
+        except Exception:
+            return None
+
+    def slot_storage_id(slot_id: Any) -> str:
+        raw = str(slot_id or "").strip()
+        if not raw:
+            return ""
+        number = _slot_number(raw)
+        if number is not None:
+            return f"slot_{number:02d}"
+        return raw.replace("-", "_")
+
+    def slot_contract_id(slot_id: Any) -> str:
+        raw = str(slot_id or "").strip()
+        if not raw:
+            return ""
+        number = _slot_number(raw)
+        if number is not None:
+            return f"slot-{number:02d}"
+        return raw.replace("_", "-")
+
 _UNSET = object()
 
 
 def normalize_slot_id(slot_id: Any) -> str:
-    raw = str(slot_id or "").strip()
-    if not raw:
-        return ""
-    if raw.startswith("slot_"):
-        return raw
-    if raw.isdigit():
-        return f"slot_{int(raw):02d}"
-    return raw
+    return slot_storage_id(slot_id)
+
+
+def contract_slot_id(slot_id: Any) -> str:
+    return slot_contract_id(slot_id)
 
 
 def _clean_str(value: Any) -> str:
@@ -57,7 +94,7 @@ def command_meta(
         "created_at": _event_created_at(None if created_at is _UNSET else created_at),
     }
 
-    norm_slot = normalize_slot_id(effective_slot)
+    norm_slot = contract_slot_id(effective_slot)
     if norm_slot:
         meta["slot_id"] = norm_slot
 

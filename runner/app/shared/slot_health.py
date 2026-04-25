@@ -2,20 +2,17 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from shared.event_contract import normalize_slot_id
+except Exception:
+    from runner.app.shared.event_contract import normalize_slot_id
 
-def normalize_slot_id(slot_id: str | None) -> str:
-    raw = str(slot_id or "").strip()
-    if not raw:
-        return ""
-    if raw.startswith("slot_"):
-        return raw
-    if raw.isdigit():
-        return f"slot_{int(raw):02d}"
-    return raw
+__all__ = ["normalize_slot_id", "write_slot_unhealthy", "is_slot_unhealthy"]
 
 
 def write_slot_unhealthy(env: Any, slot_id: str, reason: str, extra: dict[str, Any] | None = None) -> Path | None:
@@ -28,7 +25,7 @@ def write_slot_unhealthy(env: Any, slot_id: str, reason: str, extra: dict[str, A
         "slot_id": norm,
         "reason": reason,
         "ts": time.time(),
-        "node_id": getattr(env, "node_id", "") or __import__("os").getenv("NODE_ID", ""),
+        "node_id": getattr(env, "node_id", "") or os.getenv("NODE_ID", ""),
     }
     if extra:
         for k, v in extra.items():
