@@ -51,6 +51,19 @@ class SequencedSlotManager:
         return dict(self._snapshots[idx])
 
 
+class AsyncCapturePublisher:
+    def __init__(self) -> None:
+        self.events = []
+        self.sync_calls = 0
+
+    def publish(self, event) -> None:
+        self.sync_calls += 1
+        raise AssertionError("heartbeat agent should prefer publish_async when available")
+
+    def publish_async(self, event) -> None:
+        self.events.append(event)
+
+
 class ChannelAndMonitoringTests(unittest.TestCase):
     def test_http_listener_forwards_command_over_tcp_bridge(self) -> None:
         received = []
@@ -206,6 +219,28 @@ class ChannelAndMonitoringTests(unittest.TestCase):
                 for event in runtime_logs
             )
         )
+
+    def test_heartbeat_agent_prefers_async_publish_when_available(self) -> None:
+        publisher = AsyncCapturePublisher()
+        slot_manager = SequencedSlotManager(
+            [
+                {
+                    "slots_total": 15,
+                    "slots_active": 0,
+                    "slots_ready": 10,
+                }
+            ]
+        )
+        agent = HeartbeatAgent(publisher, slot_manager, runner_id="node-async", interval_sec=0.2)
+        agent._interval_sec = 0.2
+        agent.start()
+        try:
+            time.sleep(0.25)
+        finally:
+            agent.stop()
+
+        self.assertEqual(publisher.sync_calls, 0)
+        self.assertTrue(any(event.event_type == EventType.HEARTBEAT for event in publisher.events))
 
     def test_heartbeat_agent_emits_mt5_recovery_transition_log(self) -> None:
         publisher = InMemoryEventPublisher()

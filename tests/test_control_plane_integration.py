@@ -1484,6 +1484,35 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertTrue(bool(completed.get("published")))
             self.assertTrue(bool(completed.get("backend_published")))
 
+    def test_event_publisher_async_enqueue_does_not_post_backend_inline(self) -> None:
+        with runner_test_env(extra_env={"RUNNER_EVENT_RETRY_SEC": "1"}) as (env, root):
+            backend = FakeBackendClient()
+            stream = FakeStreamPublisher()
+            store = FileBackedIdempotencyStore(env.storage_dir / "control_plane", "events_async")
+            publisher = BackendIntegratedEventPublisher(env, backend, stream_publisher=stream, event_store=store)
+            event = RunnerEvent(
+                event_type=EventType.HEARTBEAT,
+                event_id="evt-async-01",
+                runner_id=env.node_id,
+                payload={"slots_ready": 10},
+            )
+
+            publisher.publish_async(event)
+            pending = store.get("evt-async-01")
+
+            self.assertEqual(len(stream.events), 0)
+            self.assertEqual(len(backend.events), 0)
+            self.assertFalse(bool(pending.get("published")))
+            self.assertEqual(int(pending.get("attempts") or 0), 0)
+
+            retried = publisher.retry_pending_once()
+            completed = store.get("evt-async-01")
+
+            self.assertEqual(retried, 1)
+            self.assertEqual(len(stream.events), 1)
+            self.assertEqual(len(backend.events), 1)
+            self.assertTrue(bool(completed.get("published")))
+
     def test_linux_backend_client_uses_backend_auth_headers_and_delivery_shape(self) -> None:
         with runner_test_env(extra_env={"BACKEND_API_KEY": "secret-key"}) as (env, root):
             client = CaptureBackendClient(env)

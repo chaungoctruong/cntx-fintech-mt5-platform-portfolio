@@ -113,6 +113,39 @@ class ChildState:
     log_handle: TextIO | None = None
 
 
+class BackendWatchdogAlertPublisher:
+    def __init__(self, *, mode: str, log: logging.Logger) -> None:
+        self._mode = mode
+        self._log = log
+        self._timeout_sec = max(0.5, _env_float("WATCHDOG_ALERT_TIMEOUT_SEC", 3.0))
+
+    def publish(self, payload: dict) -> bool:
+        try:
+            from runner.app.shared.config import RunnerEnv
+            from runner.control_plane.client import LinuxBackendClient
+            from runner.schemas.events import EventType, RunnerEvent
+
+            env = RunnerEnv()
+            client = LinuxBackendClient(env)
+            if not client.enabled:
+                return False
+            event = RunnerEvent(
+                event_type=EventType.RUNTIME_LOG,
+                runner_id=str(env.node_id or ""),
+                reason="watchdog_restart_budget_exhausted",
+                message="watchdog_restart_budget_exhausted",
+                payload={
+                    "watchdog_mode": self._mode,
+                    **dict(payload or {}),
+                },
+            )
+            client.post_event(event, timeout_sec=self._timeout_sec)
+            return True
+        except Exception as exc:
+            self._log.warning("Watchdog escalation alert publish failed err=%s", exc)
+            return False
+
+
 class EnterpriseWatchdog:
     def __init__(
         self,
@@ -121,6 +154,7 @@ class EnterpriseWatchdog:
         component_catalog: dict[str, RunnerComponent] | None = None,
         clock=time.monotonic,
         sleeper=time.sleep,
+        alert_publisher=None,
     ) -> None:
         if mode not in MODE_COMPONENT_NAMES:
             raise ValueError(f"Unsupported watchdog mode: {mode}")
@@ -140,10 +174,16 @@ class EnterpriseWatchdog:
             self.max_delay,
             _env_float("WATCHDOG_ESCALATION_COOLDOWN_SEC", 300.0),
         )
+        self.child_log_max_bytes = max(0, _env_int("WATCHDOG_CHILD_LOG_MAX_BYTES", 10 * 1024 * 1024))
+        self.child_log_backup_count = max(0, _env_int("WATCHDOG_CHILD_LOG_BACKUP_COUNT", 3))
         catalog = component_catalog or build_component_catalog()
         components = [catalog[name] for name in MODE_COMPONENT_NAMES[mode]]
         self.children = {component.name: ChildState(component) for component in components}
         self.log = self._build_logger()
+        self.alert_publisher = alert_publisher if alert_publisher is not None else BackendWatchdogAlertPublisher(
+            mode=self.mode,
+            log=self.log,
+        )
 
     def _build_logger(self) -> logging.Logger:
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -171,9 +211,33 @@ class EnterpriseWatchdog:
     def _child_log_path(self, component: RunnerComponent) -> str:
         return os.path.join(LOG_DIR, f"{component.name}_stdout.log")
 
+    def _rotate_child_log_if_needed(self, path: str) -> None:
+        if self.child_log_max_bytes <= 0 or self.child_log_backup_count <= 0:
+            return
+        if not os.path.isfile(path):
+            return
+        try:
+            if os.path.getsize(path) < self.child_log_max_bytes:
+                return
+            for index in range(self.child_log_backup_count - 1, 0, -1):
+                src = f"{path}.{index}"
+                dst = f"{path}.{index + 1}"
+                if os.path.exists(dst):
+                    os.remove(dst)
+                if os.path.exists(src):
+                    os.replace(src, dst)
+            first = f"{path}.1"
+            if os.path.exists(first):
+                os.remove(first)
+            os.replace(path, first)
+        except OSError as exc:
+            self.log.warning("Child stdout log rotation failed path=%s err=%s", path, exc)
+
     def _open_child_log(self, state: ChildState) -> TextIO:
         os.makedirs(LOG_DIR, exist_ok=True)
-        return open(self._child_log_path(state.component), "a", encoding="utf-8", buffering=1)
+        path = self._child_log_path(state.component)
+        self._rotate_child_log_if_needed(path)
+        return open(path, "a", encoding="utf-8", buffering=1)
 
     def _close_child_log(self, state: ChildState) -> None:
         handle = state.log_handle
@@ -241,6 +305,12 @@ class EnterpriseWatchdog:
                 state.consecutive_failures,
                 delay,
             )
+            self._publish_restart_budget_exhausted(
+                state,
+                exit_code=exit_code,
+                reason=reason,
+                cooldown_sec=delay,
+            )
         pid = getattr(state.process, "pid", None)
         self._close_child_log(state)
         state.process = None
@@ -255,6 +325,30 @@ class EnterpriseWatchdog:
             state.consecutive_failures,
             delay,
         )
+
+    def _publish_restart_budget_exhausted(
+        self,
+        state: ChildState,
+        *,
+        exit_code: int | None,
+        reason: str,
+        cooldown_sec: float,
+    ) -> None:
+        publisher = getattr(self, "alert_publisher", None)
+        if publisher is None:
+            return
+        payload = {
+            "component": state.component.name,
+            "exit_code": exit_code,
+            "reason": reason,
+            "failure_count": state.consecutive_failures,
+            "cooldown_sec": float(cooldown_sec),
+            "health_failures": state.health_failures,
+        }
+        try:
+            publisher.publish(payload)
+        except Exception as exc:
+            self.log.warning("Watchdog escalation alert publisher failed err=%s", exc)
 
     def _handle_child_exit(self, state: ChildState) -> bool:
         proc = state.process

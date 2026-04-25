@@ -259,7 +259,7 @@ class LinuxBackendClient:
             payload=dict(payload or {}),
         )
 
-    def post_event(self, event: RunnerEvent) -> dict[str, Any]:
+    def post_event(self, event: RunnerEvent, *, timeout_sec: float | None = None) -> dict[str, Any]:
         account_id = _optional_int(event.account_id)
         deployment_id = _optional_int(event.deployment_id)
         if event.event_type == EventType.HEARTBEAT:
@@ -275,7 +275,12 @@ class LinuxBackendClient:
                 payload["deployment_id"] = deployment_id
             if event.trace_id:
                 payload["trace_id"] = event.trace_id
-            return self._request("POST", f"{self._env.backend_runner_api_prefix}/heartbeat", payload=payload)
+            return self._request(
+                "POST",
+                f"{self._env.backend_runner_api_prefix}/heartbeat",
+                payload=payload,
+                timeout_sec=timeout_sec,
+            )
         payload = event.model_dump(mode="json")
         payload["created_at"] = _iso_timestamp(payload.get("created_at"))
         if account_id is not None:
@@ -289,7 +294,12 @@ class LinuxBackendClient:
         for key in ("command_id", "slot_id", "trace_id", "command_type", "state", "status", "reason", "error", "message"):
             if not _string(payload.get(key)):
                 payload.pop(key, None)
-        return self._request("POST", f"{self._env.backend_runner_api_prefix}/events", payload=payload)
+        return self._request(
+            "POST",
+            f"{self._env.backend_runner_api_prefix}/events",
+            payload=payload,
+            timeout_sec=timeout_sec,
+        )
 
 
 def resolve_command_payload(raw: dict[str, Any], backend_payload: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -33,7 +33,7 @@ class HeartbeatAgent:
             summary = self._slot_manager.metrics_snapshot()
             self._publish_scale_vps_transition(summary)
             self._publish_mt5_recovery_transition(summary)
-            self._publisher.publish(
+            self._publish_event(
                 RunnerEvent(
                     event_type=EventType.HEARTBEAT,
                     runner_id=self._runner_id,
@@ -41,6 +41,13 @@ class HeartbeatAgent:
                 )
             )
             self._stop.wait(self._interval_sec)
+
+    def _publish_event(self, event: RunnerEvent) -> None:
+        publish_async = getattr(self._publisher, "publish_async", None)
+        if callable(publish_async):
+            publish_async(event)
+            return
+        self._publisher.publish(event)
 
     def _publish_scale_vps_transition(self, summary: dict) -> None:
         scale = dict(summary.get("scale_vps") or {})
@@ -55,7 +62,7 @@ class HeartbeatAgent:
         if signature == self._last_scale_signature:
             return
         self._last_scale_signature = signature
-        self._publisher.publish(
+        self._publish_event(
             RunnerEvent(
                 event_type=EventType.RUNTIME_LOG,
                 runner_id=self._runner_id,
@@ -91,7 +98,7 @@ class HeartbeatAgent:
         if signature == self._last_mt5_recovery_signature:
             return
         self._last_mt5_recovery_signature = signature
-        self._publisher.publish(
+        self._publish_event(
             RunnerEvent(
                 event_type=EventType.RUNTIME_LOG,
                 runner_id=self._runner_id,

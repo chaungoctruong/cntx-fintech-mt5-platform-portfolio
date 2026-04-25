@@ -59,6 +59,7 @@ class BackendIntegratedEventPublisher:
         self._event_store = event_store or FileBackedIdempotencyStore(env.storage_dir / "control_plane", "events")
         self._retry_interval_sec = max(1.0, float(getattr(env, "runner_event_retry_sec", 5.0) or 5.0))
         self._stop = threading.Event()
+        self._retry_wake = threading.Event()
         self._retry_thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -72,6 +73,7 @@ class BackendIntegratedEventPublisher:
 
     def stop(self) -> None:
         self._stop.set()
+        self._retry_wake.set()
         if self._retry_thread is not None:
             self._retry_thread.join(timeout=5.0)
         self._retry_thread = None
@@ -160,17 +162,42 @@ class BackendIntegratedEventPublisher:
 
     def _retry_loop(self) -> None:
         while not self._stop.is_set():
+            self._retry_wake.clear()
             try:
                 self.retry_pending_once()
             except Exception as exc:
                 log.warning("backend event retry failed err=%s", exc)
-            self._stop.wait(self._retry_interval_sec)
+            if self._stop.wait(0):
+                break
+            self._retry_wake.wait(self._retry_interval_sec)
 
     def publish(self, event: RunnerEvent) -> None:
         record = self._event_store.get(event.event_id)
         if record and bool(record.get("published")):
             return
         self._publish_attempt(event, existing=record)
+
+    def publish_async(self, event: RunnerEvent) -> None:
+        """Persist an event for retry delivery without blocking the caller on backend HTTP."""
+        record = self._event_store.get(event.event_id)
+        if record and bool(record.get("published")):
+            return
+        if not bool(self._backend_client.enabled):
+            self.publish(event)
+            return
+        updated = {
+            **dict(record or {}),
+            **self._event_record_base(event),
+            "stream_published": bool((record or {}).get("stream_published")),
+            "backend_published": bool((record or {}).get("backend_published")),
+            "attempts": int((record or {}).get("attempts") or 0),
+            "published": False,
+            "next_retry_at": 0.0,
+            "last_error": str((record or {}).get("last_error") or ""),
+            "updated_at": time.time(),
+        }
+        self._event_store.put(event.event_id, updated)
+        self._retry_wake.set()
 
 
 class RunnerControlPlaneService:

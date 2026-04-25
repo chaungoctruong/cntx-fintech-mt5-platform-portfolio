@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -55,6 +57,15 @@ class _FakeExitedProcess:
         return self.returncode
 
 
+class _CaptureAlertPublisher:
+    def __init__(self) -> None:
+        self.payloads = []
+
+    def publish(self, payload: dict) -> bool:
+        self.payloads.append(dict(payload))
+        return True
+
+
 class WatchdogTests(unittest.TestCase):
     def _make_watchdog(self, *, now: float = 100.0) -> tuple[EnterpriseWatchdog, _Clock]:
         watchdog = EnterpriseWatchdog.__new__(EnterpriseWatchdog)
@@ -69,6 +80,9 @@ class WatchdogTests(unittest.TestCase):
         watchdog.health_failure_limit = 2
         watchdog.max_consecutive_failures = 5
         watchdog.escalation_cooldown_sec = 300.0
+        watchdog.child_log_max_bytes = 10 * 1024 * 1024
+        watchdog.child_log_backup_count = 3
+        watchdog.alert_publisher = None
         watchdog.log = Mock()
         clock = _Clock(now)
         watchdog.clock = clock
@@ -126,6 +140,8 @@ class WatchdogTests(unittest.TestCase):
 
     def test_restart_budget_uses_escalation_cooldown_after_threshold(self) -> None:
         watchdog, clock = self._make_watchdog(now=100.0)
+        alerts = _CaptureAlertPublisher()
+        watchdog.alert_publisher = alerts
         state = ChildState(
             component=RunnerComponent("cluster", ["python"], "."),
             process=_FakeExitedProcess(returncode=3),
@@ -140,6 +156,10 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(state.next_start_ts, clock.now + 300.0)
         self.assertEqual(state.last_exit_reason, "child_exit")
         watchdog.log.error.assert_called()
+        self.assertEqual(len(alerts.payloads), 1)
+        self.assertEqual(alerts.payloads[0]["component"], "cluster")
+        self.assertEqual(alerts.payloads[0]["reason"], "child_exit")
+        self.assertEqual(alerts.payloads[0]["failure_count"], 5)
 
     def test_stable_uptime_resets_restart_budget_before_next_failure(self) -> None:
         watchdog, clock = self._make_watchdog(now=200.0)
@@ -226,6 +246,24 @@ class WatchdogTests(unittest.TestCase):
 
         self.assertIs(state.process, process)
         self.assertEqual(state.health_failures, 0)
+
+    def test_child_stdout_log_rotates_before_append(self) -> None:
+        watchdog, _clock = self._make_watchdog(now=100.0)
+        watchdog.child_log_max_bytes = 8
+        watchdog.child_log_backup_count = 2
+        component = RunnerComponent("cluster", ["python"], ".")
+        state = ChildState(component=component)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("runner.watchdog.LOG_DIR", tmp):
+                log_path = Path(tmp) / "cluster_stdout.log"
+                log_path.write_text("0123456789", encoding="utf-8")
+
+                handle = watchdog._open_child_log(state)
+                handle.write("new\n")
+                handle.close()
+
+                self.assertEqual((Path(tmp) / "cluster_stdout.log.1").read_text(encoding="utf-8"), "0123456789")
+                self.assertEqual(log_path.read_text(encoding="utf-8"), "new\n")
 
 
 if __name__ == "__main__":
