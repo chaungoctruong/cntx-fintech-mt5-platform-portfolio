@@ -1,0 +1,991 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+APP = Path(__file__).resolve().parent
+if str(APP) not in sys.path:
+    sys.path.insert(0, str(APP))
+
+try:
+    from interactive_mt5_handoff import clear_launch_request, list_pending_requests, write_launch_response
+    from interactive_verification_handoff import (
+        clear_verification_request,
+        list_pending_verification_requests,
+        update_verification_request,
+        write_verification_response,
+    )
+    from interactive_prewarm import _selected_slot_names
+    from session_shards import current_report_suffix, current_shard_name, suffixed_path
+    from shared.config import RunnerEnv, ensure_required_env, load_env
+    from runner_live_status import _current_process_session_id, _policy_target_session_id
+    from warm_pool_report import build_report
+except Exception:
+    from runner.app.interactive_mt5_handoff import clear_launch_request, list_pending_requests, write_launch_response
+    from runner.app.interactive_verification_handoff import (
+        clear_verification_request,
+        list_pending_verification_requests,
+        update_verification_request,
+        write_verification_response,
+    )
+    from runner.app.interactive_prewarm import _selected_slot_names
+    from runner.app.session_shards import current_report_suffix, current_shard_name, suffixed_path
+    from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
+    from runner.app.runner_live_status import _current_process_session_id, _policy_target_session_id
+    from runner.app.warm_pool_report import build_report
+
+from runner.models.slot_runtime import SlotFailureCategory, SlotRuntimeRecord, SlotState, SlotStateMachine
+from runner.slot_manager.state_store import SlotStateStore
+
+
+_IDLE_WARM_SLOT_STATES = frozenset({"", "READY", "EMPTY", "STOPPED", "DEGRADED", "BROKEN"})
+
+
+def _pause_path(report_suffix: str = "") -> Path:
+    return suffixed_path((APP.parents[1] / "logs" / "warm_guard.pause").resolve(), report_suffix)
+
+
+def _status_path(report_suffix: str = "") -> Path:
+    return suffixed_path((APP.parents[1] / "logs" / "warm_slot_guard_status.json").resolve(), report_suffix)
+
+
+def _history_path(report_suffix: str = "") -> Path:
+    return suffixed_path((APP.parents[1] / "logs" / "warm_slot_guard_history.jsonl").resolve(), report_suffix)
+
+
+def _warm_pool_report_path(report_suffix: str = "") -> Path:
+    return suffixed_path((APP.parents[1] / "logs" / "warm_pool_report.json").resolve(), report_suffix)
+
+
+def _runner_profile() -> str:
+    return str(os.getenv("RUNNER_PROFILE_CLASS") or "normal").strip().lower() or "normal"
+
+
+def _slot_state_store(env: RunnerEnv) -> SlotStateStore:
+    return SlotStateStore(env.storage_dir / "slot_registry", env.node_id, _runner_profile())
+
+
+def _transition_slot_record(
+    store: SlotStateStore,
+    record: SlotRuntimeRecord,
+    new_state: SlotState,
+    *,
+    reason: str,
+    error: str = "",
+    failure_category: str = "",
+    metadata: dict[str, Any] | None = None,
+) -> bool:
+    machine = SlotStateMachine(record, persist=store.save)
+    if new_state == SlotState.READY and record.state in {SlotState.BROKEN, SlotState.EMPTY}:
+        intermediate = SlotState.REBUILDING if record.state == SlotState.BROKEN else SlotState.PREPARING
+        if machine.can_transition(intermediate):
+            machine.transition(
+                intermediate,
+                reason=f"{reason}_pre_ready",
+                error=error,
+                failure_category=failure_category,
+                metadata=metadata,
+            )
+            machine = SlotStateMachine(record, persist=store.save)
+    if not machine.can_transition(new_state):
+        record.metadata.update(metadata or {})
+        record.last_reason = str(reason or "").strip()
+        record.last_error = str(error or "").strip()
+        if failure_category:
+            record.failure_category = str(failure_category)
+        record.updated_at = time.time()
+        store.save(record)
+        return False
+    machine.transition(
+        new_state,
+        reason=reason,
+        error=error,
+        failure_category=failure_category,
+        metadata=metadata,
+    )
+    return True
+
+
+def _mark_repair_candidates_degraded(
+    env: RunnerEnv,
+    candidates: list[str],
+    row_map: dict[str, dict[str, Any]],
+    *,
+    observed_at: float,
+) -> None:
+    if not candidates:
+        return
+    store = _slot_state_store(env)
+    for slot_id in candidates:
+        record = store.load(slot_id)
+        if record is None or record.binding is not None:
+            continue
+        metadata = {
+            "warm_guard_detected_missing_at": observed_at,
+            "warm_guard_recovery_status": "DEGRADED",
+            "warm_guard_missing_pid": int((row_map.get(slot_id) or {}).get("pid") or 0),
+        }
+        row = row_map.get(slot_id) or {}
+        repair_reason = str(row.get("repair_reason") or "warm_guard_missing_terminal")
+        repair_error = str(row.get("repair_error") or "terminal_process_missing")
+        if record.state == SlotState.READY:
+            _transition_slot_record(
+                store,
+                record,
+                SlotState.DEGRADED,
+                reason=repair_reason,
+                error=repair_error,
+                failure_category=SlotFailureCategory.PROCESS.value,
+                metadata=metadata,
+            )
+        else:
+            record.metadata.update(metadata)
+            record.last_reason = repair_reason
+            record.last_error = repair_error
+            record.failure_category = SlotFailureCategory.PROCESS.value
+            record.updated_at = time.time()
+            store.save(record)
+
+
+def _mark_repair_started(env: RunnerEnv, slot_ids: list[str], *, observed_at: float) -> None:
+    if not slot_ids:
+        return
+    store = _slot_state_store(env)
+    for slot_id in slot_ids:
+        record = store.load(slot_id)
+        if record is None or record.binding is not None:
+            continue
+        record.metadata.update(
+            {
+                "warm_guard_recovery_status": "RECOVERING",
+                "warm_guard_recovery_started_at": observed_at,
+            }
+        )
+        record.updated_at = time.time()
+        store.save(record)
+
+
+def _mark_repair_finished(
+    env: RunnerEnv,
+    slot_ids: list[str],
+    *,
+    missing_after: list[str],
+    repair_exit_code: int,
+    finished_at: float,
+) -> None:
+    if not slot_ids:
+        return
+    missing = {str(slot_id).lower() for slot_id in missing_after}
+    store = _slot_state_store(env)
+    for slot_id in slot_ids:
+        record = store.load(slot_id)
+        if record is None or record.binding is not None:
+            continue
+        recovered = repair_exit_code == 0 and slot_id.lower() not in missing
+        if recovered:
+            _transition_slot_record(
+                store,
+                record,
+                SlotState.READY,
+                reason="warm_guard_slot_recovered",
+                metadata={
+                    "warm_guard_recovery_status": "READY",
+                    "warm_guard_recovered_at": finished_at,
+                    "warm_guard_repair_exit_code": int(repair_exit_code),
+                    "warm_guard_repair_fail_count": 0,
+                },
+            )
+            continue
+
+        fail_count = int(record.metadata.get("warm_guard_repair_fail_count") or 0) + 1
+        target_state = SlotState.BROKEN if fail_count >= 3 else SlotState.DEGRADED
+        _transition_slot_record(
+            store,
+            record,
+            target_state,
+            reason="warm_guard_slot_repair_failed",
+            error=f"repair_exit_code_{repair_exit_code}" if repair_exit_code else "terminal_still_missing",
+            failure_category=SlotFailureCategory.PROCESS.value,
+            metadata={
+                "warm_guard_recovery_status": target_state.value,
+                "warm_guard_repair_failed_at": finished_at,
+                "warm_guard_repair_exit_code": int(repair_exit_code),
+                "warm_guard_repair_fail_count": fail_count,
+            },
+        )
+
+
+def _publish_repair_health(env: RunnerEnv, slot_ids: list[str], *, reason: str) -> None:
+    if not slot_ids or not str(getattr(env, "backend_url", "") or "").strip():
+        return
+    try:
+        from runner.control_plane.client import LinuxBackendClient
+        from runner.control_plane.service import BackendIntegratedEventPublisher
+        from runner.models.slot_contract import slot_contract_id, slot_control_plane_state, slot_inventory_entry, summarize_mt5_recovery
+        from runner.schemas.events import EventType, RunnerEvent
+    except Exception:
+        return
+    try:
+        store = _slot_state_store(env)
+        records = list(store.load_all(int(getattr(env, "max_slots", 0) or 0)).values())
+        ready = sum(1 for record in records if record.state == SlotState.READY)
+        degraded = sum(1 for record in records if record.state == SlotState.DEGRADED)
+        broken = sum(1 for record in records if record.state == SlotState.BROKEN)
+        verifying = sum(1 for record in records if record.state == SlotState.VERIFYING)
+        active = sum(1 for record in records if record.state == SlotState.ACTIVE)
+        accepts_new_work = ready > 0 and degraded == 0 and broken == 0 and verifying == 0
+        observed_at = time.time()
+        inventory = [slot_inventory_entry(record, now=observed_at) for record in records]
+        publisher = BackendIntegratedEventPublisher(env, LinuxBackendClient(env))
+        trace_id = f"warm-guard-repair-{int(observed_at)}"
+        snapshot = {
+            "runner_id": env.node_id,
+            "observed_at": observed_at,
+            "ready_slots": ready,
+            "degraded_slots": degraded,
+            "broken_slots": broken,
+            "verifying_slots": verifying,
+            "active_slots": active,
+            "accepts_new_work": accepts_new_work,
+            "slots_ready": ready,
+            "slots_degraded": degraded,
+            "slots_broken": broken,
+            "slots_verifying": verifying,
+            "slots_active": active,
+            "slot_inventory": inventory,
+            "mt5_recovery": summarize_mt5_recovery(records, now=observed_at),
+        }
+        publisher.publish(
+            RunnerEvent(
+                event_type=EventType.HEARTBEAT,
+                runner_id=env.node_id,
+                trace_id=trace_id,
+                payload=snapshot,
+            )
+        )
+        requested = {str(slot_id).strip().lower() for slot_id in slot_ids}
+        for record in records:
+            if record.slot_id.lower() not in requested:
+                continue
+            state = slot_control_plane_state(record.state)
+            publisher.publish(
+                RunnerEvent(
+                    event_type=EventType.SLOT_STATE_CHANGED,
+                    runner_id=env.node_id,
+                    slot_id=slot_contract_id(record.slot_id),
+                    trace_id=trace_id,
+                    state=state,
+                    status=state,
+                    reason=reason,
+                    message="warm_guard_slot_recovered",
+                    payload={
+                        **snapshot,
+                        "slot_id": slot_contract_id(record.slot_id),
+                        "storage_slot_id": record.slot_id,
+                        "current_runner_state": record.state.value,
+                        "current_state": record.state.value,
+                        "current_control_plane_state": state,
+                        "last_reason": record.last_reason,
+                        "last_error": record.last_error,
+                    },
+                )
+            )
+    except Exception:
+        return
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def _slot_is_idle_warm_candidate(row: dict[str, Any]) -> tuple[bool, str]:
+    if bool(row.get("running")):
+        return False, "already_running"
+    if bool(row.get("active_job")):
+        return False, "active_job"
+    if bool(row.get("has_binding")):
+        return False, "has_binding"
+    if str(row.get("mode") or "warm").strip().lower() != "warm":
+        return False, "non_warm_mode"
+    slot_state = str(row.get("slot_state") or "").strip().upper()
+    if slot_state not in _IDLE_WARM_SLOT_STATES:
+        return False, f"state_{slot_state.lower()}"
+    return True, "repairable"
+
+
+def _missing_repair_candidates(
+    rows: list[dict[str, Any]],
+    selected_slots: list[str],
+    *,
+    last_repair_at: dict[str, float] | None = None,
+    now: float | None = None,
+    cooldown_sec: float = 30.0,
+) -> tuple[list[str], dict[str, str]]:
+    row_map = {str(row.get("slot_id") or "").strip().lower(): row for row in rows}
+    timestamps = dict(last_repair_at or {})
+    observed_at = float(now if now is not None else time.time())
+
+    repairable: list[str] = []
+    skipped: dict[str, str] = {}
+    for slot_id in selected_slots:
+        row = dict(row_map.get(slot_id.lower()) or {})
+        if not row:
+            row = {
+                "slot_id": slot_id,
+                "running": False,
+                "active_job": False,
+                "has_binding": False,
+                "mode": "warm",
+                "slot_state": "",
+            }
+
+        ok, reason = _slot_is_idle_warm_candidate(row)
+        if not ok:
+            skipped[slot_id] = reason
+            continue
+
+        last_at = float(timestamps.get(slot_id) or 0.0)
+        if last_at > 0.0 and (observed_at - last_at) < max(1.0, float(cooldown_sec)):
+            skipped[slot_id] = "repair_cooldown"
+            continue
+        repairable.append(slot_id)
+
+    return repairable, skipped
+
+
+def _request_forces_repair(request: dict[str, Any]) -> bool:
+    request_type = str((request or {}).get("request_type") or "").strip().lower()
+    if request_type in {"recover_verification_slot", "repair_slot", "relaunch_slot"}:
+        return True
+    return bool((request or {}).get("relaunch_slot"))
+
+
+def _requested_repair_candidates(
+    pending_requests: dict[str, dict[str, Any]],
+    rows: list[dict[str, Any]],
+    selected_slots: list[str],
+    skipped: dict[str, str],
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    row_map = {str(row.get("slot_id") or "").strip().lower(): row for row in rows}
+    repairable: list[str] = []
+    forced_rows: dict[str, dict[str, Any]] = {}
+    for slot_id, request in sorted((pending_requests or {}).items()):
+        if slot_id not in selected_slots or not _request_forces_repair(dict(request or {})):
+            continue
+        row = dict(row_map.get(slot_id.lower()) or {})
+        if not row:
+            row = {
+                "slot_id": slot_id,
+                "running": False,
+                "active_job": False,
+                "has_binding": False,
+                "mode": "warm",
+                "slot_state": "",
+            }
+        if bool(row.get("active_job")):
+            skipped[slot_id] = "active_job"
+            continue
+        if bool(row.get("has_binding")):
+            skipped[slot_id] = "has_binding"
+            continue
+        state = str(row.get("slot_state") or "").strip().upper()
+        if state not in _IDLE_WARM_SLOT_STATES:
+            skipped[slot_id] = f"state:{state or 'unknown'}"
+            continue
+        row["repair_reason"] = str(request.get("reason") or "verification_recovery_requested")
+        row["repair_error"] = str(request.get("error") or "verification_recovery_requested")
+        forced_rows[slot_id] = row
+        repairable.append(slot_id)
+    return repairable, forced_rows
+
+
+def _run_repair(
+    slot_ids: list[str],
+    *,
+    stagger_sec: float,
+    settle_sec: float,
+    stable_sec: float,
+    final_settle_sec: float,
+    attempts: int,
+) -> int:
+    if not slot_ids:
+        return 0
+    cmd = [
+        sys.executable,
+        "-m",
+        "runner.app.interactive_prewarm",
+        "--slot-ids",
+        ",".join(slot_ids),
+        "--slots",
+        str(len(slot_ids)),
+        "--stagger-sec",
+        str(float(stagger_sec)),
+        "--settle-sec",
+        str(float(settle_sec)),
+        "--stable-sec",
+        str(max(0.0, float(stable_sec))),
+        "--final-settle-sec",
+        str(float(final_settle_sec)),
+        "--attempts",
+        str(max(1, int(attempts))),
+    ]
+    return int(subprocess.call(cmd, cwd=str(APP.parents[1])))
+
+
+def _effective_repair_batch(candidate_count: int, configured_batch: int) -> int:
+    if int(candidate_count or 0) <= 0:
+        return 0
+    batch = max(1, int(configured_batch or 1))
+    if batch > 1:
+        return min(batch, max(1, int(candidate_count or 0)))
+    if int(candidate_count or 0) >= 4:
+        return min(2, int(candidate_count or 0))
+    return min(batch, max(1, int(candidate_count or 0)))
+
+
+def _process_running(pid: object) -> bool:
+    try:
+        pid_int = int(pid or 0)
+    except Exception:
+        return False
+    if pid_int <= 0:
+        return False
+    try:
+        import psutil
+
+        return bool(psutil.pid_exists(pid_int))
+    except Exception:
+        try:
+            os.kill(pid_int, 0)
+            return True
+        except Exception:
+            return False
+
+
+def _session_allows_mt5(current_session_id: int | None, target_session_id: int | None) -> tuple[bool, str]:
+    try:
+        current = int(current_session_id or 0)
+    except Exception:
+        current = 0
+    if current <= 0:
+        return False, f"interactive_session_required:{current}"
+    try:
+        target = int(target_session_id or 0)
+    except Exception:
+        target = 0
+    if target > 0 and current != target:
+        return False, f"interactive_session_mismatch:{current}!={target}"
+    return True, ""
+
+
+def _terminate_process(pid: object) -> None:
+    try:
+        pid_int = int(pid or 0)
+    except Exception:
+        return
+    if pid_int <= 0:
+        return
+    try:
+        import psutil
+
+        proc = psutil.Process(pid_int)
+        children = proc.children(recursive=True)
+        for child in children:
+            try:
+                child.terminate()
+            except Exception:
+                pass
+        proc.terminate()
+        return
+    except Exception:
+        pass
+    try:
+        os.kill(pid_int, 15)
+    except Exception:
+        pass
+
+
+def _verification_worker_log_path(env: RunnerEnv) -> Path:
+    return (env.logs_dir / "interactive_verification_worker.log").resolve()
+
+
+def _start_verification_worker(env: RunnerEnv, job_id: str, request: dict[str, Any] | None = None) -> int:
+    request = dict(request or {})
+    try:
+        expires_at = float(request.get("expires_at") or 0.0)
+    except Exception:
+        expires_at = 0.0
+    if expires_at > 0.0:
+        timeout_sec = max(1.0, expires_at - time.time())
+    else:
+        timeout_sec = max(
+            1.0,
+            float(getattr(env, "verification_subprocess_timeout_sec", 10.0) or 10.0)
+            + float(getattr(env, "verification_warm_attach_timeout_sec", 5.0) or 5.0),
+        )
+    log_path = _verification_worker_log_path(env)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("ab") as stream:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "runner.app.interactive_verification_worker", "--job-id", str(job_id)],
+            cwd=str(APP.parents[1]),
+            stdout=stream,
+            stderr=stream,
+        )
+    update_verification_request(
+        env,
+        job_id,
+        {
+            "worker_pid": int(proc.pid),
+            "worker_started_at": time.time(),
+            "worker_deadline_at": time.time() + timeout_sec,
+            "worker_status": "running",
+        },
+    )
+    return int(proc.pid)
+
+
+def _process_verification_requests(
+    env: RunnerEnv,
+    *,
+    paused: bool,
+    pause_reason: str,
+    current_session_id: int | None,
+    target_session_id: int | None,
+) -> list[str]:
+    pending = list_pending_verification_requests(env)
+    if not pending:
+        return []
+    processed: list[str] = []
+    session_allowed, session_error = _session_allows_mt5(current_session_id, target_session_id)
+    for job_id, request in sorted(
+        pending.items(),
+        key=lambda item: (
+            float((item[1] or {}).get("requested_at") or 0.0),
+            str(item[0]),
+        ),
+    ):
+        if paused or not session_allowed:
+            write_verification_response(
+                env,
+                job_id,
+                accepted=False,
+                result={},
+                error=session_error if not session_allowed else pause_reason or "warm_guard_paused",
+                current_session_id=current_session_id,
+                target_session_id=target_session_id,
+            )
+            clear_verification_request(env, job_id)
+            processed.append(job_id)
+            continue
+
+        worker_pid = request.get("worker_pid")
+        deadline_at = 0.0
+        try:
+            deadline_at = float(request.get("worker_deadline_at") or 0.0)
+        except Exception:
+            deadline_at = 0.0
+        if deadline_at > 0.0 and time.time() >= deadline_at:
+            _terminate_process(worker_pid)
+            write_verification_response(
+                env,
+                job_id,
+                accepted=True,
+                result={
+                    "account_id": str(request.get("account_id") or ""),
+                    "slot_id": str(request.get("slot_id") or ""),
+                    "runner_id": env.node_id,
+                    "verified": False,
+                    "reason": "interactive_verification_worker_timeout",
+                    "phase": "interactive_verification_worker_timeout",
+                },
+                error="",
+                current_session_id=current_session_id,
+                target_session_id=target_session_id,
+            )
+            clear_verification_request(env, job_id)
+            processed.append(f"{job_id}:timeout")
+            continue
+        if _process_running(worker_pid):
+            processed.append(f"{job_id}:running")
+            continue
+
+        bundle = dict(request.get("bundle") or {})
+        if not bundle:
+            write_verification_response(
+                env,
+                job_id,
+                accepted=True,
+                result={
+                    "account_id": str(request.get("account_id") or ""),
+                    "slot_id": str(request.get("slot_id") or ""),
+                    "runner_id": env.node_id,
+                    "verified": False,
+                    "reason": "verification_bundle_missing",
+                    "phase": "verification_bundle_missing",
+                },
+                error="",
+                current_session_id=current_session_id,
+                target_session_id=target_session_id,
+            )
+            clear_verification_request(env, job_id)
+            processed.append(job_id)
+            continue
+
+        pid = _start_verification_worker(env, job_id, request)
+        processed.append(f"{job_id}:queued:{pid}")
+    return processed
+
+
+def _guard_cycle(
+    env: RunnerEnv,
+    *,
+    selected_slots: list[str],
+    last_repair_at: dict[str, float],
+    missing_since: dict[str, float],
+    shard_name: str,
+    report_suffix: str,
+    repair_batch: int,
+    repair_cooldown_sec: float,
+    stagger_sec: float,
+    settle_sec: float,
+    stable_sec: float,
+    final_settle_sec: float,
+    attempts: int,
+) -> dict[str, Any]:
+    observed_at = time.time()
+    pause_file = _pause_path(report_suffix)
+    paused = pause_file.is_file()
+    current_session_id = _current_process_session_id()
+    target_session_id = _policy_target_session_id([])
+    pending_requests = list_pending_requests(env, selected_slots)
+    requested_slots = sorted(pending_requests)
+    pause_reason = ""
+    session_allowed, session_error = _session_allows_mt5(current_session_id, target_session_id)
+    if not session_allowed:
+        paused = True
+        pause_reason = session_error
+    elif paused:
+        try:
+            pause_reason = pause_file.read_text(encoding="utf-8", errors="ignore").strip()
+        except Exception:
+            pause_reason = "pause_file_present"
+    processed_verification_jobs = _process_verification_requests(
+        env,
+        paused=paused,
+        pause_reason=pause_reason,
+        current_session_id=current_session_id,
+        target_session_id=target_session_id,
+    )
+
+    initial_report = build_report(
+        env,
+        slots=len(selected_slots),
+        slot_ids=",".join(selected_slots),
+        shard_name=shard_name,
+        report_suffix=report_suffix,
+    )
+    initial_rows = list(initial_report.get("slots") or [])
+    initial_row_map = {str(row.get("slot_id") or "").strip().lower(): dict(row) for row in initial_rows}
+    initially_running = int(initial_report.get("running_slots") or 0)
+    for slot_id in list(selected_slots):
+        if slot_id in set(initial_report.get("missing_slots") or []):
+            missing_since.setdefault(slot_id, observed_at)
+        else:
+            missing_since.pop(slot_id, None)
+    candidates, skipped = _missing_repair_candidates(
+        initial_rows,
+        selected_slots,
+        last_repair_at=last_repair_at,
+        now=observed_at,
+        cooldown_sec=repair_cooldown_sec,
+    )
+    requested_candidates, requested_rows = _requested_repair_candidates(
+        pending_requests,
+        initial_rows,
+        selected_slots,
+        skipped,
+    )
+    for slot_id, row in requested_rows.items():
+        initial_row_map[slot_id.lower()] = row
+    candidates = list(dict.fromkeys(list(requested_candidates) + list(candidates)))
+    candidates = sorted(
+        candidates,
+        key=lambda slot_id: (
+            0 if slot_id in pending_requests else 1,
+            float(missing_since.get(slot_id) or observed_at),
+            selected_slots.index(slot_id) if slot_id in selected_slots else 10**9,
+        ),
+    )
+
+    repair_slots: list[str] = []
+    repair_exit_code = 0
+    if paused:
+        for slot_id in candidates:
+            skipped[slot_id] = "paused"
+        candidates = []
+    elif candidates:
+        _mark_repair_candidates_degraded(env, candidates, initial_row_map, observed_at=observed_at)
+        repair_slots = list(candidates[: _effective_repair_batch(len(candidates), repair_batch)])
+        _mark_repair_started(env, repair_slots, observed_at=time.time())
+        repair_exit_code = _run_repair(
+            repair_slots,
+            stagger_sec=stagger_sec,
+            settle_sec=settle_sec,
+            stable_sec=stable_sec,
+            final_settle_sec=final_settle_sec,
+            attempts=attempts,
+        )
+        repaired_at = time.time()
+        for slot_id in repair_slots:
+            last_repair_at[slot_id] = repaired_at
+
+    final_report = build_report(
+        env,
+        slots=len(selected_slots),
+        slot_ids=",".join(selected_slots),
+        shard_name=shard_name,
+        report_suffix=report_suffix,
+    )
+    final_running = int(final_report.get("running_slots") or 0)
+    for slot_id in list(selected_slots):
+        if slot_id in set(final_report.get("missing_slots") or []):
+            missing_since.setdefault(slot_id, observed_at)
+        else:
+            missing_since.pop(slot_id, None)
+    missing_after = list(final_report.get("missing_slots") or [])
+    running_after = int(final_report.get("running_slots") or 0)
+    if repair_slots:
+        _mark_repair_finished(
+            env,
+            repair_slots,
+            missing_after=missing_after,
+            repair_exit_code=repair_exit_code,
+            finished_at=time.time(),
+        )
+        recovered_slots = [slot_id for slot_id in repair_slots if repair_exit_code == 0 and slot_id.lower() not in {str(item).lower() for item in missing_after}]
+        if recovered_slots:
+            _publish_repair_health(env, recovered_slots, reason="warm_guard_slot_recovered")
+        final_report = build_report(
+            env,
+            slots=len(selected_slots),
+            slot_ids=",".join(selected_slots),
+            shard_name=shard_name,
+            report_suffix=report_suffix,
+        )
+        final_running = int(final_report.get("running_slots") or 0)
+        missing_after = list(final_report.get("missing_slots") or [])
+        running_after = int(final_report.get("running_slots") or 0)
+    report_path_value = str(
+        suffixed_path(
+            (APP.parents[1] / "logs" / "interactive_prewarm_report.json").resolve(),
+            report_suffix,
+        )
+    )
+    for slot_id, request in pending_requests.items():
+        ready = slot_id not in missing_after
+        error = ""
+        if paused:
+            error = pause_reason or "warm_guard_paused"
+        elif not ready and repair_slots and slot_id in repair_slots and repair_exit_code:
+            error = f"repair_exit_code_{repair_exit_code}"
+        write_launch_response(
+            env,
+            slot_id,
+            accepted=not paused,
+            ready=ready,
+            running_slots_after=running_after,
+            missing_slots_after=missing_after,
+            report_path_value=report_path_value,
+            error=error,
+            current_session_id=current_session_id,
+            target_session_id=target_session_id,
+            request=request,
+        )
+        if ready:
+            clear_launch_request(env, slot_id)
+    _write_json(_warm_pool_report_path(report_suffix), final_report)
+    status = {
+        "runner_id": env.node_id,
+        "guard_pid": os.getpid(),
+        "shard_name": current_shard_name(shard_name),
+        "report_suffix": current_report_suffix(report_suffix),
+        "selected_slots": list(selected_slots),
+        "observed_at": observed_at,
+        "cycle_finished_at": time.time(),
+        "requested_slots": requested_slots,
+        "processed_verification_jobs": processed_verification_jobs,
+        "paused": paused,
+        "pause_reason": pause_reason,
+        "initial_running_slots": initially_running,
+        "repair_candidates": candidates,
+        "effective_repair_batch": _effective_repair_batch(len(candidates), repair_batch),
+        "repair_slots": repair_slots,
+        "repair_exit_code": repair_exit_code,
+        "skipped": skipped,
+        "running_slots": final_running,
+        "running_delta": final_running - initially_running,
+        "missing_slots": list(final_report.get("missing_slots") or []),
+        "missing_count": int(final_report.get("missing_count") or 0),
+        "total_rss_mb": float(final_report.get("total_rss_mb") or 0.0),
+        "total_private_mb": float(final_report.get("total_private_mb") or 0.0),
+        "slots": list(final_report.get("slots") or []),
+        "last_repair_at": {slot_id: float(ts) for slot_id, ts in sorted(last_repair_at.items())},
+        "missing_since": {slot_id: float(ts) for slot_id, ts in sorted(missing_since.items())},
+    }
+    return status
+
+
+def _sleep_between_guard_cycles(env: RunnerEnv, *, poll_sec: float, elapsed_sec: float, verification_wake_poll_sec: float) -> None:
+    remaining = max(1.0, float(poll_sec) - float(elapsed_sec))
+    wake_poll_sec = max(0.1, min(float(verification_wake_poll_sec), remaining))
+    deadline = time.monotonic() + remaining
+    while time.monotonic() < deadline:
+        if list_pending_verification_requests(env):
+            return
+        time.sleep(min(wake_poll_sec, max(0.0, deadline - time.monotonic())))
+
+
+def main() -> int:
+    load_env()
+    ensure_required_env()
+    env = RunnerEnv()
+
+    parser = argparse.ArgumentParser(description="Guard idle warm MT5 slots and re-prewarm crashed terminals.")
+    parser.add_argument("--slots", type=int, default=int(env.max_slots), help="Number of slots to watch.")
+    parser.add_argument("--slot-ids", default="", help="Comma-separated explicit slot ids, e.g. slot_01,slot_03,5")
+    parser.add_argument("--shard-name", default="", help="Optional shard name for product multi-session partitioning.")
+    parser.add_argument("--report-suffix", default="", help="Optional suffix for per-shard guard/report files.")
+    parser.add_argument("--poll-sec", type=float, default=10.0, help="Seconds between guard scans.")
+    parser.add_argument(
+        "--verification-wake-poll-sec",
+        type=float,
+        default=0.5,
+        help="During the guard sleep window, wake early when an interactive verification request appears.",
+    )
+    parser.add_argument("--repair-batch", type=int, default=1, help="Maximum missing warm slots to repair per cycle.")
+    parser.add_argument("--repair-cooldown-sec", type=float, default=20.0, help="Per-slot cooldown before retrying repair.")
+    parser.add_argument("--stagger-sec", type=float, default=2.0, help="Pause between slot launches during repair.")
+    parser.add_argument("--settle-sec", type=float, default=5.0, help="Wait after slot launch before checking liveness.")
+    parser.add_argument("--stable-sec", type=float, default=20.0, help="Extra stability window for repaired slots before they count as healthy.")
+    parser.add_argument("--final-settle-sec", type=float, default=10.0, help="Wait after repair batch before final liveness check.")
+    parser.add_argument("--attempts", type=int, default=2, help="Launch attempts per repaired slot.")
+    parser.add_argument("--once", action="store_true", help="Run one guard cycle and exit.")
+    args = parser.parse_args()
+
+    effective_slot_ids = str(args.slot_ids or ",".join(list(getattr(env, "session_shard_slot_ids", []) or [])))
+    selected_slots = _selected_slot_names(int(env.max_slots), int(args.slots), effective_slot_ids)
+    last_repair_at: dict[str, float] = {}
+    missing_since: dict[str, float] = {}
+    shard_name = str(args.shard_name or "")
+    report_suffix = str(args.report_suffix or "")
+    status_file = _status_path(report_suffix)
+    history_file = _history_path(report_suffix)
+
+    if not selected_slots:
+        _write_json(
+            status_file,
+            {
+                "runner_id": env.node_id,
+                "guard_pid": os.getpid(),
+                "selected_slots": [],
+                "observed_at": time.time(),
+                "cycle_finished_at": time.time(),
+                "paused": False,
+                "pause_reason": "",
+                "repair_candidates": [],
+                "repair_slots": [],
+                "repair_exit_code": 0,
+                "skipped": {},
+                "running_slots": 0,
+                "missing_slots": [],
+                "missing_count": 0,
+                "slots": [],
+                "error": "no_selected_slots",
+                "fatal_error": "no_selected_slots",
+                "missing_since": {},
+            },
+        )
+        return 1
+
+    while True:
+        loop_started = time.monotonic()
+        try:
+            status = _guard_cycle(
+                env,
+                selected_slots=selected_slots,
+                last_repair_at=last_repair_at,
+                missing_since=missing_since,
+                shard_name=shard_name,
+                report_suffix=report_suffix,
+                repair_batch=max(1, int(args.repair_batch)),
+                repair_cooldown_sec=max(1.0, float(args.repair_cooldown_sec)),
+                stagger_sec=max(0.1, float(args.stagger_sec)),
+                settle_sec=max(0.1, float(args.settle_sec)),
+                stable_sec=max(0.0, float(args.stable_sec)),
+                final_settle_sec=max(0.1, float(args.final_settle_sec)),
+                attempts=max(1, int(args.attempts)),
+            )
+        except Exception as exc:
+            status = {
+                "runner_id": env.node_id,
+                "guard_pid": os.getpid(),
+                "selected_slots": list(selected_slots),
+                "observed_at": time.time(),
+                "cycle_finished_at": time.time(),
+                "paused": _pause_path(report_suffix).is_file(),
+                "pause_reason": "",
+                "repair_candidates": [],
+                "repair_slots": [],
+                "repair_exit_code": 1,
+                "skipped": {},
+                "running_slots": 0,
+                "missing_slots": [],
+                "missing_count": 0,
+                "slots": [],
+                "error": f"{type(exc).__name__}:{exc}",
+                "fatal_error": f"{type(exc).__name__}:{exc}",
+                "last_repair_at": {slot_id: float(ts) for slot_id, ts in sorted(last_repair_at.items())},
+                "missing_since": {slot_id: float(ts) for slot_id, ts in sorted(missing_since.items())},
+            }
+
+        _write_json(status_file, status)
+        _append_jsonl(history_file, status)
+        print(
+            "[warm-guard] running=%s missing=%s repaired=%s delta=%s paused=%s"
+            % (
+                status.get("running_slots"),
+                status.get("missing_count"),
+                ",".join(status.get("repair_slots") or []) or "-",
+                status.get("running_delta"),
+                "yes" if status.get("paused") else "no",
+            )
+        )
+
+        if args.once:
+            return int(status.get("repair_exit_code") or 0)
+
+        elapsed = time.monotonic() - loop_started
+        _sleep_between_guard_cycles(
+            env,
+            poll_sec=float(args.poll_sec),
+            elapsed_sec=elapsed,
+            verification_wake_poll_sec=float(args.verification_wake_poll_sec),
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

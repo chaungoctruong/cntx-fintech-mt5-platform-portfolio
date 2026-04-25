@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def claim_request(path: Path) -> Path | None:
+    if path.suffix == ".processing":
+        return path if path.is_file() else None
+    processing = path.with_suffix(".processing")
+    try:
+        path.replace(processing)
+        return processing
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        return None
+    except Exception:
+        return None
+
+
+def request_id_from_processing_path(path: Path) -> str:
+    name = path.name
+    if name.endswith(".processing"):
+        return name[: -len(".processing")]
+    return path.stem
+
+
+def request_is_expired(request: dict[str, Any], *, now: float | None = None) -> bool:
+    expires_at = float(request.get("expires_at") or 0.0)
+    if expires_at <= 0.0:
+        return False
+    return float(now if now is not None else time.time()) >= expires_at
+
+
+def iter_claimed_requests(request_dir: Path, *, stale_processing_sec: float = 30.0) -> Iterator[Path]:
+    now = time.time()
+    for path in sorted(request_dir.glob("*.processing")):
+        try:
+            age_sec = max(0.0, now - path.stat().st_mtime)
+        except Exception:
+            age_sec = stale_processing_sec
+        if age_sec >= max(1.0, float(stale_processing_sec)):
+            yield path
+    for path in sorted(request_dir.glob("*.json")):
+        claimed = claim_request(path)
+        if claimed is not None:
+            yield claimed
+
+
+def remove_request_artifact(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+

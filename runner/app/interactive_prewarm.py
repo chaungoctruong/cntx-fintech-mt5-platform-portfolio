@@ -1,0 +1,415 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+APP = Path(__file__).resolve().parent
+if str(APP) not in sys.path:
+    sys.path.insert(0, str(APP))
+
+try:
+    from shared.config import RunnerEnv, ensure_required_env, load_env
+    from runner_live_status import _current_process_session_id, _pid_session_id, _policy_target_session_id, _session_is_allowed
+    from session_shards import current_report_suffix, current_shard_name, suffixed_path
+    from worker.parking_policy import record_parking_state, slot_allows_parking
+    from worker.mt5_surgeon import kill_existing_terminal, prepare_files, sanitize_slot_for_warm_prewarm
+except Exception:
+    from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
+    from runner.app.runner_live_status import (
+        _current_process_session_id,
+        _pid_session_id,
+        _policy_target_session_id,
+        _session_is_allowed,
+    )
+    from runner.app.session_shards import current_report_suffix, current_shard_name, suffixed_path
+    from runner.app.worker.parking_policy import record_parking_state, slot_allows_parking
+    from runner.app.worker.mt5_surgeon import kill_existing_terminal, prepare_files, sanitize_slot_for_warm_prewarm
+
+
+@dataclass
+class SlotLaunchResult:
+    slot_id: str
+    terminal_path: str
+    attempt_count: int = 0
+    launched: bool = False
+    initial_running: bool = False
+    stable_running: bool = False
+    running: bool = False
+    launch_started_at: float = 0.0
+    last_checked_at: float = 0.0
+    initial_pid: int | None = None
+    stable_pid: int | None = None
+    pid: int | None = None
+    error: str = ""
+    parking_state: str = ""
+    parking_reason: str = ""
+    parking_login: str = ""
+    parking_server: str = ""
+
+
+def _default_slots_root(env: RunnerEnv) -> Path:
+    base = str(getattr(env, "mt5_instances_dir", "") or "").strip()
+    if base:
+        return Path(base).resolve()
+    return (APP.parents[1] / "engineer" / "slots").resolve()
+
+
+def _slot_names(max_slots: int) -> list[str]:
+    return [f"slot_{i:02d}" for i in range(1, max_slots + 1)]
+
+
+def _normalize_slot_name(raw: str) -> str:
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    digits = ""
+    if text.startswith(("slot_", "slot-")):
+        digits = text[5:]
+    elif text.startswith("slot"):
+        digits = text[4:]
+    else:
+        digits = text
+    digits = "".join(ch for ch in digits if ch.isdigit())
+    if not digits:
+        return ""
+    try:
+        return f"slot_{int(digits):02d}"
+    except Exception:
+        return ""
+
+
+def _selected_slot_names(max_slots: int, slots: int, slot_ids: str = "") -> list[str]:
+    if str(slot_ids or "").strip():
+        selected: list[str] = []
+        seen: set[str] = set()
+        for raw in str(slot_ids).replace(";", ",").split(","):
+            slot_name = _normalize_slot_name(raw)
+            if not slot_name:
+                continue
+            try:
+                slot_no = int(slot_name.rsplit("_", 1)[-1])
+            except Exception:
+                continue
+            if slot_no < 1 or slot_no > int(max_slots):
+                continue
+            if slot_name in seen:
+                continue
+            seen.add(slot_name)
+            selected.append(slot_name)
+        return selected
+    return _slot_names(int(slots))
+
+
+def _find_running_pid(terminal_path: Path) -> int | None:
+    if psutil is None:
+        return None
+    target = str(terminal_path.resolve()).lower()
+    target_session_id = _policy_target_session_id([terminal_path.parent.parent])
+    for proc in psutil.process_iter(attrs=["pid", "exe"]):
+        try:
+            exe = str(proc.info.get("exe") or "").lower()
+            pid = int(proc.info.get("pid") or 0)
+            if exe == target and _session_is_allowed(_pid_session_id(pid), target_session_id):
+                return pid
+        except (psutil.NoSuchProcess, psutil.AccessDenied, KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def _launch_terminal(slot_dir: Path) -> None:
+    terminal = slot_dir / "terminal64.exe"
+    cmd = [
+        str(terminal),
+        "/portable",
+        r"/config:config\config.ini",
+        "/nobanner",
+    ]
+    subprocess.Popen(
+        cmd,
+        cwd=str(slot_dir),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+_TEMPLATE_RUNTIME_SENTINELS = (
+    Path("MQL5") / "Experts" / "Examples" / "Moving Average.ex5",
+    Path("MQL5") / "Indicators" / "Examples" / "MACD.ex5",
+    Path("Profiles") / "Charts" / "Default" / "chart04.chr",
+    Path("MQL5") / "Profiles" / "Charts" / "Default" / "chart04.chr",
+)
+
+
+def _slot_has_core_runtime(slot_dir: Path, templates_root: Path | None = None) -> bool:
+    terminal = slot_dir / "terminal64.exe"
+    if not terminal.is_file():
+        return False
+    has_config = False
+    for name in ("config", "Config"):
+        cfg_dir = slot_dir / name
+        if not cfg_dir.is_dir():
+            continue
+        if (cfg_dir / "servers.dat").is_file():
+            has_config = True
+            break
+        if (cfg_dir / "common.ini").is_file() and (cfg_dir / "terminal.ini").is_file():
+            has_config = True
+            break
+    if not has_config:
+        return False
+    if not templates_root or not templates_root.is_dir():
+        return True
+    for relative in _TEMPLATE_RUNTIME_SENTINELS:
+        template_path = templates_root / relative
+        if template_path.exists() and not (slot_dir / relative).exists():
+            return False
+    return True
+
+
+def _prepare_and_launch_slot(
+    slot_dir: Path,
+    templates_root: Path | None,
+    env: RunnerEnv | None = None,
+    *,
+    stagger_sec: float,
+    settle_sec: float,
+    stable_sec: float,
+    max_attempts: int,
+) -> SlotLaunchResult:
+    slot_id = slot_dir.name
+    terminal = slot_dir / "terminal64.exe"
+    result = SlotLaunchResult(slot_id=slot_id, terminal_path=str(terminal))
+    force_template_sync = False
+    parking_allowed = False
+    parking_reason = "parking_env_unavailable"
+    parking_server = ""
+    if env is not None:
+        parking_allowed, parking_reason = slot_allows_parking(env, slot_id)
+        if parking_allowed:
+            parking_server = str(getattr(env, "parking_server", "") or "").strip()
+            result.parking_state = "eligible"
+            result.parking_login = str(int(getattr(env, "parking_login", 0) or 0) or "")
+            result.parking_server = parking_server
+        else:
+            result.parking_state = "not_applied"
+        result.parking_reason = parking_reason
+
+    if not terminal.is_file():
+        result.error = "missing_terminal"
+        return result
+
+    for attempt in range(1, max_attempts + 1):
+        result.attempt_count = attempt
+        try:
+            result.launch_started_at = time.time()
+            kill_existing_terminal(slot_dir)
+            full_template_sync = force_template_sync or not _slot_has_core_runtime(slot_dir, templates_root)
+            server_hint = parking_server if parking_allowed else str(os.getenv("MT5_WARM_SERVER") or "").strip()
+            sanitize_slot_for_warm_prewarm(
+                str(terminal.resolve()),
+                server=server_hint,
+                templates_root=str(templates_root) if full_template_sync and templates_root else None,
+            )
+            prepare_files(
+                slot_dir=str(slot_dir),
+                login=int(getattr(env, "parking_login", 0) or 0) if parking_allowed and env is not None else None,
+                password=str(getattr(env, "parking_password", "") or "") if parking_allowed and env is not None else None,
+                server=server_hint,
+                templates_root=None,
+                warm_mode=True,
+                kill_first=False,
+                warm_parking_mode=parking_allowed,
+            )
+            _launch_terminal(slot_dir)
+            result.launched = True
+        except Exception as exc:
+            result.error = f"{type(exc).__name__}:{exc}"
+            time.sleep(stagger_sec)
+            continue
+
+        time.sleep(settle_sec)
+        result.last_checked_at = time.time()
+        pid = _find_running_pid(terminal)
+        if pid:
+            result.initial_running = True
+            result.initial_pid = pid
+            if float(stable_sec) > 0.0:
+                time.sleep(float(stable_sec))
+                result.last_checked_at = time.time()
+                stable_pid = _find_running_pid(terminal)
+                if stable_pid:
+                    result.stable_running = True
+                    result.running = True
+                    result.stable_pid = stable_pid
+                    result.pid = stable_pid
+                    result.error = ""
+                    if parking_allowed and env is not None:
+                        result.parking_state = "seeded"
+                        record_parking_state(
+                            env,
+                            slot_id,
+                            "seeded",
+                            reason="interactive_prewarm",
+                            terminal_path=str(terminal),
+                        )
+                    break
+                result.error = "terminal_exited_before_stable_window"
+            else:
+                result.stable_running = True
+                result.running = True
+                result.stable_pid = pid
+                result.pid = pid
+                result.error = ""
+                if parking_allowed and env is not None:
+                    result.parking_state = "seeded"
+                    record_parking_state(
+                        env,
+                        slot_id,
+                        "seeded",
+                        reason="interactive_prewarm",
+                        terminal_path=str(terminal),
+                    )
+                break
+
+        if not result.error:
+            result.error = "terminal_exited_after_launch"
+        if templates_root and result.error in {"terminal_exited_after_launch", "terminal_exited_before_stable_window"}:
+            force_template_sync = True
+        time.sleep(stagger_sec)
+
+    return result
+
+
+def _write_report(report_path: Path, payload: dict) -> None:
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def main() -> int:
+    load_env()
+    ensure_required_env()
+    env = RunnerEnv()
+    slots_root = _default_slots_root(env)
+    current_session_id = _current_process_session_id()
+    target_session_id = _policy_target_session_id([slots_root])
+    if current_session_id is None or int(current_session_id) <= 0:
+        raise SystemExit("interactive_prewarm_requires_interactive_session")
+    if target_session_id is not None and int(current_session_id) != int(target_session_id):
+        raise SystemExit(
+            f"interactive_prewarm_session_mismatch current={current_session_id} target={target_session_id}"
+        )
+
+    parser = argparse.ArgumentParser(description="Interactive prewarm launcher for runner MT5 slots.")
+    parser.add_argument("--slots", type=int, default=int(env.max_slots), help="Number of slots to prepare and launch.")
+    parser.add_argument("--slot-ids", default="", help="Comma-separated explicit slot ids, e.g. slot_01,slot_03,5")
+    parser.add_argument("--shard-name", default="", help="Optional shard name for product multi-session partitioning.")
+    parser.add_argument("--report-suffix", default="", help="Optional suffix for per-shard report files.")
+    parser.add_argument("--stagger-sec", type=float, default=2.0, help="Pause between slot attempts.")
+    parser.add_argument("--settle-sec", type=float, default=5.0, help="Wait after launch before checking liveness.")
+    parser.add_argument(
+        "--stable-sec",
+        type=float,
+        default=0.0,
+        help="Extra stability window after initial liveness before a slot is considered healthy.",
+    )
+    parser.add_argument("--final-settle-sec", type=float, default=10.0, help="Wait after the full batch, then re-check which slots are still alive.")
+    parser.add_argument("--attempts", type=int, default=2, help="Launch attempts per slot.")
+    args = parser.parse_args()
+
+    templates_root_raw = str(getattr(env, "templates_root", "") or "").strip()
+    templates_root = Path(templates_root_raw).resolve() if templates_root_raw else None
+    report_path = suffixed_path(
+        (APP.parents[1] / "logs" / "interactive_prewarm_report.json").resolve(),
+        str(args.report_suffix or ""),
+    )
+
+    effective_slot_ids = str(args.slot_ids or ",".join(list(getattr(env, "session_shard_slot_ids", []) or [])))
+    selected_slots = _selected_slot_names(int(env.max_slots), int(args.slots), effective_slot_ids)
+    payload: dict[str, object] = {
+        "shard_name": current_shard_name(str(args.shard_name or "")),
+        "report_suffix": current_report_suffix(str(args.report_suffix or "")),
+        "slots_root": str(slots_root),
+        "templates_root": str(templates_root) if templates_root else "",
+        "requested_slots": len(selected_slots),
+        "requested_slot_ids": list(selected_slots),
+        "stagger_sec": float(args.stagger_sec),
+        "settle_sec": float(args.settle_sec),
+        "stable_sec": float(args.stable_sec),
+        "final_settle_sec": float(args.final_settle_sec),
+        "attempts_per_slot": int(args.attempts),
+        "started_at": time.time(),
+        "results": [],
+    }
+
+    print(f"Interactive prewarm start root={slots_root}")
+    if templates_root:
+        print(f"Templates root={templates_root}")
+
+    results: list[SlotLaunchResult] = []
+    for slot_name in selected_slots:
+        slot_dir = slots_root / slot_name
+        if not slot_dir.is_dir():
+            result = SlotLaunchResult(
+                slot_id=slot_name,
+                terminal_path=str(slot_dir / "terminal64.exe"),
+                error="missing_slot_dir",
+            )
+            results.append(result)
+            print(f"[skip] {slot_name} missing_slot_dir")
+            continue
+
+        result = _prepare_and_launch_slot(
+            slot_dir,
+            templates_root,
+            env,
+            stagger_sec=float(args.stagger_sec),
+            settle_sec=float(args.settle_sec),
+            stable_sec=max(0.0, float(args.stable_sec)),
+            max_attempts=max(1, int(args.attempts)),
+        )
+        results.append(result)
+        if result.running and result.pid:
+            print(
+                f"[ok] {result.slot_id} pid={result.pid} attempts={result.attempt_count} stable={result.stable_running}"
+            )
+        else:
+            print(f"[fail] {result.slot_id} attempts={result.attempt_count} error={result.error}")
+        time.sleep(float(args.stagger_sec))
+
+    print("")
+    print(f"Final settle wait={float(args.final_settle_sec)}s")
+    time.sleep(float(args.final_settle_sec))
+    for item in results:
+        terminal_path = Path(item.terminal_path)
+        pid = _find_running_pid(terminal_path)
+        item.running = pid is not None
+        item.pid = pid
+        item.last_checked_at = time.time()
+        if not item.running and not item.error:
+            item.error = "terminal_exited_after_global_settle"
+
+    payload["finished_at"] = time.time()
+    payload["results"] = [asdict(item) for item in results]
+    payload["running_count"] = sum(1 for item in results if item.running)
+    payload["failed_count"] = sum(1 for item in results if not item.running)
+    _write_report(report_path, payload)
+
+    print("")
+    print(f"Running count={payload['running_count']} failed_count={payload['failed_count']}")
+    print(f"Report={report_path}")
+    return 0 if int(payload["failed_count"]) == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
