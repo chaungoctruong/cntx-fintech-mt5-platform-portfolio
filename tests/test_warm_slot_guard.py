@@ -1,0 +1,352 @@
+from __future__ import annotations
+
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from runner.app.interactive_prewarm import _selected_slot_names, _slot_has_core_runtime
+from runner.app.interactive_verification_handoff import (
+    load_verification_request,
+    load_verification_response,
+    update_verification_request,
+    write_verification_request,
+)
+from runner.app.warm_slot_guard import (
+    _effective_repair_batch,
+    _missing_repair_candidates,
+    _process_verification_requests,
+    _requested_repair_candidates,
+    _run_repair,
+    _sleep_between_guard_cycles,
+    _slot_is_idle_warm_candidate,
+)
+from tests.test_support import runner_test_env
+
+
+class WarmSlotGuardTests(unittest.TestCase):
+    def test_selected_slot_names_normalizes_and_deduplicates_explicit_ids(self) -> None:
+        selected = _selected_slot_names(15, 15, "slot_03,3, SLOT-01 , slot15 , nope , 16")
+        self.assertEqual(selected, ["slot_03", "slot_01", "slot_15"])
+
+    def test_slot_is_idle_warm_candidate_accepts_missing_idle_warm_row(self) -> None:
+        ok, reason = _slot_is_idle_warm_candidate(
+            {
+                "slot_id": "slot_05",
+                "running": False,
+                "active_job": False,
+                "has_binding": False,
+                "mode": "warm",
+                "slot_state": "READY",
+            }
+        )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "repairable")
+
+    def test_slot_is_idle_warm_candidate_rejects_active_or_bound_rows(self) -> None:
+        ok_active, reason_active = _slot_is_idle_warm_candidate(
+            {
+                "slot_id": "slot_02",
+                "running": False,
+                "active_job": True,
+                "has_binding": False,
+                "mode": "warm",
+                "slot_state": "READY",
+            }
+        )
+        ok_bound, reason_bound = _slot_is_idle_warm_candidate(
+            {
+                "slot_id": "slot_03",
+                "running": False,
+                "active_job": False,
+                "has_binding": True,
+                "mode": "active",
+                "slot_state": "ACTIVE",
+            }
+        )
+        self.assertFalse(ok_active)
+        self.assertEqual(reason_active, "active_job")
+        self.assertFalse(ok_bound)
+        self.assertEqual(reason_bound, "has_binding")
+
+    def test_missing_repair_candidates_honors_cooldown_and_running_slots(self) -> None:
+        now = time.time()
+        candidates, skipped = _missing_repair_candidates(
+            [
+                {
+                    "slot_id": "slot_01",
+                    "running": False,
+                    "active_job": False,
+                    "has_binding": False,
+                    "mode": "warm",
+                    "slot_state": "READY",
+                },
+                {
+                    "slot_id": "slot_02",
+                    "running": True,
+                    "active_job": False,
+                    "has_binding": False,
+                    "mode": "warm",
+                    "slot_state": "READY",
+                },
+                {
+                    "slot_id": "slot_03",
+                    "running": False,
+                    "active_job": False,
+                    "has_binding": False,
+                    "mode": "warm",
+                    "slot_state": "DEGRADED",
+                },
+            ],
+            ["slot_01", "slot_02", "slot_03", "slot_04"],
+            last_repair_at={"slot_03": now - 5.0},
+            now=now,
+            cooldown_sec=20.0,
+        )
+        self.assertEqual(candidates, ["slot_01", "slot_04"])
+        self.assertEqual(skipped["slot_02"], "already_running")
+        self.assertEqual(skipped["slot_03"], "repair_cooldown")
+
+    def test_requested_repair_candidate_allows_running_idle_degraded_slot(self) -> None:
+        skipped: dict[str, str] = {}
+        candidates, rows = _requested_repair_candidates(
+            {
+                "slot_04": {
+                    "slot_id": "slot_04",
+                    "request_type": "recover_verification_slot",
+                    "relaunch_slot": True,
+                    "reason": "verification_subprocess_timeout",
+                }
+            },
+            [
+                {
+                    "slot_id": "slot_04",
+                    "running": True,
+                    "active_job": False,
+                    "has_binding": False,
+                    "mode": "warm",
+                    "slot_state": "DEGRADED",
+                }
+            ],
+            ["slot_04"],
+            skipped,
+        )
+
+        self.assertEqual(candidates, ["slot_04"])
+        self.assertEqual(rows["slot_04"]["repair_reason"], "verification_subprocess_timeout")
+        self.assertEqual(skipped, {})
+
+    def test_effective_repair_batch_escalates_when_backlog_is_large(self) -> None:
+        self.assertEqual(_effective_repair_batch(0, 1), 0)
+        self.assertEqual(_effective_repair_batch(1, 1), 1)
+        self.assertEqual(_effective_repair_batch(4, 1), 2)
+        self.assertEqual(_effective_repair_batch(5, 3), 3)
+
+    def test_slot_has_core_runtime_requires_terminal_and_config(self) -> None:
+        with runner_test_env() as (_env, root):
+            slot_dir = root / "instances" / "slot_01"
+            templates_root = root / "templates"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            self.assertFalse(_slot_has_core_runtime(slot_dir))
+
+            (slot_dir / "terminal64.exe").write_text("", encoding="utf-8")
+            self.assertFalse(_slot_has_core_runtime(slot_dir))
+
+            (slot_dir / "Config").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "Config" / "servers.dat").write_text("keep", encoding="utf-8")
+            (templates_root / "MQL5" / "Experts" / "Examples").mkdir(parents=True, exist_ok=True)
+            (templates_root / "MQL5" / "Indicators" / "Examples").mkdir(parents=True, exist_ok=True)
+            (templates_root / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
+            (templates_root / "MQL5" / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
+            (templates_root / "MQL5" / "Experts" / "Examples" / "Moving Average.ex5").write_text("template", encoding="utf-8")
+            (templates_root / "MQL5" / "Indicators" / "Examples" / "MACD.ex5").write_text("template", encoding="utf-8")
+            (templates_root / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("template", encoding="utf-8")
+            (templates_root / "MQL5" / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("template", encoding="utf-8")
+
+            self.assertTrue(_slot_has_core_runtime(slot_dir))
+            self.assertFalse(_slot_has_core_runtime(slot_dir, templates_root))
+
+            (slot_dir / "MQL5" / "Experts" / "Examples").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "MQL5" / "Indicators" / "Examples").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "MQL5" / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "MQL5" / "Experts" / "Examples" / "Moving Average.ex5").write_text("slot", encoding="utf-8")
+            (slot_dir / "MQL5" / "Indicators" / "Examples" / "MACD.ex5").write_text("slot", encoding="utf-8")
+            (slot_dir / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("slot", encoding="utf-8")
+            (slot_dir / "MQL5" / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("slot", encoding="utf-8")
+            self.assertTrue(_slot_has_core_runtime(slot_dir, templates_root))
+
+    @patch("runner.app.warm_slot_guard.subprocess.call", return_value=0)
+    def test_run_repair_passes_stable_window_to_interactive_prewarm(self, call_mock) -> None:
+        exit_code = _run_repair(
+            ["slot_03"],
+            stagger_sec=4.0,
+            settle_sec=8.0,
+            stable_sec=20.0,
+            final_settle_sec=20.0,
+            attempts=2,
+        )
+
+        self.assertEqual(exit_code, 0)
+        cmd = call_mock.call_args.args[0]
+        self.assertIn("--stable-sec", cmd)
+        self.assertIn("20.0", cmd)
+        self.assertIn("--slot-ids", cmd)
+        self.assertIn("slot_03", cmd)
+
+    @patch("runner.app.warm_slot_guard.subprocess.Popen")
+    def test_process_verification_requests_queues_worker_without_inline_mt5_block(self, popen_mock) -> None:
+        popen_mock.return_value = Mock(pid=12345)
+        with runner_test_env() as (env, _root):
+            write_verification_request(
+                env,
+                "job-async",
+                slot_id="slot-01",
+                account_id="101",
+                bundle={"login": "101", "password": "secret", "server": "Demo"},
+                target_session_id=2,
+            )
+
+            processed = _process_verification_requests(
+                env,
+                paused=False,
+                pause_reason="",
+                current_session_id=2,
+                target_session_id=2,
+            )
+            request = load_verification_request(env, "job-async")
+
+        self.assertEqual(processed, ["job-async:queued:12345"])
+        self.assertEqual(request["worker_pid"], 12345)
+        self.assertEqual(request["worker_status"], "running")
+        self.assertGreater(float(request["worker_deadline_at"]), time.time())
+
+    @patch("runner.app.warm_slot_guard.subprocess.Popen")
+    @patch("runner.app.warm_slot_guard._process_running", return_value=True)
+    def test_process_verification_requests_does_not_start_second_worker_when_running(
+        self,
+        _process_running_mock,
+        popen_mock,
+    ) -> None:
+        with runner_test_env() as (env, _root):
+            write_verification_request(
+                env,
+                "job-running",
+                slot_id="slot-01",
+                account_id="101",
+                bundle={"login": "101", "password": "secret", "server": "Demo"},
+                target_session_id=2,
+            )
+            update_verification_request(
+                env,
+                "job-running",
+                {
+                    "worker_pid": 12345,
+                    "worker_status": "running",
+                    "worker_deadline_at": time.time() + 60.0,
+                },
+            )
+
+            processed = _process_verification_requests(
+                env,
+                paused=False,
+                pause_reason="",
+                current_session_id=2,
+                target_session_id=2,
+            )
+
+        self.assertEqual(processed, ["job-running:running"])
+        popen_mock.assert_not_called()
+
+    @patch("runner.app.warm_slot_guard._terminate_process")
+    @patch("runner.app.warm_slot_guard._process_running", return_value=True)
+    def test_process_verification_requests_deadline_times_out_running_worker(
+        self,
+        _process_running_mock,
+        terminate_mock,
+    ) -> None:
+        with runner_test_env() as (env, _root):
+            write_verification_request(
+                env,
+                "job-timeout",
+                slot_id="slot-01",
+                account_id="101",
+                bundle={"login": "101", "password": "secret", "server": "Demo"},
+                target_session_id=2,
+            )
+            update_verification_request(
+                env,
+                "job-timeout",
+                {
+                    "worker_pid": 12345,
+                    "worker_status": "running",
+                    "worker_deadline_at": time.time() - 1.0,
+                },
+            )
+
+            processed = _process_verification_requests(
+                env,
+                paused=False,
+                pause_reason="",
+                current_session_id=2,
+                target_session_id=2,
+            )
+            request = load_verification_request(env, "job-timeout")
+            response = load_verification_response(env, "job-timeout")
+
+        self.assertEqual(processed, ["job-timeout:timeout"])
+        terminate_mock.assert_called_once_with(12345)
+        self.assertEqual(request, {})
+        self.assertTrue(response["accepted"])
+        self.assertEqual(response["result"]["reason"], "interactive_verification_worker_timeout")
+
+    @patch("runner.app.warm_slot_guard.subprocess.Popen")
+    def test_process_verification_requests_rejects_session_zero_without_starting_worker(self, popen_mock) -> None:
+        with runner_test_env() as (env, _root):
+            write_verification_request(
+                env,
+                "job-session0",
+                slot_id="slot-01",
+                account_id="101",
+                bundle={"login": "101", "password": "secret", "server": "Demo"},
+                target_session_id=2,
+            )
+
+            processed = _process_verification_requests(
+                env,
+                paused=False,
+                pause_reason="",
+                current_session_id=0,
+                target_session_id=2,
+            )
+            response = load_verification_response(env, "job-session0")
+
+        self.assertEqual(processed, ["job-session0"])
+        popen_mock.assert_not_called()
+        self.assertFalse(response["accepted"])
+        self.assertEqual(response["error"], "interactive_session_required:0")
+
+    def test_guard_sleep_wakes_early_for_pending_verification_request(self) -> None:
+        with runner_test_env() as (env, _root):
+            write_verification_request(
+                env,
+                "job-wake",
+                slot_id="slot-01",
+                account_id="101",
+                bundle={"login": "101", "password": "secret", "server": "Demo"},
+                target_session_id=2,
+            )
+
+            started = time.monotonic()
+            _sleep_between_guard_cycles(
+                env,
+                poll_sec=10.0,
+                elapsed_sec=0.0,
+                verification_wake_poll_sec=0.5,
+            )
+
+        self.assertLess(time.monotonic() - started, 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
