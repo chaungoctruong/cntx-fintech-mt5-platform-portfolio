@@ -1,6 +1,14 @@
 # Thu muc can bo qua theo yeu cau
 engineer/slot/
 engineer/templates/
+engineer/slots/
+runner/logs/
+runner/app/storage/
+runner/app/**/__pycache__/
+runner/utils/__pycache__/
+runner/__pycache__/
+nssm-2.24/
+.ruff_cache/
 
 # File rac he dieu hanh, moi truong va cache
 __pycache__/

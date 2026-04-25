@@ -1,4 +1,6 @@
-﻿from __future__ import annotations
+"""MANDATORY: Read repository-root AGENTS.md before editing architecture, worker bootstrap flow, slot logic, or execution behavior."""
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -11,9 +13,13 @@ from pathlib import Path
 _app = Path(__file__).resolve().parents[1]
 if str(_app) not in sys.path:
     sys.path.insert(0, str(_app))
+_repo_root = Path(__file__).resolve().parents[3]
+if str(_repo_root) not in sys.path:
+    sys.path.insert(0, str(_repo_root))
 
 try:
     from shared.config import load_env, ensure_required_env, RunnerEnv
+    from shared.event_contract import normalize_slot_id as _normalize_slot_id
     from shared.logger import (
         attach_handlers_to_named_loggers,
         build_job_logger,
@@ -24,6 +30,7 @@ try:
     from worker.bot_runner import _make_error_event, _push_event, run_bot, run_warm_loop
 except Exception:
     from runner.app.shared.config import load_env, ensure_required_env, RunnerEnv
+    from runner.app.shared.event_contract import normalize_slot_id as _normalize_slot_id
     from runner.app.shared.logger import (
         attach_handlers_to_named_loggers,
         build_job_logger,
@@ -33,16 +40,23 @@ except Exception:
     )
     from runner.app.worker.bot_runner import _make_error_event, _push_event, run_bot, run_warm_loop
 
+try:
+    from runner.runtime_launcher.snapshot_store import peek_snapshot_metadata
+except Exception:
+    _snapshot_store_path = Path(__file__).resolve().parents[2] / "runtime_launcher" / "snapshot_store.py"
+    _snapshot_spec = None
+    if _snapshot_store_path.is_file():
+        import importlib.util
 
-def _normalize_slot_id(slot_id: str | None) -> str:
-    raw = str(slot_id or "").strip()
-    if not raw:
-        return ""
-    if raw.startswith("slot_"):
-        return raw
-    if raw.isdigit():
-        return f"slot_{int(raw):02d}"
-    return raw
+        _snapshot_spec = importlib.util.spec_from_file_location(
+            "runner.runtime_launcher.snapshot_store",
+            str(_snapshot_store_path),
+        )
+    if _snapshot_spec is None or _snapshot_spec.loader is None:
+        raise
+    _snapshot_module = importlib.util.module_from_spec(_snapshot_spec)
+    _snapshot_spec.loader.exec_module(_snapshot_module)
+    peek_snapshot_metadata = _snapshot_module.peek_snapshot_metadata
 
 
 def _read_job(path: Path) -> dict:
@@ -73,6 +87,16 @@ def _release_active_job_if_our_pid(profile_id: str, slot_id: str, env: RunnerEnv
                 slot_id,
                 my_pid,
                 rec,
+            )
+            return
+        runtime_state = str(data.get("runtime_state") or "").strip().lower()
+        if runtime_state.startswith("fatal_"):
+            log.warning(
+                "[RUNTIME] phase=ownership_release result=skip reason=fatal_runtime_state profile_id=%s slot_id=%s pid=%s runtime_state=%s",
+                profile_id,
+                slot_id,
+                my_pid,
+                runtime_state,
             )
             return
     except Exception as e:
@@ -181,6 +205,11 @@ def _runtime_phase(
         )
 
 
+def _job_requests_attached_terminal(job: dict[str, object] | None) -> bool:
+    payload = dict(job or {})
+    return bool(payload.get("attach_existing_terminal") or payload.get("already_initialized"))
+
+
 def main() -> None:
     load_env()
     ensure_required_env()
@@ -251,6 +280,30 @@ def main() -> None:
         deployment_id_preview = job_snapshot.get("deployment_id")
         if isinstance(deployment_id_preview, str):
             deployment_id_preview = deployment_id_preview[:48]
+
+        snapshot_preview = None
+        try:
+            snapshot_preview = peek_snapshot_metadata(job_snapshot)
+        except Exception as e:
+            slot_log.debug(
+                "[SNAPSHOT] preview lookup failed profile_id=%s slot_id=%s err=%s",
+                profile_id,
+                slot_id,
+                e,
+            )
+        if snapshot_preview:
+            job_snapshot["_snapshot_restore"] = snapshot_preview
+            slot_log.info(
+                "[SNAPSHOT] restore_candidate profile_id=%s slot_id=%s deployment_id=%s strategy_id=%s saved_at=%s reason=%s",
+                profile_id,
+                slot_id,
+                snapshot_preview.get("deployment_id") or "",
+                snapshot_preview.get("strategy_id") or "",
+                snapshot_preview.get("saved_at_iso") or "",
+                snapshot_preview.get("reason") or "",
+            )
+        else:
+            job_snapshot["_snapshot_restore"] = {"available": False}
 
         account_login_preview = str(job_snapshot.get("account_login") or job_snapshot.get("login") or "").strip()
         strategy_id_preview = str(job_snapshot.get("strategy_id") or job_snapshot.get("bot_code") or "").strip()
@@ -348,7 +401,12 @@ def main() -> None:
 
             threading.Thread(target=_startup_watchdog, daemon=True).start()
 
-        rb = run_bot(job_snapshot, log, startup_watchdog_cancel=startup_watchdog_cancel)
+        rb = run_bot(
+            job_snapshot,
+            log,
+            already_initialized=_job_requests_attached_terminal(job_snapshot),
+            startup_watchdog_cancel=startup_watchdog_cancel,
+        )
         if rb == "worker_recycle":
             log.warning("[RUNTIME] worker recycle requested profile_id=%s slot_id=%s pid=%s", profile_id, slot_id, os.getpid())
             raise SystemExit(86)
@@ -363,12 +421,7 @@ def main() -> None:
             if not base_mt5:
                 base_mt5 = str(Path(__file__).resolve().parents[2] / "engineer" / "slots")
             sp = Path(base_mt5).resolve() / sk
-            tp = str(sp / "terminal64.exe")
             sd = str(sp)
-            cp = os.path.join(sd, "config", "config.ini")
-            bts = float(os.getenv("MT5_BOOT_TIMEOUT_SEC", "45"))
-            bws = min(8.0, max(5.0, float(os.getenv("MT5_INIT_BOOT_WAIT_SEC", "6"))))
-            irc = int(os.getenv("MT5_INIT_RETRY_COUNT", "2"))
             try:
                 detach_named_logger_handlers(attached_loggers)
             except Exception:
@@ -378,7 +431,7 @@ def main() -> None:
             job_log = None
             log = slot_log
             slot_log.info("[RUNTIME] soft_detach -> warm inbox loop slot_id=%s", slot_id)
-            run_slot_inbox_loop(slot_id, sk, tp, sd, cp, bts, bws, irc, env, slot_log)
+            run_slot_inbox_loop(slot_id, sk, sd, env, slot_log)
         _runtime_phase(
             log,
             "worker_exit",

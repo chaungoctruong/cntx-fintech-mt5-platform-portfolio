@@ -13,6 +13,16 @@ try:
 except ImportError:
     psutil = None
 
+try:
+    from shared.event_contract import normalize_slot_id as _shared_normalize_slot_id
+except Exception:
+    from runner.app.shared.event_contract import normalize_slot_id as _shared_normalize_slot_id
+
+try:
+    from shared.slot_health import is_slot_unhealthy as _shared_is_slot_unhealthy
+except Exception:
+    from runner.app.shared.slot_health import is_slot_unhealthy as _shared_is_slot_unhealthy
+
 _app = Path(__file__).resolve().parents[1]
 if str(_app) not in sys.path:
     sys.path.insert(0, str(_app))
@@ -67,14 +77,7 @@ class ProcessManager:
         self._lock = threading.Lock()
 
     def _normalize_slot_id(self, slot_id: str | None) -> str:
-        raw = str(slot_id or "").strip()
-        if not raw:
-            return ""
-        if raw.startswith("slot_"):
-            return raw
-        if raw.isdigit():
-            return f"slot_{int(raw):02d}"
-        return raw
+        return _shared_normalize_slot_id(slot_id)
 
     def get_slot_for_account(self, profile_id: str) -> str | None:
         with self._lock:
@@ -87,10 +90,6 @@ class ProcessManager:
             return
         with self._lock:
             self._account_slot_map[profile_id] = norm
-
-    def clear_account_slot(self, profile_id: str) -> None:
-        with self._lock:
-            self._account_slot_map.pop(profile_id, None)
 
     def _is_process_running(self, pid: int) -> bool:
         if not pid:
@@ -168,8 +167,7 @@ class ProcessManager:
             return Path()
 
     def is_slot_unhealthy(self, slot_id: str) -> bool:
-        p = self._slot_unhealthy_marker(slot_id)
-        return bool(p) and p.is_file()
+        return _shared_is_slot_unhealthy(self._env, slot_id)
 
     def _prune_stale_unhealthy_unlocked(self, norm: str) -> None:
         """slot_unhealthy blocks scheduling; remove stale markers so the pool can recover."""
@@ -251,10 +249,17 @@ class ProcessManager:
                     self._unlink_warm_registry_file(slot_id)
         return sorted(available)
 
-    def spawn_worker(self, slot_id: str, profile_id: str) -> int | None:
+    def _spawn_process(
+        self,
+        slot_id: str,
+        profile_id: str,
+        cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> int | None:
         norm = self._normalize_slot_id(slot_id)
         if not profile_id or not norm:
-            self.log.warning("spawn_worker invalid args slot=%s profile_id=%s", slot_id, profile_id)
+            self.log.warning("spawn_process invalid args slot=%s profile_id=%s", slot_id, profile_id)
             return None
 
         with self._lock:
@@ -262,22 +267,22 @@ class ProcessManager:
             if existing:
                 existing_slot, pid = existing
                 if self._is_process_running(pid):
-                    self.log.warning("spawn_worker profile_id=%s already has running worker pid=%s (single-owner)", profile_id, pid)
+                    self.log.warning("spawn_process profile_id=%s already has running worker pid=%s (single-owner)", profile_id, pid)
                     return None
                 self._forget_busy_slot_unlocked(existing_slot, clear_sticky=False)
 
         if not self.is_slot_free(norm):
-            self.log.warning("spawn_worker slot %s not free", norm)
+            self.log.warning("spawn_process slot %s not free", norm)
             return None
         if self.is_slot_unhealthy(norm):
-            self.log.warning("spawn_worker skipped unhealthy slot=%s", norm)
+            self.log.warning("spawn_process skipped unhealthy slot=%s", norm)
             return None
 
-        python = sys.executable
-        cmd = [python, "-m", "worker.bootstrap", norm, profile_id]
         env = os.environ.copy()
         env["RUNNER_SLOT_ID"] = norm
         env["RUNNER_PROFILE_ID"] = profile_id
+        if extra_env:
+            env.update({str(k): str(v) for k, v in extra_env.items()})
 
         try:
             kwargs = {}
@@ -292,7 +297,67 @@ class ProcessManager:
             self.log.info("Spawned worker slot=%s profile_id=%s pid=%s cmd=%s", norm, profile_id, proc.pid, cmd_str)
             return proc.pid
         except Exception as e:
-            self.log.exception("spawn_worker failed slot=%s profile_id=%s: %s", norm, profile_id, e)
+            self.log.exception("spawn_process failed slot=%s profile_id=%s: %s", norm, profile_id, e)
+            return None
+
+    def spawn_worker(self, slot_id: str, profile_id: str) -> int | None:
+        python = sys.executable
+        cmd = [python, "-m", "worker.bootstrap", self._normalize_slot_id(slot_id), profile_id]
+        return self._spawn_process(slot_id, profile_id, cmd)
+
+    def spawn_external_worker(
+        self,
+        slot_id: str,
+        profile_id: str,
+        command: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> int | None:
+        if not command:
+            return None
+        return self._spawn_process(slot_id, profile_id, command, extra_env=extra_env)
+
+    def spawn_sidecar_worker(
+        self,
+        slot_id: str,
+        sidecar_name: str,
+        command: list[str],
+        *,
+        cwd: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> int | None:
+        norm = self._normalize_slot_id(slot_id)
+        if not norm or not command:
+            return None
+
+        env = os.environ.copy()
+        env["RUNNER_SLOT_ID"] = norm
+        env["RUNNER_SIDECAR_NAME"] = str(sidecar_name or "sidecar").strip() or "sidecar"
+        if extra_env:
+            env.update({str(k): str(v) for k, v in extra_env.items()})
+
+        try:
+            kwargs = {}
+            if os.name == "nt":
+                kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            proc = subprocess.Popen(
+                command,
+                env=env,
+                cwd=str(cwd or _app),
+                stdout=None,
+                stderr=None,
+                **kwargs,
+            )
+            self.log.info(
+                "Spawned sidecar slot=%s sidecar=%s pid=%s cmd=%s",
+                norm,
+                env["RUNNER_SIDECAR_NAME"],
+                proc.pid,
+                " ".join(command),
+            )
+            return proc.pid
+        except Exception as e:
+            self.log.exception("spawn_sidecar_worker failed slot=%s sidecar=%s err=%s", norm, sidecar_name, e)
             return None
 
     def spawn_warm_worker(self, slot_id: str) -> int | None:
@@ -419,6 +484,8 @@ class ProcessManager:
         profile_id: str,
         slot_id_override: str | None = None,
         pid_override: int | None = None,
+        *,
+        clear_sticky: bool = True,
     ) -> bool:
         pid_to_kill: int | None = None
         slot_id_log: str = ""
@@ -427,13 +494,13 @@ class ProcessManager:
             binding = self._profile_to_slot_pid.get(profile_id)
             if binding:
                 slot_id_log, pid_to_kill = binding
-                self._forget_busy_slot_unlocked(slot_id_log, clear_sticky=True)
+                self._forget_busy_slot_unlocked(slot_id_log, clear_sticky=clear_sticky)
             elif pid_override:
                 pid_to_kill = pid_override
                 slot_id_log = str(slot_id_override or "")
                 if slot_id_log:
                     self._forget_busy_slot_unlocked(
-                        self._normalize_slot_id(slot_id_log), clear_sticky=True
+                        self._normalize_slot_id(slot_id_log), clear_sticky=clear_sticky
                     )
 
         if not pid_to_kill:
@@ -452,6 +519,9 @@ class ProcessManager:
         """Public liveness check for pid (e.g. from active_job)."""
         return self._is_process_running(pid)
 
+    def stop_pid(self, pid: int) -> None:
+        terminate_worker(int(pid or 0))
+
     def forget_profile(self, profile_id: str) -> None:
         """Remove profile from slot/pid maps so it can be assigned again. Call after cleaning stale active_job."""
         with self._lock:
@@ -465,11 +535,6 @@ class ProcessManager:
         with self._lock:
             binding = self._profile_to_slot_pid.get(profile_id)
             return binding[1] if binding else None
-
-    def profile_for_slot(self, slot_id: str) -> str | None:
-        norm = self._normalize_slot_id(slot_id)
-        with self._lock:
-            return self._slot_to_profile.get(norm)
 
     def is_warm_slot(self, slot_id: str) -> bool:
         norm = self._normalize_slot_id(slot_id)

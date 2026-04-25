@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 try:
     import MetaTrader5 as mt5
 except ImportError:
     mt5 = None
+
+try:
+    from worker.parking_policy import record_parking_state, slot_user_reservation_reason
+except Exception:
+    from runner.app.worker.parking_policy import record_parking_state, slot_user_reservation_reason
 
 
 def _no_parking_runtime(cfg: Any) -> bool:
@@ -53,6 +59,22 @@ def no_parking_session_end_cleanup(
         log.info("[TERMINAL_KILL_CLEANUP] kill_existing_terminal done slot_dir=%s", slot_dir)
     except Exception as e:
         log.warning("[TERMINAL_KILL_CLEANUP] kill_existing_terminal err=%s", e)
+    try:
+        from worker.mt5_surgeon import sanitize_slot_for_warm_prewarm
+    except ImportError:
+        from runner.app.worker.mt5_surgeon import sanitize_slot_for_warm_prewarm
+    try:
+        effective_terminal_path = str(terminal_path or "").strip()
+        if not effective_terminal_path:
+            effective_terminal_path = str((Path(slot_dir).resolve() / "terminal64.exe"))
+        sanitize_slot_for_warm_prewarm(
+            effective_terminal_path,
+            server=str(getattr(cfg, "mt5_warm_server", "") or "").strip(),
+            templates_root=getattr(cfg, "templates_root", None),
+        )
+        log.info("[TERMINAL_KILL_CLEANUP] warm profile sanitized slot_dir=%s", slot_dir)
+    except Exception as e:
+        log.warning("[TERMINAL_KILL_CLEANUP] warm sanitize err=%s", e)
     log.info(
         "[TERMINAL_KILL_CLEANUP] complete profile_id=%s slot_id=%s terminal_killed=1",
         profile_id,
@@ -88,7 +110,7 @@ def switch_to_parking_account(log, cfg: Any) -> bool:
         log.info("[PARKING] PARKING_ON_SOFT_DETACH=false — skip parking login")
         return True
     if not getattr(cfg, "parking_enabled", True):
-        log.warning("[PARKING] PARKING_ACCOUNT_ENABLED=false — skip parking login")
+        log.warning("[PARKING] PARKING_ENABLED=false — skip parking login")
         return True
     login = int(getattr(cfg, "parking_login", 0) or 0)
     pw = str(getattr(cfg, "parking_password", "") or "")
@@ -117,7 +139,7 @@ def login_parking_for_warm_boot(log, cfg: Any) -> bool:
         log.error("[WARM_PARKING] MetaTrader5 not loaded")
         return False
     if not getattr(cfg, "parking_enabled", True):
-        log.info("[WARM_PARKING] PARKING_ACCOUNT_ENABLED=false — skip parking login")
+        log.info("[WARM_PARKING] PARKING_ENABLED=false — skip parking login")
         return True
     login = int(getattr(cfg, "parking_login", 0) or 0)
     pw = str(getattr(cfg, "parking_password", "") or "")
@@ -215,12 +237,13 @@ def sanitize_after_parking_switch(
         server=srv,
         templates_root=None,
         kill_first=False,
-        warm_mode=False,
+        warm_mode=True,
         runtime_log=log,
         profile_id=profile_id,
         slot_id=slot_id,
+        warm_parking_mode=True,
     )
-    log.info("[SOFT_DETACH] sanitize_after_parking_switch wrote parking creds to disk slot=%s", slot_id)
+    log.info("[SOFT_DETACH] sanitize_after_parking_switch wrote warm-safe parking profile slot=%s", slot_id)
 
 
 def transition_terminal_to_parking_standby(
@@ -246,18 +269,44 @@ def transition_terminal_to_parking_standby(
         )
     stop_strategy_only(log, profile_id)
     disable_algo_trading_if_enabled(terminal_path, log, cfg)
+    reservation_reason = slot_user_reservation_reason(cfg, slot_id)
+    if reservation_reason:
+        log.info(
+            "[PARKING_STANDBY] skip parking login slot_id=%s reason=%s; preserving user slot ownership",
+            slot_id,
+            reservation_reason,
+        )
+        record_parking_state(cfg, slot_id, "blocked", reason=reservation_reason, terminal_path=terminal_path)
+        return True
     use_parking = (
         getattr(cfg, "parking_on_soft_detach", True)
         and getattr(cfg, "parking_enabled", True)
         and int(getattr(cfg, "parking_login", 0) or 0) > 0
+        and bool(str(getattr(cfg, "parking_password", "") or "").strip())
+        and bool(str(getattr(cfg, "parking_server", "") or "").strip())
     )
     if not use_parking:
-        log.info("[PARKING_STANDBY] skipped (parking disabled or PARKING_LOGIN=0)")
-        return True
+        log.info(
+            "[PARKING_STANDBY] unavailable -> fallback kill cleanup profile_id=%s slot_id=%s parking_enabled=%s parking_login=%s",
+            profile_id,
+            slot_id,
+            getattr(cfg, "parking_enabled", True),
+            int(getattr(cfg, "parking_login", 0) or 0),
+        )
+        return no_parking_session_end_cleanup(
+            log,
+            cfg,
+            terminal_path,
+            slot_dir,
+            profile_id,
+            slot_id,
+            reason="parking_unavailable",
+        )
     if not switch_to_parking_account(log, cfg):
         return False
     if not verify_current_account_is_parking(log, cfg):
         return False
+    record_parking_state(cfg, slot_id, "logged_in", reason="parking_standby", terminal_path=terminal_path)
     try:
         sanitize_after_parking_switch(slot_dir, log, cfg, profile_id, slot_id)
     except Exception as e:

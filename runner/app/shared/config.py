@@ -6,6 +6,44 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from runner.app.session_shards import current_shard_name, default_manifest_path, shard_slot_ids, shard_target_session_id
+except Exception:
+    def current_shard_name(raw: str = "") -> str:
+        return str(raw or "").strip()
+
+    def default_manifest_path() -> Path:
+        return Path("")
+
+    def shard_slot_ids(shard_name: str = "", manifest_path: str = "") -> list[str]:
+        return []
+
+    def shard_target_session_id(shard_name: str = "", manifest_path: str = "") -> int | None:
+        return None
+
+try:
+    from runner.models.slot_contract import slot_storage_id
+except Exception:
+    def slot_storage_id(slot_id: Any) -> str:
+        raw = str(slot_id or "").strip()
+        if not raw:
+            return ""
+        lowered = raw.lower()
+        digits = ""
+        if lowered.startswith(("slot-", "slot_")):
+            digits = lowered[5:]
+        elif lowered.startswith("slot"):
+            digits = lowered[4:]
+        elif lowered.isdigit():
+            digits = lowered
+        digits = "".join(ch for ch in digits if ch.isdigit())
+        if digits:
+            try:
+                return f"slot_{int(digits):02d}"
+            except Exception:
+                pass
+        return raw.replace("-", "_")
+
+try:
     from dotenv import load_dotenv
 except ImportError:
     load_dotenv = None
@@ -34,58 +72,91 @@ def _find_project_root() -> Path:
     return Path.cwd()
 
 
-def load_env(override: bool = False) -> None:
-    root = _find_project_root()
-    candidates: list[Path] = []
+def find_project_root() -> Path:
+    return _find_project_root()
 
-    if os.name == "nt":
-        candidates.append(Path(r"C:\he_thong_spider\spider\spider\.env"))
 
-    candidates.extend([
+def _env_file_candidates(root: Path) -> list[Path]:
+    return [
         root / ".env",
-        root / "spider" / "spider" / ".env",
         root / "runner" / ".env",
+        root / "spider" / "spider" / ".env",
         root / "spider" / ".env",
-    ])
+    ]
 
-    if os.name == "nt":
-        candidates.append(Path(r"C:\he_thong_spider\.env"))
 
-    for path in candidates:
-        if not path.exists() or not path.is_file():
-            continue
+def find_env_file(root: Path | None = None) -> Path | None:
+    base = (root or _find_project_root()).resolve()
+    seen: set[str] = set()
+    for path in _env_file_candidates(base):
         try:
-            if load_dotenv is not None:
-                load_dotenv(str(path), override=override)
-            else:
-                text = path.read_text(encoding="utf-8", errors="ignore")
-                for line in text.splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("#") or "=" not in line:
-                        continue
-                    key, _, value = line.partition("=")
-                    key = key.strip()
-                    value = value.strip().strip('"').strip("'")
-                    if override:
-                        os.environ[key] = value
-                    elif key not in os.environ:
-                        os.environ[key] = value
-            break
+            key = str(path.resolve())
         except Exception:
+            key = str(path)
+        if key in seen:
             continue
+        seen.add(key)
+        if path.exists() and path.is_file():
+            return path
+    return None
+
+
+def read_env_file(path: str | Path | None) -> dict[str, str]:
+    if not path:
+        return {}
+    env_path = Path(path)
+    if not env_path.exists() or not env_path.is_file():
+        return {}
+
+    result: dict[str, str] = {}
+    text = env_path.read_text(encoding="utf-8-sig", errors="ignore")
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and value:
+            result[key] = value
+    return result
+
+
+def load_env(override: bool = False) -> None:
+    path = find_env_file()
+    if path is None:
+        return
+    try:
+        if load_dotenv is not None:
+            load_dotenv(str(path), override=override)
+            return
+        for key, value in read_env_file(path).items():
+            if override or key not in os.environ:
+                os.environ[key] = value
+    except Exception:
+        pass
 
 
 def ensure_required_env() -> None:
     missing: list[str] = []
     if not (os.getenv("NODE_ID") or "").strip():
         missing.append("NODE_ID")
-    if not (os.getenv("TEMPLATES_ROOT") or "").strip():
+    templates_root_raw = (os.getenv("TEMPLATES_ROOT") or "").strip()
+    if not templates_root_raw:
         missing.append("TEMPLATES_ROOT")
     if missing:
+        env_hint = find_env_file() or (find_project_root() / ".env")
         raise SystemExit(
-            "[FATAL] Thieu bien moi truong bat buoc: %s. Hay cau hinh file .env tai C:\\he_thong_spider\\spider\\spider\\.env"
-            % ", ".join(missing)
+            "[FATAL] Thieu bien moi truong bat buoc: %s. Hay cau hinh file .env tai %s hoac set bien moi truong truoc khi chay."
+            % (", ".join(missing), env_hint)
         )
+    templates_root = Path(templates_root_raw).expanduser()
+    if not templates_root.is_absolute():
+        templates_root = (find_project_root() / templates_root).resolve()
+    if not templates_root.is_dir():
+        raise SystemExit("[FATAL] TEMPLATES_ROOT khong ton tai: %s" % templates_root)
+    if not (templates_root / "terminal64.exe").is_file():
+        raise SystemExit("[FATAL] TEMPLATES_ROOT thieu terminal64.exe: %s" % templates_root)
 
 
 def _env(name: str, default: str = "") -> str:
@@ -114,8 +185,17 @@ def _env_bool(name: str, default: bool) -> bool:
 class RunnerEnv:
     def __init__(self) -> None:
         self.node_id = _env("NODE_ID") or f"node-{os.getpid()}"
-        self.backend_url = _env("BACKEND_URL").rstrip("/")
+        self.runner_control_plane_url = _env("RUNNER_CONTROL_PLANE_URL").rstrip("/")
+        self.backend_url = (self.runner_control_plane_url or _env("BACKEND_URL")).rstrip("/")
         self.backend_api_key = _env("BACKEND_API_KEY")
+        self.backend_api_header_name = _env("BACKEND_API_HEADER_NAME", "X-Backend-Api-Key")
+        self.backend_auth_bearer_enabled = _env_bool("BACKEND_AUTH_BEARER_ENABLED", True)
+        self.publish_backend_stream_mirror = _env_bool("RUNNER_PUBLISH_BACKEND_STREAM_MIRROR", False)
+        self.runner_event_retry_sec = max(1.0, _env_float("RUNNER_EVENT_RETRY_SEC", 5.0))
+        self.runner_registration_enabled = _env_bool("RUNNER_REGISTRATION_ENABLED", True)
+        self.runner_registration_interval_sec = max(10.0, _env_float("RUNNER_REGISTRATION_INTERVAL_SEC", 30.0))
+        self.runner_label = _env("RUNNER_LABEL", self.node_id)
+        self.runner_host = _env("RUNNER_HOST", os.getenv("COMPUTERNAME", ""))
         # Writer/master URL only (BOT_COMMAND_QUEUE_REDIS_URL overrides REDIS_URL). Do not point at a read replica.
         _bcq = _env("BOT_COMMAND_QUEUE_REDIS_URL")
         _ru = _env("REDIS_URL")
@@ -133,6 +213,11 @@ class RunnerEnv:
         self.command_stream_key = _env("MT5_COMMAND_STREAM_KEY", "stream:mt5:commands")
         self.node_command_stream = f"{self.command_stream_key.rstrip(':')}:{self.node_id}"
         self.event_stream_key = _env("MT5_EVENT_STREAM_KEY", "stream:mt5:events")
+        self.runner_command_queue_key = _env("MT5_RUNNER_COMMAND_QUEUE", f"mt5:runner:{self.node_id}:commands")
+        self.runner_verification_queue_key = _env("MT5_RUNNER_VERIFICATION_QUEUE", f"mt5:runner:{self.node_id}:verification")
+        self.execution_command_stream_key = _env("MT5_EXECUTION_COMMAND_STREAM", "mt5:execution:commands")
+        self.execution_event_stream_key = _env("MT5_EXECUTION_EVENT_STREAM", "mt5:execution:events")
+        self.backend_runner_api_prefix = _env("BACKEND_RUNNER_API_PREFIX", "/api/v2/runner").strip() or "/api/v2/runner"
 
         self.consumer_group_global = _env("MT5_RUNNER_GLOBAL_CONSUMER_GROUP", "cg:mt5:runner")
         self.consumer_group_node = _env("MT5_RUNNER_NODE_CONSUMER_GROUP", f"cg:mt5:runner:{self.node_id}")
@@ -142,6 +227,45 @@ class RunnerEnv:
         self.worker_telemetry_sec = max(5, _env_int("WORKER_TELEMETRY_SEC", 15))
         self.command_block_ms = max(1000, _env_int("COMMAND_BLOCK_MS", 5000))
         self.command_read_count = max(1, _env_int("COMMAND_READ_COUNT", 20))
+        self.command_execution_timeout_sec = max(10.0, _env_float("RUNNER_COMMAND_EXECUTION_TIMEOUT_SEC", 180.0))
+        self.verification_dispatch_poll_sec = max(0.1, _env_float("RUNNER_VERIFICATION_DISPATCH_POLL_SEC", 0.2))
+        self.verification_callback_retry_sec = max(1.0, _env_float("RUNNER_VERIFICATION_CALLBACK_RETRY_SEC", 5.0))
+        self.verification_callback_max_attempts = max(1, _env_int("RUNNER_VERIFICATION_CALLBACK_MAX_ATTEMPTS", 30))
+        self.verification_subprocess_enabled = _env_bool("RUNNER_VERIFICATION_SUBPROCESS_ENABLED", True)
+        self.verification_warm_attach_timeout_sec = max(1.0, _env_float("RUNNER_VERIFICATION_WARM_ATTACH_TIMEOUT_SEC", 5.0))
+        self.verification_subprocess_timeout_sec = max(
+            self.verification_warm_attach_timeout_sec + 5.0,
+            _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", 10.0),
+        )
+        self.verification_hard_cap_sec = max(
+            1.0,
+            _env_float("RUNNER_VERIFICATION_HARD_CAP_SEC", self.verification_subprocess_timeout_sec),
+        )
+        self.verification_execution_timeout_sec = max(10.0, _env_float("RUNNER_VERIFICATION_TIMEOUT_SEC", 180.0))
+        self.verification_bundle_fetch_timeout_sec = max(
+            0.5,
+            _env_float(
+                "RUNNER_VERIFICATION_BUNDLE_FETCH_TIMEOUT_SEC",
+                min(3.0, max(0.5, self.verification_hard_cap_sec / 3.0)),
+            ),
+        )
+        self.backend_http_timeout_sec = max(0.5, _env_float("BACKEND_HTTP_TIMEOUT_SEC", 10.0))
+        self.verification_recovery_request_timeout_sec = max(
+            5.0,
+            _env_float("RUNNER_VERIFICATION_RECOVERY_REQUEST_TIMEOUT_SEC", 90.0),
+        )
+        self.interactive_mt5_handoff_enabled = _env_bool("INTERACTIVE_MT5_HANDOFF_ENABLED", True)
+        self.interactive_verification_handoff_enabled = _env_bool(
+            "RUNNER_INTERACTIVE_VERIFICATION_HANDOFF_ENABLED",
+            self.interactive_mt5_handoff_enabled,
+        )
+        self.verification_slot_cooldown_sec = max(
+            15.0,
+            _env_float(
+                "RUNNER_VERIFICATION_SLOT_COOLDOWN_SEC",
+                _env_float("SLOT_RESPAWN_COOLDOWN_SEC", _env_float("WARM_POOL_COOLDOWN_SEC", 120.0)),
+            ),
+        )
         # Stale pending entries (crash before ACK) are reclaimed via XAUTOCLAIM in the gateway.
         self.redis_reclaim_min_idle_ms = max(1000, _env_int("MT5_RECLAIM_MIN_IDLE_MS", 60000))
         self.redis_reclaim_poll_sec = max(1, _env_int("MT5_RECLAIM_POLL_SEC", 5))
@@ -149,6 +273,12 @@ class RunnerEnv:
         self.redis_reclaim_enabled = _env_bool("MT5_RECLAIM_ENABLED", True)
 
         self.max_slots = max(1, _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", 70)))
+        self.scale_vps_redirect_at = max(1, min(self.max_slots, _env_int("RUNNER_SCALE_REDIRECT_AT", min(self.max_slots, 13))))
+        self.scale_vps_hard_limit = max(
+            self.scale_vps_redirect_at,
+            min(self.max_slots, _env_int("RUNNER_SCALE_HARD_LIMIT", self.max_slots)),
+        )
+        self.scale_vps_enforce_redirect = _env_bool("RUNNER_SCALE_ENFORCE_REDIRECT", True)
         self.warm_pool_size = max(0, _env_int("WARM_POOL_SIZE", 3))
         self.warm_pool_refill_sec = max(1, _env_int("WARM_POOL_REFILL_SEC", 5))
         self.warm_pool_initial_delay_sec = max(0, _env_int("WARM_POOL_INITIAL_DELAY_SEC", 2))
@@ -156,29 +286,54 @@ class RunnerEnv:
 
         self.mt5_spawn_interval_sec = max(0, _env_float("MT5_SPAWN_INTERVAL_SEC", 5.0))
         self.cold_start_concurrency = max(1, _env_int("COLD_START_CONCURRENCY", 2))
+        self.control_plane_consumer_count = max(1, _env_int("RUNNER_QUEUE_CONSUMERS", max(2, self.cold_start_concurrency)))
         _force_default = _env_int("WARM_POOL_SIZE", 0) == 0
         self.force_cold_start = _env_bool("FORCE_COLD_START", _force_default)
         self.stop_bot_use_soft_detach = _env_bool("STOP_BOT_USE_SOFT_DETACH", True)
         self.force_logout_on_stop = _env_bool("FORCE_LOGOUT_ON_STOP", True)
         self.warm_reinit_after_job = _env_bool("WARM_REINIT_AFTER_JOB", False)
-        self.mt5_instances_dir = _env("MT5_INSTANCES_DIR")
+        default_slots_dir = str((find_project_root() / "engineer" / "slots").resolve())
+        self.mt5_instances_dir = _env("MT5_INSTANCES_DIR", default_slots_dir)
         self.templates_root = _env("TEMPLATES_ROOT")
+        self.session_shard_id = current_shard_name(_env("SESSION_SHARD_ID") or _env("HETHONGSPIDER_MT5_SHARD_NAME"))
+        self.session_shard_manifest_path = str(default_manifest_path()) if self.session_shard_id else _env("SESSION_SHARD_MANIFEST_PATH")
+        self.session_shard_target_session_id = shard_target_session_id(
+            self.session_shard_id,
+            self.session_shard_manifest_path,
+        )
+        self.session_shard_slot_ids = shard_slot_ids(
+            self.session_shard_id,
+            self.session_shard_manifest_path,
+        )
 
         self.mt5_boot_timeout_sec = max(5.0, _env_float("MT5_BOOT_TIMEOUT_SEC", 45.0))
         self.mt5_init_boot_wait_sec = max(0.5, _env_float("MT5_INIT_BOOT_WAIT_SEC", 6.0))
         self.mt5_init_poll_sec = max(0.1, _env_float("MT5_INIT_POLL_SEC", 0.5))
         self.mt5_init_retry_count = max(0, _env_int("MT5_INIT_RETRY_COUNT", 2))
+        self.mt5_login_timeout_sec = max(5.0, _env_float("MT5_LOGIN_TIMEOUT_SEC", 120.0))
+        self.verification_mt5_init_timeout_sec = max(
+            self.mt5_boot_timeout_sec,
+            _env_float("RUNNER_VERIFICATION_MT5_INIT_TIMEOUT_SEC", max(120.0, self.mt5_boot_timeout_sec)),
+        )
+        self.verification_mt5_init_retry_count = max(0, _env_int("RUNNER_VERIFICATION_MT5_INIT_RETRY_COUNT", 1))
         self.mt5_connect_timeout_sec = max(5.0, _env_float("MT5_CONNECT_TIMEOUT_SEC", 30.0))
+        self.mt5_auto_recovery_enabled = _env_bool("RUNNER_MT5_AUTO_RECOVERY_ENABLED", True)
+        self.mt5_auto_recovery_poll_sec = max(1.0, _env_float("RUNNER_MT5_AUTO_RECOVERY_POLL_SEC", 5.0))
+        self.mt5_recovery_cooldown_sec = max(5.0, _env_float("RUNNER_MT5_RECOVERY_COOLDOWN_SEC", 15.0))
+        self.mt5_recovery_max_attempts = max(1, _env_int("RUNNER_MT5_RECOVERY_MAX_ATTEMPTS", 3))
+        self.bot_snapshot_sec = max(0.0, _env_float("RUNNER_BOT_SNAPSHOT_SEC", 30.0))
         self.prepared_session_ttl_sec = max(0.0, _env_float("PREPARED_SESSION_TTL_SEC", _env_float("MT5_PREPARED_HOLD_SEC", 300.0)))
         self.mt5_warm_server = _env("MT5_WARM_SERVER")
         self.login_concurrency_per_server = max(1, _env_int("LOGIN_CONCURRENCY_PER_SERVER", 1))
 
-        self.parking_enabled = _env_bool("PARKING_ACCOUNT_ENABLED", True)
+        self.parking_enabled = _env_bool("PARKING_ENABLED", _env_bool("PARKING_ACCOUNT_ENABLED", True))
         self.parking_on_soft_detach = _env_bool("PARKING_ON_SOFT_DETACH", True)
         self.parking_login = _env_int("PARKING_LOGIN", 0)
         self.parking_password = _env("PARKING_PASSWORD")
-        self.parking_server = _env("PARKING_SERVER", "Exness-MT5Trial6")
-        self.parking_disable_algo = _env_bool("PARKING_DISABLE_ALGO", True)
+        self.parking_server = _env("PARKING_SERVER") or self.mt5_warm_server
+        self.parking_is_sticky_owner = False
+        self.parking_allow_trading = _env_bool("PARKING_ALLOW_TRADING", False)
+        self.parking_disable_algo = _env_bool("PARKING_DISABLE_ALGO", not self.parking_allow_trading)
         self.parking_verify_timeout_sec = max(5.0, _env_float("PARKING_VERIFY_TIMEOUT_SEC", 20.0))
 
         # No-parking / cold-idle migration (rollback: unset env vars)
@@ -191,7 +346,7 @@ class RunnerEnv:
         # SaaS: prepare_account does not open MT5 by default; set PREPARE_ACCOUNT_LEGACY_MT5=1 to restore old spawn.
         self.prepare_account_legacy_mt5 = _env_bool("PREPARE_ACCOUNT_LEGACY_MT5", False)
 
-        self.spider_root = Path(_env("SPIDER_ROOT", r"C:\he_thong_spider\spider\spider")).resolve()
+        self.spider_root = Path(_env("SPIDER_ROOT", str(find_project_root()))).resolve()
 
         app_dir = Path(__file__).resolve().parents[1]
         project_root = Path(__file__).resolve().parents[2]
@@ -208,6 +363,13 @@ class RunnerEnv:
         (self.storage_dir / "detach_ack").mkdir(parents=True, exist_ok=True)
         (self.storage_dir / "slot_unhealthy").mkdir(parents=True, exist_ok=True)
         (self.storage_dir / "warm_registry").mkdir(parents=True, exist_ok=True)
+        (self.storage_dir / "execution_requests").mkdir(parents=True, exist_ok=True)
+        (self.storage_dir / "execution_responses").mkdir(parents=True, exist_ok=True)
+        (self.storage_dir / "execution_snapshots").mkdir(parents=True, exist_ok=True)
+        (self.storage_dir / "interactive_launch_requests").mkdir(parents=True, exist_ok=True)
+        (self.storage_dir / "interactive_launch_responses").mkdir(parents=True, exist_ok=True)
+        (self.storage_dir / "interactive_verification_requests").mkdir(parents=True, exist_ok=True)
+        (self.storage_dir / "interactive_verification_responses").mkdir(parents=True, exist_ok=True)
 
         env_logs = _env("RUNNER_LOGS_DIR")
         self._logs_dir = Path(env_logs).resolve() if env_logs else (project_root / "logs").resolve()
@@ -264,29 +426,42 @@ class RunnerEnv:
         p.mkdir(parents=True, exist_ok=True)
         return p
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "node_id": self.node_id,
-            "backend_url": self.backend_url,
-            "redis_url": self.redis_url,
-            "command_stream_key": self.command_stream_key,
-            "node_command_stream": self.node_command_stream,
-            "event_stream_key": self.event_stream_key,
-            "max_slots": self.max_slots,
-            "warm_pool_size": self.warm_pool_size,
-            "mt5_instances_dir": self.mt5_instances_dir,
-            "templates_root": self.templates_root,
-            "heartbeat_sec": self.heartbeat_sec,
-            "worker_telemetry_sec": self.worker_telemetry_sec,
-            "mt5_boot_timeout_sec": self.mt5_boot_timeout_sec,
-            "mt5_connect_timeout_sec": self.mt5_connect_timeout_sec,
-            "prepared_session_ttl_sec": self.prepared_session_ttl_sec,
-            "no_parking_mode": self.no_parking_mode,
-            "disable_warm_standby": self.disable_warm_standby,
-            "kill_terminal_on_stop": self.kill_terminal_on_stop,
-            "kill_terminal_on_detach": self.kill_terminal_on_detach,
-            "kill_terminal_on_profile_purge": self.kill_terminal_on_profile_purge,
-            "prepare_account_legacy_mt5": self.prepare_account_legacy_mt5,
-            "redis_role_enforce_master": self.redis_role_enforce_master,
-            "redis_reconnect_abort_after": self.redis_reconnect_abort_after,
-        }
+    def execution_requests_dir(self, slot_id: str | None = None) -> Path:
+        p = (self.storage_dir / "execution_requests").resolve()
+        if slot_id:
+            p = p / slot_storage_id(slot_id)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def execution_responses_dir(self, slot_id: str | None = None) -> Path:
+        p = (self.storage_dir / "execution_responses").resolve()
+        if slot_id:
+            p = p / slot_storage_id(slot_id)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def execution_snapshots_dir(self) -> Path:
+        p = (self.storage_dir / "execution_snapshots").resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def interactive_launch_requests_dir(self) -> Path:
+        p = (self.storage_dir / "interactive_launch_requests").resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def interactive_launch_responses_dir(self) -> Path:
+        p = (self.storage_dir / "interactive_launch_responses").resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def interactive_verification_requests_dir(self) -> Path:
+        p = (self.storage_dir / "interactive_verification_requests").resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def interactive_verification_responses_dir(self) -> Path:
+        p = (self.storage_dir / "interactive_verification_responses").resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
