@@ -177,6 +177,19 @@ class SlotRuntimeRecord:
         self.sticky_account_id = sticky
         self.updated_at = time.time()
 
+    def release_sticky_reservation(self, *, reason: str = "sticky_idle_midnight_release") -> str:
+        previous = self.sticky_account_id
+        if not previous:
+            return ""
+        self.sticky_account_id = ""
+        self.last_reason = str(reason or "").strip()
+        self.metadata["sticky_released_account_id"] = previous
+        self.metadata["sticky_released_at"] = time.time()
+        self.metadata["sticky_release_reason"] = self.last_reason
+        self.state_version += 1
+        self.updated_at = time.time()
+        return previous
+
 
 class SlotStateMachine:
     _ALLOWED: dict[SlotState, set[SlotState]] = {

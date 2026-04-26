@@ -3,8 +3,14 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover - Python/tzdata fallback.
+    ZoneInfo = None
 
 from runner.app.interactive_mt5_handoff import load_launch_response, write_launch_request
 from runner.models.slot_runtime import (
@@ -33,6 +39,19 @@ from runner.services.mt5_recovery_coordinator import MT5RecoveryCoordinator
 class SlotCommandResult:
     record: SlotRuntimeRecord
     message: str = ""
+
+
+def _sticky_release_cutoff_ts(*, timezone_name: str, now_ts: float | None = None) -> float:
+    observed_at = float(now_ts if now_ts is not None else time.time())
+    if ZoneInfo is not None:
+        try:
+            tz = ZoneInfo(str(timezone_name or "Asia/Ho_Chi_Minh"))
+            local_now = datetime.fromtimestamp(observed_at, tz)
+            return local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        except Exception:
+            pass
+    local_now = datetime.fromtimestamp(observed_at)
+    return local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
 class SlotManager:
@@ -93,6 +112,7 @@ class SlotManager:
             "verification_account_id": str(record.metadata.get("verification_account_id") or "").strip(),
             "verification_status": str(record.metadata.get("verification_status") or "").strip(),
             "verification_attempt": int(record.metadata.get("verification_attempt") or 0),
+            "sticky_account_id": str(record.sticky_account_id or "").strip(),
         }
         self._publisher.publish(
             RunnerEvent(
@@ -185,6 +205,51 @@ class SlotManager:
     def list_records(self) -> list[SlotRuntimeRecord]:
         with self._lock:
             return [record.clone() for record in self._records.values()]
+
+    def release_expired_sticky_slots(
+        self,
+        *,
+        now_ts: float | None = None,
+        cutoff_ts: float | None = None,
+        reason: str = "sticky_idle_midnight_release",
+    ) -> list[SlotRuntimeRecord]:
+        if not bool(getattr(self._env, "sticky_slot_midnight_release_enabled", True)):
+            return []
+        observed_at = float(now_ts if now_ts is not None else time.time())
+        cutoff = float(
+            cutoff_ts
+            if cutoff_ts is not None
+            else _sticky_release_cutoff_ts(
+                timezone_name=str(
+                    getattr(self._env, "sticky_slot_midnight_release_timezone", "Asia/Ho_Chi_Minh")
+                    or "Asia/Ho_Chi_Minh"
+                ),
+                now_ts=observed_at,
+            )
+        )
+        released: list[SlotRuntimeRecord] = []
+        publish_events: list[tuple[SlotRuntimeRecord, SlotState]] = []
+        with self._lock:
+            for record in self._candidate_slots():
+                if not str(record.sticky_account_id or "").strip():
+                    continue
+                if record.binding is not None:
+                    continue
+                if record.state not in {SlotState.EMPTY, SlotState.READY, SlotState.STOPPED}:
+                    continue
+                if float(record.updated_at or 0.0) >= cutoff:
+                    continue
+                previous = record.state
+                released_account_id = record.release_sticky_reservation(reason=reason)
+                if not released_account_id:
+                    continue
+                self._state_store.save(record)
+                cloned = record.clone()
+                released.append(cloned)
+                publish_events.append((cloned, previous))
+        for record, previous in publish_events:
+            self._publish_state_change_async(record, previous, reason)
+        return released
 
     def _runtime_log(self, record: SlotRuntimeRecord, *, status: str, reason: str = "", message: str = "", payload: dict[str, Any] | None = None) -> None:
         self._publisher.publish(

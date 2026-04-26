@@ -19,7 +19,8 @@ Local reference paths on the Windows runner host:
 
 Windows may read the Linux repo to understand API contracts, Redis payloads, runner heartbeat/event ingest, sticky binding, deployment package format, verification jobs, bot catalog, and ops summaries.
 
-Windows must not edit or push Linux code unless the user explicitly requests that work.
+Windows must not edit, format, commit, or push Linux code from this workspace.
+If a fix requires Linux backend changes, create a Markdown handoff or patch proposal in `spider-windows\docs\` and send it to the Linux team to apply in the real Linux project.
 
 ## Pre-Debug Checklist
 

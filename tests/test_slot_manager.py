@@ -248,6 +248,45 @@ class SlotManagerTests(unittest.TestCase):
             3,
         )
 
+    def test_midnight_release_clears_idle_sticky_slot_for_new_accounts(self) -> None:
+        manager, _publisher, _proc = self._build_manager()
+        manager.start_bot(build_command(account_id="acc-old", deployment_id="dep-old"))
+        manager.stop_bot(
+            build_command(
+                command_type=CommandType.STOP_BOT,
+                account_id="acc-old",
+                deployment_id="dep-old",
+            )
+        )
+        record = next(item for item in manager._candidate_slots() if item.slot_id == "slot_01")
+        record.updated_at = 100.0
+        manager._state_store.save(record)
+
+        released = manager.release_expired_sticky_slots(now_ts=300.0, cutoff_ts=200.0)
+
+        self.assertEqual([item.slot_id for item in released], ["slot_01"])
+        refreshed = next(item for item in manager.list_records() if item.slot_id == "slot_01")
+        persisted = manager._state_store.load("slot_01")
+        self.assertEqual(refreshed.sticky_account_id, "")
+        self.assertEqual(refreshed.metadata["sticky_released_account_id"], "acc-old")
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted.sticky_account_id, "")
+        self.assertTrue(slot_inventory_entry(refreshed)["available_for_new_account"])
+
+    def test_midnight_release_does_not_clear_active_binding(self) -> None:
+        manager, _publisher, _proc = self._build_manager()
+        manager.start_bot(build_command(account_id="acc-active", deployment_id="dep-active"))
+        record = next(item for item in manager._candidate_slots() if item.slot_id == "slot_01")
+        record.updated_at = 100.0
+        manager._state_store.save(record)
+
+        released = manager.release_expired_sticky_slots(now_ts=300.0, cutoff_ts=200.0)
+
+        self.assertEqual(released, [])
+        refreshed = next(item for item in manager.list_records() if item.slot_id == "slot_01")
+        self.assertEqual(refreshed.sticky_account_id, "acc-active")
+        self.assertIsNotNone(refreshed.binding)
+
     def test_rejects_double_bind_same_account(self) -> None:
         manager, _publisher, _proc = self._build_manager()
         manager.start_bot(build_command(account_id="acc-01", deployment_id="dep-01"))

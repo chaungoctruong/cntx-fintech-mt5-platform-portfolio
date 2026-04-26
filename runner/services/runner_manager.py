@@ -211,6 +211,9 @@ class RunnerManager:
             recovered_resumed = self.slot_manager.resume_pending_recoveries()
             if recovered_resumed:
                 self.log.warning("[RUNNER_MANAGER] resumed_interactive_recovery_slots=%s", [record.slot_id for record in recovered_resumed])
+            released_sticky = self.slot_manager.release_expired_sticky_slots()
+            if released_sticky:
+                self.log.warning("[RUNNER_MANAGER] released_expired_sticky_slots=%s", [record.slot_id for record in released_sticky])
             degraded = self.slot_manager.reconcile_slots()
             if degraded:
                 self.log.warning("[RUNNER_MANAGER] degraded_slots=%s", [record.slot_id for record in degraded])

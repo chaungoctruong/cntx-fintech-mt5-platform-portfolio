@@ -315,6 +315,11 @@ class RunnerEnv:
         self.stop_bot_use_soft_detach = _env_bool("STOP_BOT_USE_SOFT_DETACH", True)
         self.force_logout_on_stop = _env_bool("FORCE_LOGOUT_ON_STOP", True)
         self.warm_reinit_after_job = _env_bool("WARM_REINIT_AFTER_JOB", False)
+        self.sticky_slot_midnight_release_enabled = _env_bool("STICKY_SLOT_MIDNIGHT_RELEASE_ENABLED", True)
+        self.sticky_slot_midnight_release_timezone = _env(
+            "STICKY_SLOT_MIDNIGHT_RELEASE_TIMEZONE",
+            "Asia/Ho_Chi_Minh",
+        )
         default_slots_dir = str((find_project_root() / "engineer" / "slots").resolve())
         self.mt5_instances_dir = _env("MT5_INSTANCES_DIR", default_slots_dir)
         default_templates_root = (find_project_root() / "engineer" / "templates" / "templates").resolve()

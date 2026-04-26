@@ -4,6 +4,7 @@ Read this file before changing code, designing architecture, or running automati
 After reading this file, also read `WINDOWS_RUNNER_CLUSTER_SPEC.md` before touching the Windows runner architecture, slot runtime, MT5 execution flow, or bot execution lifecycle.
 After those two files, read `ARCHITECTURE_RUNNER.md` before modifying the implemented execution-plane modules under `runner/`.
 For Linux control-plane, Redis queue, Windows runner, slot, sticky, or parking behavior, also read `docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md`.
+For any Windows runner debug/fix that may depend on Linux control-plane behavior, also follow `docs/WINDOWS_LINUX_VERSIONED_HANDOFF_WORKFLOW.md`.
 
 ## Workspace Safety Boundary
 
@@ -21,6 +22,13 @@ If any local code conflicts with that blueprint, follow the blueprint first.
 For Windows execution-plane work, `WINDOWS_RUNNER_CLUSTER_SPEC.md` is a mandatory companion source of truth.
 `ARCHITECTURE_RUNNER.md` documents the concrete module layout, start/stop flow, sticky slot behavior, state machine, and test commands that the repo currently implements.
 `docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md` defines the target product contract across Linux control plane, Redis queues, Windows runner nodes, MT5 slots, sticky ownership, and parking semantics.
+
+## Linux Backend Reference Is Read-Only
+
+The local checkout at `C:\hethongspider\reference-repos\hethonglinuxbackend` is only for reading Linux control-plane contracts.
+Agents working from this Windows workspace must not modify Linux backend files, even when a fix appears to belong on Linux.
+When a Linux backend change is needed, write a Markdown handoff or patch proposal under `spider-windows\docs\` and ask the Linux team to apply it in the real Linux project.
+Do not continue or expand the accidental local Linux backend edits that were made on 2026-04-27 unless the user explicitly changes this rule.
 
 ## Non-Negotiable Rules
 
