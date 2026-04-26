@@ -87,6 +87,15 @@ class InteractiveVerificationHandoffTests(unittest.TestCase):
             self.assertNotIn("job-clear", list_pending_verification_requests(env))
             self.assertEqual(load_verification_response(env, "job-clear"), {})
 
+    def test_clear_helpers_do_not_raise_when_windows_temporarily_locks_file(self) -> None:
+        with runner_test_env() as (env, _root):
+            write_verification_request(env, "job-locked", slot_id="slot-02", account_id="202")
+            write_verification_response(env, "job-locked", accepted=False, error="warm_guard_paused")
+
+            with patch("runner.app.interactive_verification_handoff._unlink_json", return_value=False):
+                self.assertFalse(clear_verification_request(env, "job-locked"))
+                self.assertFalse(clear_verification_response(env, "job-locked"))
+
 
 if __name__ == "__main__":
     unittest.main()

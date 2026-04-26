@@ -11,6 +11,7 @@ from runner.control_plane.idempotency import FileBackedIdempotencyStore
 from runner.control_plane.registration import RunnerRegistrationAgent
 from runner.control_plane.service import BackendIntegratedEventPublisher, RunnerControlPlaneService
 from runner.event_publisher.publisher import SchemaRedisEventPublisher
+from runner.monitoring.runner_metrics import collect_runner_metrics
 from runner.services.runner_manager import RunnerManager
 
 
@@ -63,6 +64,7 @@ def main() -> None:
             args.api_host,
             args.api_port,
             bridge_client=TCPMessageBridgeClient(args.bridge_host, args.bridge_port),
+            metrics_provider=lambda: collect_runner_metrics(slot_summary=manager.slot_manager.metrics_snapshot()),
         )
         listener.start()
 

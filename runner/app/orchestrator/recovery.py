@@ -7,6 +7,11 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from shared.event_contract import normalize_slot_id as _normalize_slot_id
+except Exception:
+    from runner.app.shared.event_contract import normalize_slot_id as _normalize_slot_id
+
+try:
     import psutil
 except ImportError:
     psutil = None
@@ -34,19 +39,6 @@ def _read_json_file(path: Path) -> dict[str, Any]:
 
 def _job_cmd_type(job: dict[str, Any]) -> str:
     return str(job.get("cmd_type") or "").strip().lower()
-
-
-def _normalize_slot_id(slot_id: Any) -> str:
-    raw = str(slot_id or "").strip()
-    if not raw:
-        return ""
-    if raw.startswith("slot_"):
-        return raw
-    if raw.isdigit():
-        return f"slot_{int(raw):02d}"
-    return raw
-
-
 def _job_age_sec(path: Path, job: dict[str, Any]) -> float:
     for key in ("started_at", "spawn_requested_at", "created_at", "ts"):
         value = job.get(key)
@@ -62,12 +54,12 @@ def _job_age_sec(path: Path, job: dict[str, Any]) -> float:
         return 999999.0
 
 
-def _terminal_status(terminal_path: str) -> tuple[bool | None, int | None]:
+def _terminal_status(terminal_path: str) -> bool | None:
     tp = str(terminal_path or "").strip().lower()
     if not tp:
-        return False, None
+        return False
     if psutil is None:
-        return None, None
+        return None
     try:
         for proc in psutil.process_iter(["name", "cmdline"]):
             try:
@@ -75,12 +67,12 @@ def _terminal_status(terminal_path: str) -> tuple[bool | None, int | None]:
                     continue
                 cmdline = " ".join(proc.info.get("cmdline") or [])
                 if tp in cmdline.lower():
-                    return True, int(proc.pid)
+                    return True
             except Exception:
                 continue
     except Exception:
-        return False, None
-    return False, None
+        return False
+    return False
 
 
 def _has_intentional_stop(env, profile_id: str) -> bool:
@@ -208,7 +200,7 @@ def recover_mt5_jobs_once(env, mgr, log, state: dict[str, Any]) -> int:
         slot_id = _normalize_slot_id(job.get("slot_id"))
         terminal_path = str(job.get("terminal_path") or "").strip()
         worker_alive = mgr.is_process_running(pid)
-        terminal_alive, terminal_pid = _terminal_status(terminal_path)
+        terminal_alive = _terminal_status(terminal_path)
         if terminal_alive is None:
             continue
 

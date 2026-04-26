@@ -17,14 +17,36 @@ class _CommandHTTPServer(http.server.ThreadingHTTPServer):
         *,
         sink: Callable[[RunnerCommand], None] | None = None,
         bridge_client: TCPMessageBridgeClient | None = None,
+        metrics_provider: Callable[[], dict] | None = None,
     ) -> None:
         super().__init__(server_address, RequestHandlerClass)
         self.sink = sink
         self.bridge_client = bridge_client
+        self.metrics_provider = metrics_provider
 
 
 class _CommandRequestHandler(http.server.BaseHTTPRequestHandler):
     server: _CommandHTTPServer
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        if self.path.rstrip("/") not in {"/metrics", "/ops/metrics"}:
+            self.send_error(404)
+            return
+        if self.server.metrics_provider is None:
+            self.send_error(404)
+            return
+        try:
+            self._send_json(200, self.server.metrics_provider())
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
 
     def do_POST(self) -> None:
         if self.path.rstrip("/") != "/commands":
@@ -42,19 +64,9 @@ class _CommandRequestHandler(http.server.BaseHTTPRequestHandler):
                 result = {"ok": True, "command_id": command.command_id}
             else:
                 raise RuntimeError("listener has no sink configured")
-            body = json.dumps(result).encode("utf-8")
-            self.send_response(202)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_json(202, result)
         except Exception as exc:
-            body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
-            self.send_response(400)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_json(400, {"ok": False, "error": str(exc)})
 
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -68,12 +80,14 @@ class CommandListenerAPI:
         *,
         sink: Callable[[RunnerCommand], None] | None = None,
         bridge_client: TCPMessageBridgeClient | None = None,
+        metrics_provider: Callable[[], dict] | None = None,
     ) -> None:
         self._server = _CommandHTTPServer(
             (host, port),
             _CommandRequestHandler,
             sink=sink,
             bridge_client=bridge_client,
+            metrics_provider=metrics_provider,
         )
         self._thread: threading.Thread | None = None
 

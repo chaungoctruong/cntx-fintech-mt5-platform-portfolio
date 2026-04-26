@@ -21,6 +21,20 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def _unlink_json(path: Path, *, attempts: int = 5, retry_sec: float = 0.05) -> bool:
+    for attempt in range(max(1, int(attempts))):
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt >= max(1, int(attempts)) - 1:
+                return False
+            time.sleep(max(0.0, float(retry_sec)))
+    return False
+
+
 def request_path(env, job_id: str) -> Path:
     return env.interactive_verification_requests_dir() / f"{str(job_id or '').strip()}.json"
 
@@ -72,8 +86,8 @@ def update_verification_request(env, job_id: str, updates: dict[str, Any]) -> di
     return payload
 
 
-def clear_verification_request(env, job_id: str) -> None:
-    request_path(env, job_id).unlink(missing_ok=True)
+def clear_verification_request(env, job_id: str) -> bool:
+    return _unlink_json(request_path(env, job_id))
 
 
 def list_pending_verification_requests(env) -> dict[str, dict[str, Any]]:
@@ -89,7 +103,7 @@ def list_pending_verification_requests(env) -> dict[str, dict[str, Any]]:
         except Exception:
             expires_at = 0.0
         if expires_at > 0.0 and now >= expires_at:
-            path.unlink(missing_ok=True)
+            _unlink_json(path)
             continue
         payload["job_id"] = job_id
         payloads[job_id] = payload
@@ -123,5 +137,5 @@ def load_verification_response(env, job_id: str) -> dict[str, Any]:
     return _read_json(response_path(env, job_id))
 
 
-def clear_verification_response(env, job_id: str) -> None:
-    response_path(env, job_id).unlink(missing_ok=True)
+def clear_verification_response(env, job_id: str) -> bool:
+    return _unlink_json(response_path(env, job_id))

@@ -1,3 +1,5 @@
+"""MANDATORY: Read repository-root AGENTS.md before editing architecture, gateway flow, queueing, or execution behavior."""
+
 from __future__ import annotations
 
 import asyncio
@@ -45,11 +47,11 @@ if str(_app) not in sys.path:
 
 try:
     from shared.config import load_env, ensure_required_env, RunnerEnv
-    from shared.event_contract import build_event, command_meta
+    from shared.event_contract import build_event, normalize_slot_id as _normalize_slot_id
     from shared.logger import get_gateway_logger
 except Exception:
     from runner.app.shared.config import load_env, ensure_required_env, RunnerEnv
-    from runner.app.shared.event_contract import build_event, command_meta
+    from runner.app.shared.event_contract import build_event, normalize_slot_id as _normalize_slot_id
     from runner.app.shared.logger import get_gateway_logger
 
 load_env()
@@ -73,19 +75,6 @@ def _live_redis(redis: Any) -> Any:
         if c is not None:
             return c
     return redis
-
-
-
-def _normalize_slot_id(slot_id: Any) -> str:
-    raw = str(slot_id or "").strip()
-    if not raw:
-        return ""
-    if raw.startswith("slot_"):
-        return raw
-    if raw.isdigit():
-        return f"slot_{int(raw):02d}"
-    return raw
-
 
 def _normalize_redis_stream_fields(flds: Any) -> dict[str, Any]:
     """xreadgroup may return dict or list of pairs; keys may be str or bytes if decode_responses=False elsewhere."""
@@ -248,13 +237,6 @@ def _normalize_credentials(cmd: dict[str, Any]) -> None:
             alt_val = cmd.get(alt)
             if alt_val not in (None, ""):
                 cmd[canonical] = alt_val
-
-
-def _event_payload_base(cfg: RunnerEnv, cmd: dict[str, Any], profile_id: str, slot_id: str) -> dict[str, Any]:
-    payload = command_meta(cmd, node_id=cfg.node_id, slot_id=_normalize_slot_id(slot_id) or slot_id)
-    if profile_id and not payload.get("profile_id"):
-        payload["profile_id"] = profile_id
-    return payload
 
 
 async def _push_event(redis, cfg: RunnerEnv, payload: dict[str, Any]) -> None:

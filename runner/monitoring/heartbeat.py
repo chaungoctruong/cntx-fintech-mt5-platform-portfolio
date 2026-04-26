@@ -2,16 +2,26 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any, Callable
 
 from runner.schemas.events import EventType, RunnerEvent
 
 
 class HeartbeatAgent:
-    def __init__(self, publisher, slot_manager, *, runner_id: str, interval_sec: float = 10.0) -> None:
+    def __init__(
+        self,
+        publisher,
+        slot_manager,
+        *,
+        runner_id: str,
+        interval_sec: float = 10.0,
+        bot_catalog_provider: Callable[[], dict[str, Any]] | None = None,
+    ) -> None:
         self._publisher = publisher
         self._slot_manager = slot_manager
         self._runner_id = runner_id
         self._interval_sec = max(3.0, float(interval_sec))
+        self._bot_catalog_provider = bot_catalog_provider
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_scale_signature: tuple[bool, bool, bool, str] | None = None
@@ -31,6 +41,13 @@ class HeartbeatAgent:
     def _run(self) -> None:
         while not self._stop.is_set():
             summary = self._slot_manager.metrics_snapshot()
+            if self._bot_catalog_provider is not None:
+                try:
+                    summary = dict(summary)
+                    summary["bot_catalog"] = self._bot_catalog_provider()
+                except Exception as exc:
+                    summary = dict(summary)
+                    summary["bot_catalog"] = {"source": "bot-trading", "count": 0, "error": str(exc)}
             self._publish_scale_vps_transition(summary)
             self._publish_mt5_recovery_transition(summary)
             self._publish_event(

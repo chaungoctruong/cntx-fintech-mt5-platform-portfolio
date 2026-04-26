@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+from typing import Any
+
+
+_MANIFEST_NAMES = (
+    "bot.json",
+    "bot_manifest.json",
+    "manifest.json",
+)
+_SECRET_KEY_PARTS = ("password", "secret", "token", "api_key", "apikey", "private_key")
+
+
+def discover_bot_catalog(root: str | Path, *, enabled: bool = True) -> dict[str, Any]:
+    """Scan bot-trading packages without importing or executing bot code."""
+    root_path = Path(root).expanduser()
+    result: dict[str, Any] = {
+        "source": "bot-trading",
+        "root_name": root_path.name,
+        "count": 0,
+        "bots": [],
+    }
+    if not enabled:
+        result["disabled"] = True
+        return result
+    try:
+        root_path = root_path.resolve()
+    except Exception:
+        return result
+    if not root_path.exists() or not root_path.is_dir():
+        result["missing"] = True
+        return result
+
+    bots: list[dict[str, Any]] = []
+    for child in sorted(root_path.iterdir(), key=lambda item: item.name.lower()):
+        if not child.is_dir():
+            continue
+        if child.name.startswith(".") or child.name in {"__pycache__", "node_modules", "venv", ".venv"}:
+            continue
+        entry = _build_bot_entry(root_path, child)
+        if entry:
+            bots.append(entry)
+    result["count"] = len(bots)
+    result["bots"] = bots
+    return result
+
+
+def available_bot_codes(catalog: dict[str, Any]) -> list[str]:
+    return [
+        str(item.get("bot_code") or item.get("bot_id") or "").strip()
+        for item in list(catalog.get("bots") or [])
+        if str(item.get("bot_code") or item.get("bot_id") or "").strip()
+    ]
+
+
+def available_bot_names(catalog: dict[str, Any]) -> list[str]:
+    return [
+        str(item.get("bot_name") or item.get("bot_code") or item.get("bot_id") or "").strip()
+        for item in list(catalog.get("bots") or [])
+        if str(item.get("bot_name") or item.get("bot_code") or item.get("bot_id") or "").strip()
+    ]
+
+
+def _build_bot_entry(root: Path, package_dir: Path) -> dict[str, Any] | None:
+    metadata = _read_manifest(package_dir)
+    bootstrap = _read_bootstrap_metadata(package_dir / "app" / "bootstrap.py")
+    merged = {**metadata, **bootstrap}
+
+    bot_id = _string(merged.get("bot_id") or merged.get("id") or merged.get("bot_code") or package_dir.name)
+    if not bot_id:
+        return None
+    bot_name = _string(merged.get("bot_name") or merged.get("name") or bot_id)
+    entrypoint = _string(merged.get("entrypoint") or merged.get("runtime_entry") or _default_entrypoint(package_dir))
+    config_path = _string(merged.get("config_path") or merged.get("default_config_path") or _default_config_path(package_dir))
+    profile_class = _normalize_profile(merged.get("profile_class") or merged.get("profile") or "normal")
+    runtime_language = _string(merged.get("runtime_language") or merged.get("language") or "python").lower()
+    strategy_tags = _strategy_tags(package_dir, merged.get("strategy_tags"))
+    resource_hints = _safe_mapping(merged.get("resource_hints") or {})
+
+    try:
+        relative_path = str(package_dir.resolve().relative_to(root.resolve())).replace("\\", "/")
+    except Exception:
+        relative_path = package_dir.name
+
+    return {
+        "bot_id": bot_id,
+        "bot_code": _string(merged.get("bot_code") or bot_id),
+        "bot_name": bot_name,
+        "version": _string(merged.get("version") or merged.get("bot_version") or "unknown"),
+        "runtime_language": runtime_language,
+        "entrypoint": entrypoint,
+        "config_path": config_path,
+        "profile_class": profile_class,
+        "strategy_tags": strategy_tags,
+        "resource_hints": resource_hints,
+        "package_dir": relative_path,
+        "manifest_source": _string(merged.get("manifest_source") or "discovered"),
+        "last_modified_at": round(package_dir.stat().st_mtime, 3),
+    }
+
+
+def _read_manifest(package_dir: Path) -> dict[str, Any]:
+    for name in _MANIFEST_NAMES:
+        path = package_dir / name
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        return {**_safe_mapping(data), "manifest_source": name}
+    return {}
+
+
+def _read_bootstrap_metadata(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+
+    constants: dict[str, Any] = {}
+    for node in tree.body:
+        target_name = ""
+        value_node: ast.AST | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        if not target_name or value_node is None:
+            continue
+        try:
+            constants[target_name] = ast.literal_eval(value_node)
+        except Exception:
+            continue
+
+    result = {
+        "bot_id": constants.get("BOT_ID"),
+        "bot_code": constants.get("BOT_CODE") or constants.get("BOT_ID"),
+        "bot_name": constants.get("BOT_NAME"),
+        "version": constants.get("BOT_VERSION") or constants.get("VERSION"),
+        "entrypoint": constants.get("ENTRYPOINT"),
+        "runtime_language": constants.get("RUNTIME_LANGUAGE"),
+        "profile_class": constants.get("PROFILE_CLASS"),
+        "strategy_tags": constants.get("STRATEGY_TAGS"),
+        "resource_hints": constants.get("RESOURCE_HINTS"),
+        "manifest_source": "app/bootstrap.py",
+    }
+    return {key: value for key, value in result.items() if value not in (None, "", [], {})}
+
+
+def _default_entrypoint(package_dir: Path) -> str:
+    if (package_dir / "app" / "runner_impl.py").is_file():
+        return "app.runner_impl:run"
+    if (package_dir / "app" / "runner.py").is_file():
+        return "app.runner:run"
+    if (package_dir / "main.py").is_file():
+        return "main.py"
+    return ""
+
+
+def _default_config_path(package_dir: Path) -> str:
+    for candidate in ("config/settings.json", "config/settings.yaml", "config/default.json"):
+        if (package_dir / candidate).is_file():
+            return candidate
+    return ""
+
+
+def _strategy_tags(package_dir: Path, configured: Any) -> list[str]:
+    raw: set[str] = set()
+    if isinstance(configured, (list, tuple, set)):
+        raw.update(_string(item) for item in configured)
+    strategies_dir = package_dir / "strategies"
+    if strategies_dir.is_dir():
+        raw.update(path.stem for path in strategies_dir.glob("*.py") if path.stem != "__init__")
+    config_dir = package_dir / "config" / "strategies"
+    if config_dir.is_dir():
+        raw.update(
+            path.stem
+            for path in config_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in {".json", ".yaml", ".yml"}
+        )
+    return sorted(item for item in raw if item)
+
+
+def _safe_mapping(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    result: dict[str, Any] = {}
+    for key, item in value.items():
+        key_text = _string(key)
+        if not key_text or _is_secret_key(key_text):
+            continue
+        if isinstance(item, dict):
+            result[key_text] = _safe_mapping(item)
+        elif isinstance(item, (list, tuple)):
+            result[key_text] = [
+                _string(element) if not isinstance(element, dict) else _safe_mapping(element)
+                for element in item
+            ]
+        elif isinstance(item, (str, int, float, bool)) or item is None:
+            result[key_text] = item
+    return result
+
+
+def _is_secret_key(key: str) -> bool:
+    lowered = key.lower()
+    return any(part in lowered for part in _SECRET_KEY_PARTS)
+
+
+def _normalize_profile(value: Any) -> str:
+    raw = _string(value).lower()
+    return raw if raw in {"light", "normal", "heavy"} else "normal"
+
+
+def _string(value: Any) -> str:
+    return str(value or "").strip()

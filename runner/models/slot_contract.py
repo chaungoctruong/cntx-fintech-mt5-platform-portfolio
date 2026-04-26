@@ -66,12 +66,14 @@ def _safe_float(value: Any) -> float:
         return 0.0
 
 
-def _available_for_new_account(record: SlotRuntimeRecord) -> bool:
+def _available_for_new_account(record: SlotRuntimeRecord, *, now: float | None = None) -> bool:
     if slot_control_plane_state(record.state) != "ready":
         return False
     if record.binding:
         return False
     if str(record.sticky_account_id or "").strip():
+        return False
+    if _safe_float(record.metadata.get("verification_retry_after")) > float(now if now is not None else time.time()):
         return False
     return True
 
@@ -104,6 +106,14 @@ def slot_inventory_entry(
     verification_job_id = str(record.metadata.get("verification_job_id") or "").strip()
     verification_trace_id = str(record.metadata.get("verification_trace_id") or "").strip()
     verification_status = str(record.metadata.get("verification_status") or "").strip()
+    verification_retry_after = _safe_float(record.metadata.get("verification_retry_after"))
+    verification_retry_pending = verification_retry_after > observed_at
+    verification_quarantine_reason = str(record.metadata.get("verification_quarantine_reason") or "").strip()
+    verification_attach_ready = (
+        slot_control_plane_state(record.state) == "ready"
+        and not verification_retry_pending
+        and not bool(record.binding)
+    )
     account_id = bound_account_id or (verification_account_id if record.state == SlotState.VERIFYING else "")
     if not liveness_state and record.failure_category == SlotFailureCategory.MT5:
         liveness_state = "broken" if record.state == SlotState.BROKEN else "degraded"
@@ -134,13 +144,17 @@ def slot_inventory_entry(
         "failure_category": record.failure_category,
         "updated_at": record.updated_at,
         "has_binding": bool(record.binding),
-        "available_for_new_account": _available_for_new_account(record),
+        "available_for_new_account": _available_for_new_account(record, now=observed_at),
         "verification_job_id": verification_job_id,
         "verification_account_id": verification_account_id,
         "verification_trace_id": verification_trace_id,
         "verification_status": verification_status,
         "verification_attempt": int(record.metadata.get("verification_attempt") or 0),
         "verification_failure_count": int(record.metadata.get("verification_failure_count") or 0),
+        "verification_retry_after": verification_retry_after,
+        "verification_retry_pending": verification_retry_pending,
+        "verification_quarantine_reason": verification_quarantine_reason,
+        "verification_attach_ready": verification_attach_ready,
         "mt5_observed": mt5_observed,
         "mt5_liveness_state": liveness_state,
         "mt5_liveness_reason": liveness_reason,

@@ -11,6 +11,7 @@ from runner.app.orchestrator.process_manager import ProcessManager
 from runner.app.shared.config import RunnerEnv, load_env, ensure_required_env
 from runner.app.shared.logger import close_logger_handlers, setup_isolated_logger
 from runner.command_channel.local_queue import AccountCommandQueue
+from runner.control_plane.bot_catalog import discover_bot_catalog
 from runner.event_publisher.publisher import RedisEventPublisher
 from runner.monitoring.heartbeat import HeartbeatAgent
 from runner.mt5_adapter.worker_managed import WorkerManagedMT5Adapter
@@ -118,6 +119,10 @@ class RunnerManager:
             self.slot_manager,
             runner_id=self.env.node_id,
             interval_sec=float(self.env.heartbeat_sec),
+            bot_catalog_provider=lambda: discover_bot_catalog(
+                self.env.bot_trading_root,
+                enabled=bool(self.env.runner_bot_catalog_enabled),
+            ),
         )
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []

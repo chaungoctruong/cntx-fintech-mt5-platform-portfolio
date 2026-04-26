@@ -154,6 +154,53 @@ class MT5CoreRetryTests(unittest.TestCase):
         self.assertIn("login", fake.calls[0])
         self.assertNotIn("login", fake.calls[-1])
         self.assertEqual(fake.calls[-1]["path"], "C:/virtual/slot_01/terminal64.exe")
+        self.assertTrue(all("timeout" in call for call in fake.calls))
+
+    def test_mt5_initialize_call_does_not_use_unbounded_fallback_by_default(self) -> None:
+        class FakeMT5:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def initialize(self, **kwargs):
+                self.calls.append(dict(kwargs))
+                return False
+
+        fake = FakeMT5()
+        with (
+            patch.dict(mt5_core.os.environ, {}, clear=True),
+            patch.object(mt5_core, "mt5", fake),
+        ):
+            ok = mt5_core._mt5_initialize_call(
+                "C:/virtual/slot_01/terminal64.exe",
+                timeout_ms=5000,
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0]["timeout"], 5000)
+
+    def test_mt5_initialize_call_can_opt_into_unbounded_legacy_fallback(self) -> None:
+        class FakeMT5:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def initialize(self, **kwargs):
+                self.calls.append(dict(kwargs))
+                return "timeout" not in kwargs
+
+        fake = FakeMT5()
+        with (
+            patch.dict(mt5_core.os.environ, {"MT5_INIT_ALLOW_NO_TIMEOUT_FALLBACK": "1"}, clear=True),
+            patch.object(mt5_core, "mt5", fake),
+        ):
+            ok = mt5_core._mt5_initialize_call(
+                "C:/virtual/slot_01/terminal64.exe",
+                timeout_ms=5000,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertNotIn("timeout", fake.calls[-1])
 
     def test_safe_mt5_init_does_not_sleep_before_warm_attach(self) -> None:
         log = Mock()

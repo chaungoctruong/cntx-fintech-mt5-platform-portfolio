@@ -1,4 +1,6 @@
-﻿from __future__ import annotations
+"""MANDATORY: Read repository-root AGENTS.md before editing architecture, orchestration flow, slot binding, or execution behavior."""
+
+from __future__ import annotations
 
 import json
 import os
@@ -23,15 +25,19 @@ if str(_app) not in sys.path:
     sys.path.insert(0, str(_app))
 
 try:
+    from interactive_mt5_handoff import interactive_ready_slots, load_launch_response, write_launch_request
+    from runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
     from shared.config import load_env, ensure_required_env, RunnerEnv
-    from shared.event_contract import _UNSET, build_event
+    from shared.event_contract import _UNSET, build_event, normalize_slot_id as _normalize_slot_id
     from shared.logger import get_orchestrator_logger
     from engine_loader import get_available_bot_codes
     from orchestrator.process_manager import ProcessManager
     from orchestrator.recovery import recover_mt5_jobs_once
 except Exception:
+    from runner.app.interactive_mt5_handoff import interactive_ready_slots, load_launch_response, write_launch_request
+    from runner.app.runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
     from runner.app.shared.config import load_env, ensure_required_env, RunnerEnv
-    from runner.app.shared.event_contract import _UNSET, build_event
+    from runner.app.shared.event_contract import _UNSET, build_event, normalize_slot_id as _normalize_slot_id
     from runner.app.shared.logger import get_orchestrator_logger
     from runner.app.engine_loader import get_available_bot_codes
     from runner.app.orchestrator.process_manager import ProcessManager
@@ -80,25 +86,75 @@ def _get_redis_client():
     if _redis_client is None and redis_lib is not None:
         _redis_client = redis_lib.from_url(_env.redis_url, decode_responses=True)
     return _redis_client
-
-
-def _normalize_slot_id(slot_id: Any) -> str:
-    raw = str(slot_id or "").strip()
-    if not raw:
-        return ""
-    if raw.startswith("slot_"):
-        return raw
-    if raw.isdigit():
-        return f"slot_{int(raw):02d}"
-    return raw
-
-
 def _terminal_path(slot_id: str) -> str:
     base = (_env.mt5_instances_dir or "").strip()
     if not base:
         base = str(Path(__file__).resolve().parents[2] / "engineer" / "slots")
     norm = _normalize_slot_id(slot_id)
     return str(Path(base).resolve() / norm / "terminal64.exe")
+
+
+def _mt5_slot_roots() -> list[Path]:
+    roots: list[Path] = []
+    base = (_env.mt5_instances_dir or "").strip()
+    if base:
+        try:
+            roots.append(Path(base).resolve())
+        except Exception:
+            pass
+    try:
+        roots.append((Path(__file__).resolve().parents[2] / "engineer" / "slots").resolve())
+    except Exception:
+        pass
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(root)
+    return deduped
+
+
+def _interactive_mt5_handoff_required(slot_id: str = "") -> bool:
+    if not bool(getattr(_env, "interactive_mt5_handoff_enabled", True)):
+        return False
+    current_session_id = _current_process_session_id()
+    target_session_id = _policy_target_session_id(_mt5_slot_roots())
+    if current_session_id is None or int(current_session_id) <= 0:
+        return True
+    if target_session_id is None:
+        return False
+    return not _session_is_allowed(current_session_id, target_session_id)
+
+
+def _reserved_pending_slots(*, exclude_profile_id: str = "") -> set[str]:
+    reserved: set[str] = set()
+    pending_dir = _env.pending_jobs_dir().resolve()
+    for path in pending_dir.glob("*.json"):
+        if not path.is_file() or path.suffix.lower() != ".json":
+            continue
+        try:
+            payload = _read_json_file(path)
+        except Exception:
+            continue
+        if _job_cmd_type(payload) not in {"start_bot", "prepare_account"}:
+            continue
+        profile_id = str(payload.get("profile_id") or path.stem).strip()
+        if exclude_profile_id and profile_id == exclude_profile_id:
+            continue
+        slot_id = _normalize_slot_id(payload.get("slot_id"))
+        if slot_id:
+            reserved.add(slot_id)
+    return reserved
+
+
+def _interactive_ready_slots() -> list[str]:
+    slots = interactive_ready_slots(_env)
+    now = time.monotonic()
+    with _cooldown_lock:
+        return [slot_id for slot_id in slots if now > _warm_fail_cooldown.get(slot_id, 0)]
 
 
 def _maybe_kill_slot_terminal(terminal_path: str, reason: str) -> None:
@@ -886,15 +942,16 @@ def _collapse_duplicate_account_sessions() -> int:
     return removed
 
 
-def _eligible_free_slots() -> list[str]:
+def _eligible_free_slots(*, exclude_profile_id: str = "") -> list[str]:
     free = mgr.free_slots(_env.max_slots)
+    reserved = _reserved_pending_slots(exclude_profile_id=exclude_profile_id)
     now = time.monotonic()
     with _cooldown_lock:
-        return [s for s in free if now > _warm_fail_cooldown.get(s, 0)]
+        return [s for s in free if s not in reserved and now > _warm_fail_cooldown.get(s, 0)]
 
 
 def _eligible_warm_slots() -> list[str]:
-    warm = mgr.warm_slots_available()
+    warm = list(dict.fromkeys(mgr.warm_slots_available() + _interactive_ready_slots()))
     now = time.monotonic()
     with _cooldown_lock:
         return [s for s in warm if now > _warm_fail_cooldown.get(s, 0)]
@@ -924,6 +981,16 @@ def _warm_pool_maintainer() -> None:
                 if not free:
                     break
                 slot_id = free.pop(0)
+                if _interactive_mt5_handoff_required(slot_id):
+                    write_launch_request(
+                        _env,
+                        slot_id,
+                        reason="warm_pool_maintainer",
+                        source="job_watcher",
+                        target_session_id=_policy_target_session_id(_mt5_slot_roots()),
+                    )
+                    log.info("[WARM_POOL] queued interactive launch request slot_id=%s", slot_id)
+                    continue
                 mgr.spawn_warm_worker(slot_id)
         except Exception as e:
             log.debug("Warm pool maintainer error: %s", e)
@@ -1294,6 +1361,110 @@ def _process_detach_acks() -> None:
         log.info("[SOFT_DETACH] ack processed profile_id=%s slot=%s pid=%s", profile_id, slot_id, pid_int)
 
 
+def _request_interactive_mt5_slot(job: dict[str, Any], profile_id: str, slot_id: str, job_file: Path) -> None:
+    slot_id = _normalize_slot_id(slot_id)
+    now_ts = time.time()
+    target_session_id = _policy_target_session_id(_mt5_slot_roots())
+    job.update({
+        "slot_id": slot_id,
+        "terminal_path": _terminal_path(slot_id),
+        "profile_id": profile_id,
+        "interactive_mt5_requested_at": now_ts,
+        "runtime_state": "interactive_mt5_pending",
+        "attach_existing_terminal": True,
+    })
+    _write_json_file(job_file, job)
+    write_launch_request(
+        _env,
+        slot_id,
+        profile_id=profile_id,
+        command_id=str(job.get("cmd_id") or ""),
+        trace_id=str(job.get("trace_id") or ""),
+        reason=_job_cmd_type(job),
+        source="job_watcher",
+        target_session_id=target_session_id,
+    )
+    log.info(
+        "[INTERACTIVE_MT5] queued launch request profile_id=%s slot_id=%s cmd_type=%s target_session_id=%s",
+        profile_id,
+        slot_id,
+        _job_cmd_type(job),
+        target_session_id,
+    )
+
+
+def _interactive_mt5_slot_ready(slot_id: str) -> bool:
+    payload = load_launch_response(_env, slot_id)
+    ready_slots = set(interactive_ready_slots(_env, [slot_id]))
+    return bool(payload.get("accepted")) and bool(payload.get("ready")) and _normalize_slot_id(slot_id) in ready_slots
+
+
+def _assign_to_attached_terminal_slot(job: dict[str, Any], profile_id: str, slot_id: str, job_file: Path) -> bool:
+    slot_id = _normalize_slot_id(slot_id)
+    active_path = _env.active_jobs_dir().resolve() / f"{profile_id}.json"
+
+    now_ts = time.time()
+    job.update({
+        "slot_id": slot_id,
+        "terminal_path": _terminal_path(slot_id),
+        "profile_id": profile_id,
+        "pid": -1,
+        "started_at": now_ts,
+        "spawn_requested_at": now_ts,
+        "spawn_pending": True,
+        "runtime_state": "spawn_pending_attached_terminal",
+        "attach_existing_terminal": True,
+    })
+
+    try:
+        _write_json_file(active_path, job)
+    except Exception as e:
+        log.error("Failed to write attached-terminal active job profile_id=%s error=%s", profile_id, e)
+        return False
+
+    mgr.set_account_slot(profile_id, slot_id)
+
+    pid = mgr.spawn_worker(slot_id, profile_id)
+    if not pid:
+        try:
+            active_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        _push_event(
+            {
+                **job,
+                "event": "error",
+                "event_type": "error",
+                "cmd_type": _job_cmd_type(job),
+                "requested_cmd_type": job.get("requested_cmd_type") or job.get("_incoming_cmd_type") or _job_cmd_type(job),
+                "profile_id": profile_id,
+                "slot_id": slot_id,
+                "reason": "spawn_worker_failed_attached_terminal",
+                "error": "spawn_worker_failed_attached_terminal",
+            }
+        )
+        return False
+
+    try:
+        job["pid"] = pid
+        job["started_at"] = time.time()
+        job["spawn_pending"] = False
+        job["runtime_state"] = "bootstrapping_attached_terminal"
+        _write_json_file(active_path, job)
+    except Exception as e:
+        log.debug("Failed to write attached-terminal pid/started_at profile_id=%s: %s", profile_id, e)
+
+    try:
+        job_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    interval = float(getattr(_env, "mt5_spawn_interval_sec", 5) or 5)
+    if interval > 0:
+        time.sleep(interval)
+    return True
+
+
 def _assign_to_warm_slot(job: dict[str, Any], profile_id: str, slot_id: str, job_file: Path) -> bool:
     slot_id = _normalize_slot_id(slot_id)
     active_path = _env.active_jobs_dir().resolve() / f"{profile_id}.json"
@@ -1496,20 +1667,43 @@ def _process_start_job(job_file: Path, profile_id: str) -> None:
     force_cold = getattr(_env, "force_cold_start", warm_size == 0)
     if not isinstance(force_cold, bool):
         force_cold = str(os.getenv("FORCE_COLD_START", "true" if warm_size == 0 else "false")).strip().lower() in {"1", "true", "yes", "on"}
+    reserved_slot = _normalize_slot_id(job.get("slot_id"))
 
     _warm_idle_blocked = getattr(_env, "disable_warm_standby", False) or getattr(_env, "no_parking_mode", False)
     if not force_cold and not _warm_idle_blocked:
         warm_slots = _eligible_warm_slots()
         if warm_slots:
             sticky_slot = _normalize_slot_id(mgr.get_slot_for_account(profile_id))
+            interactive_ready = set(_interactive_ready_slots())
             preferred = sticky_slot if sticky_slot and sticky_slot in warm_slots else warm_slots[0]
+            if reserved_slot and reserved_slot in warm_slots:
+                preferred = reserved_slot
             log.info("[START_JOB] profile_id=%s cmd_type=%s chose warm slot_id=%s", profile_id, cmd_type, preferred)
-            if _assign_to_warm_slot(job, profile_id, preferred, job_file):
+            if preferred in interactive_ready and not mgr.is_warm_slot(preferred):
+                if _assign_to_attached_terminal_slot(job, profile_id, preferred, job_file):
+                    return
+                log.info("[START_JOB] profile_id=%s fallback to warm inbox after interactive attach failed", profile_id)
+            elif _assign_to_warm_slot(job, profile_id, preferred, job_file):
                 return
             log.info("[START_JOB] profile_id=%s fallback to cold after warm assign failed", profile_id)
 
+    if reserved_slot and _interactive_mt5_handoff_required(reserved_slot):
+        if _interactive_mt5_slot_ready(reserved_slot):
+            log.info("[INTERACTIVE_MT5] reserved slot ready profile_id=%s slot_id=%s", profile_id, reserved_slot)
+            ok = _assign_to_attached_terminal_slot(job, profile_id, reserved_slot, job_file)
+            if ok:
+                log.info("[START_JOB] profile_id=%s attach_existing_terminal ok", profile_id)
+            else:
+                log.warning("[START_JOB] profile_id=%s attach_existing_terminal failed", profile_id)
+            return
+        _request_interactive_mt5_slot(job, profile_id, reserved_slot, job_file)
+        log.info("[INTERACTIVE_MT5] waiting for reserved slot readiness profile_id=%s slot_id=%s", profile_id, reserved_slot)
+        return
+
     sticky_slot = _normalize_slot_id(mgr.get_slot_for_account(profile_id))
-    free_slots = _eligible_free_slots()
+    free_slots = _eligible_free_slots(exclude_profile_id=profile_id)
+    if reserved_slot and mgr.is_slot_free(reserved_slot) and reserved_slot not in free_slots:
+        free_slots.insert(0, reserved_slot)
     if not force_cold:
         log.info("[START_JOB] profile_id=%s cmd_type=%s no warm / using cold", profile_id, cmd_type)
     else:
@@ -1546,6 +1740,12 @@ def _process_start_job(job_file: Path, profile_id: str) -> None:
         return
 
     preferred = sticky_slot if sticky_slot and sticky_slot in free_slots else free_slots[0]
+    if reserved_slot and reserved_slot in free_slots:
+        preferred = reserved_slot
+    if _interactive_mt5_handoff_required(preferred):
+        _request_interactive_mt5_slot(job, profile_id, preferred, job_file)
+        log.info("[START_JOB] profile_id=%s cmd_type=%s queued interactive handoff slot_id=%s", profile_id, cmd_type, preferred)
+        return
     log.info("[START_JOB] profile_id=%s cmd_type=%s assign_to_cold_slot slot_id=%s", profile_id, cmd_type, preferred)
     ok = _assign_to_cold_slot(job, profile_id, preferred, job_file)
     if ok:

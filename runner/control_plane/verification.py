@@ -16,6 +16,11 @@ try:
 except ImportError:
     mt5 = None
 
+try:
+    import psutil
+except ImportError:  # pragma: no cover - psutil is available in production requirements
+    psutil = None
+
 from runner.app.shared.config import RunnerEnv
 from runner.app.shared.mt5_bootstrap_contract import (
     clear_slot_execution_artifacts,
@@ -36,6 +41,47 @@ log = logging.getLogger("runner.control_plane.verification")
 
 def _verification_mt5_init_lock_path(env: RunnerEnv) -> Path:
     return (env.storage_dir / "control_plane" / "verification_mt5_init.lock").resolve()
+
+
+def _process_exists(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if psutil is not None:
+        try:
+            return bool(psutil.pid_exists(pid))
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return True
+    return True
+
+
+def _verification_lock_owner_pid(lock_path: Path) -> int:
+    try:
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+        return int(payload.get("pid") or 0) if isinstance(payload, dict) else 0
+    except Exception:
+        return 0
+
+
+def _clear_dead_verification_init_lock(env: RunnerEnv) -> bool:
+    lock_path = _verification_mt5_init_lock_path(env)
+    if not lock_path.is_file():
+        return False
+    owner_pid = _verification_lock_owner_pid(lock_path)
+    if owner_pid > 0 and _process_exists(owner_pid):
+        return False
+    try:
+        lock_path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
 
 
 @contextmanager
@@ -68,7 +114,9 @@ def _verification_mt5_init_lock(
         except FileExistsError:
             try:
                 stat = lock_path.stat()
-                if (time.time() - float(stat.st_mtime)) > max(30.0, float(stale_sec)):
+                owner_pid = _verification_lock_owner_pid(lock_path)
+                owner_dead = owner_pid > 0 and not _process_exists(owner_pid)
+                if owner_dead or (time.time() - float(stat.st_mtime)) > max(30.0, float(stale_sec)):
                     lock_path.unlink(missing_ok=True)
                     continue
             except OSError:
@@ -258,6 +306,10 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
         child_env["RUNNER_VERIFICATION_SUBPROCESS_ENABLED"] = "0"
         child_env["RUNNER_VERIFICATION_TRACE_FILE"] = str(trace_path)
         configured_timeout = max(1.0, float(getattr(self._env, "verification_subprocess_timeout_sec", 10.0) or 10.0))
+        configured_timeout = min(
+            configured_timeout,
+            max(1.0, float(getattr(self._env, "verification_subprocess_timeout_cap_sec", configured_timeout) or configured_timeout)),
+        )
         try:
             bundle_timeout = float(bundle.get("verification_subprocess_timeout_sec") or 0.0)
         except Exception:
@@ -294,6 +346,7 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                 check=False,
             )
         except subprocess.TimeoutExpired:
+            _clear_dead_verification_init_lock(self._env)
             terminal_path = str(bundle.get("terminal_path") or self._resolve_terminal_path(self._select_slot_id(bundle)) or "").strip()
             slot_id = self._select_slot_id(bundle)
             try:

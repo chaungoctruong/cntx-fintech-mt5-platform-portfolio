@@ -129,9 +129,9 @@ def load_env(override: bool = False) -> None:
     try:
         if load_dotenv is not None:
             load_dotenv(str(path), override=override)
-            return
         for key, value in read_env_file(path).items():
-            if override or key not in os.environ:
+            current = os.environ.get(key)
+            if override or current is None or not str(current).strip():
                 os.environ[key] = value
     except Exception:
         pass
@@ -232,10 +232,14 @@ class RunnerEnv:
         self.verification_callback_retry_sec = max(1.0, _env_float("RUNNER_VERIFICATION_CALLBACK_RETRY_SEC", 5.0))
         self.verification_callback_max_attempts = max(1, _env_int("RUNNER_VERIFICATION_CALLBACK_MAX_ATTEMPTS", 30))
         self.verification_subprocess_enabled = _env_bool("RUNNER_VERIFICATION_SUBPROCESS_ENABLED", True)
-        self.verification_warm_attach_timeout_sec = max(1.0, _env_float("RUNNER_VERIFICATION_WARM_ATTACH_TIMEOUT_SEC", 5.0))
-        self.verification_subprocess_timeout_sec = max(
-            self.verification_warm_attach_timeout_sec + 5.0,
-            _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", 10.0),
+        self.verification_warm_attach_timeout_sec = max(1.0, _env_float("RUNNER_VERIFICATION_WARM_ATTACH_TIMEOUT_SEC", 3.0))
+        self.verification_subprocess_timeout_cap_sec = max(
+            1.0,
+            _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_CAP_SEC", 5.0),
+        )
+        self.verification_subprocess_timeout_sec = min(
+            self.verification_subprocess_timeout_cap_sec,
+            max(1.0, _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", 5.0)),
         )
         self.verification_hard_cap_sec = max(
             1.0,
@@ -347,6 +351,9 @@ class RunnerEnv:
         self.prepare_account_legacy_mt5 = _env_bool("PREPARE_ACCOUNT_LEGACY_MT5", False)
 
         self.spider_root = Path(_env("SPIDER_ROOT", str(find_project_root()))).resolve()
+        default_bot_trading_root = (find_project_root().parent / "bot-trading").resolve()
+        self.bot_trading_root = str(Path(_env("BOT_TRADING_ROOT", str(default_bot_trading_root))).expanduser().resolve())
+        self.runner_bot_catalog_enabled = _env_bool("RUNNER_BOT_CATALOG_ENABLED", True)
 
         app_dir = Path(__file__).resolve().parents[1]
         project_root = Path(__file__).resolve().parents[2]

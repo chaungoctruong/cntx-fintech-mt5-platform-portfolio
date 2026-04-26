@@ -83,14 +83,22 @@ def _mt5_initialize_call(
     if direct_server:
         direct_kwargs["server"] = direct_server
     attempts.append(dict(direct_kwargs))
-    direct_no_timeout = dict(direct_kwargs)
-    direct_no_timeout.pop("timeout", None)
-    if direct_no_timeout != direct_kwargs:
-        attempts.append(direct_no_timeout)
+    allow_no_timeout_fallback = os.getenv("MT5_INIT_ALLOW_NO_TIMEOUT_FALLBACK", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if allow_no_timeout_fallback:
+        direct_no_timeout = dict(direct_kwargs)
+        direct_no_timeout.pop("timeout", None)
+        if direct_no_timeout != direct_kwargs:
+            attempts.append(direct_no_timeout)
     fallback_kwargs = {"path": tp, "portable": True, "timeout": timeout_ms}
     if fallback_kwargs != direct_kwargs:
         attempts.append(dict(fallback_kwargs))
-    attempts.append({"path": tp, "portable": True})
+    if allow_no_timeout_fallback:
+        attempts.append({"path": tp, "portable": True})
 
     for index, kwargs in enumerate(attempts, start=1):
         has_login = "login" in kwargs

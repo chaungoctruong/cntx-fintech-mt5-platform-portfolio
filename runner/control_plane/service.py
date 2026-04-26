@@ -784,7 +784,7 @@ class RunnerControlPlaneService:
     @staticmethod
     def _verification_dispatch_rejection_is_transient(reason: str) -> bool:
         normalized = str(reason or "").strip().lower()
-        return normalized in {"slot_verification_cooldown"} or normalized.startswith("slot_busy:")
+        return normalized.startswith("slot_busy:")
 
     def _fail_pending_verification_dispatch(
         self,

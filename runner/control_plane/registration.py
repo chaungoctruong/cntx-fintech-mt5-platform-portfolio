@@ -8,6 +8,7 @@ import time
 from typing import Any, Iterable
 
 from runner._version import runner_version_info
+from runner.control_plane.bot_catalog import available_bot_codes, available_bot_names, discover_bot_catalog
 from runner.models.slot_contract import slot_contract_id, slot_control_plane_state, slot_inventory_entry
 from runner.models.slot_runtime import RunnerProfileClass, SlotRuntimeRecord, runner_profile_supports
 
@@ -84,6 +85,10 @@ def build_runner_registration_payload(
         for record in records
     ]
     version = runner_version_info()
+    bot_catalog = discover_bot_catalog(
+        getattr(env, "bot_trading_root", ""),
+        enabled=bool(getattr(env, "runner_bot_catalog_enabled", True)),
+    )
     capabilities = {
         "control_plane_consumer_count": int(env.control_plane_consumer_count),
         "heartbeat_sec": int(env.heartbeat_sec),
@@ -94,6 +99,7 @@ def build_runner_registration_payload(
         "runner_version": version["runner_version"],
         "runner_git_sha": version["runner_git_sha"],
         "runner_build_time": version["runner_build_time"],
+        "bot_catalog": bot_catalog,
     }
     return {
         "runner_id": runner_id,
@@ -101,6 +107,9 @@ def build_runner_registration_payload(
         "host": str(env.runner_host or platform.node() or runner_id),
         "status": _runner_status(scale),
         "supported_profiles": _supported_profiles(runner_profile),
+        "available_bots": available_bot_codes(bot_catalog),
+        "available_bot_names": available_bot_names(bot_catalog),
+        "bot_catalog": bot_catalog,
         "capability_tags": [
             "windows",
             "runner-cluster",
