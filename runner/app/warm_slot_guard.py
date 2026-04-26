@@ -415,6 +415,7 @@ def _requested_repair_candidates(
 def _run_repair(
     slot_ids: list[str],
     *,
+    env: RunnerEnv | None = None,
     stagger_sec: float,
     settle_sec: float,
     stable_sec: float,
@@ -442,7 +443,32 @@ def _run_repair(
         "--attempts",
         str(max(1, int(attempts))),
     ]
-    return int(subprocess.call(cmd, cwd=str(APP.parents[1])))
+    if env is None:
+        return int(subprocess.call(cmd, cwd=str(APP.parents[1])))
+
+    proc = subprocess.Popen(cmd, cwd=str(APP.parents[1]))
+    while True:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            return int(exit_code)
+        if list_pending_verification_requests(env):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            return 124
+        time.sleep(0.5)
 
 
 def _effective_repair_batch(candidate_count: int, configured_batch: int) -> int:
@@ -743,6 +769,7 @@ def _guard_cycle(
         _mark_repair_started(env, repair_slots, observed_at=time.time())
         repair_exit_code = _run_repair(
             repair_slots,
+            env=env,
             stagger_sec=stagger_sec,
             settle_sec=settle_sec,
             stable_sec=stable_sec,

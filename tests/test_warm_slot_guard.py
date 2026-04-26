@@ -194,6 +194,36 @@ class WarmSlotGuardTests(unittest.TestCase):
         self.assertIn("--slot-ids", cmd)
         self.assertIn("slot_03", cmd)
 
+    @patch("runner.app.warm_slot_guard.time.sleep", return_value=None)
+    @patch("runner.app.warm_slot_guard.list_pending_verification_requests")
+    @patch("runner.app.warm_slot_guard.subprocess.Popen")
+    def test_run_repair_yields_when_verification_request_arrives(
+        self,
+        popen_mock,
+        pending_mock,
+        _sleep_mock,
+    ) -> None:
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = TimeoutError("still running")
+        popen_mock.return_value = proc
+        pending_mock.side_effect = [{}, {"job-verify": {"job_id": "job-verify"}}]
+
+        with runner_test_env() as (env, _root):
+            exit_code = _run_repair(
+                ["slot_03"],
+                env=env,
+                stagger_sec=4.0,
+                settle_sec=8.0,
+                stable_sec=20.0,
+                final_settle_sec=20.0,
+                attempts=2,
+            )
+
+        self.assertEqual(exit_code, 124)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+
     @patch("runner.app.warm_slot_guard.subprocess.Popen")
     def test_process_verification_requests_queues_worker_without_inline_mt5_block(self, popen_mock) -> None:
         popen_mock.return_value = Mock(pid=12345)
