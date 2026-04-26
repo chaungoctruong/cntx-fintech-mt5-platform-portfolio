@@ -142,6 +142,10 @@ def ensure_required_env() -> None:
     if not (os.getenv("NODE_ID") or "").strip():
         missing.append("NODE_ID")
     templates_root_raw = (os.getenv("TEMPLATES_ROOT") or "").strip()
+    default_templates_root = (find_project_root() / "engineer" / "templates" / "templates").resolve()
+    if not templates_root_raw and default_templates_root.is_dir():
+        templates_root_raw = str(default_templates_root)
+        os.environ.setdefault("TEMPLATES_ROOT", templates_root_raw)
     if not templates_root_raw:
         missing.append("TEMPLATES_ROOT")
     if missing:
@@ -153,6 +157,9 @@ def ensure_required_env() -> None:
     templates_root = Path(templates_root_raw).expanduser()
     if not templates_root.is_absolute():
         templates_root = (find_project_root() / templates_root).resolve()
+    if not templates_root.is_dir() and default_templates_root.is_dir():
+        templates_root = default_templates_root
+        os.environ["TEMPLATES_ROOT"] = str(templates_root)
     if not templates_root.is_dir():
         raise SystemExit("[FATAL] TEMPLATES_ROOT khong ton tai: %s" % templates_root)
     if not (templates_root / "terminal64.exe").is_file():
@@ -232,15 +239,26 @@ class RunnerEnv:
         self.verification_callback_retry_sec = max(1.0, _env_float("RUNNER_VERIFICATION_CALLBACK_RETRY_SEC", 5.0))
         self.verification_callback_max_attempts = max(1, _env_int("RUNNER_VERIFICATION_CALLBACK_MAX_ATTEMPTS", 30))
         self.verification_subprocess_enabled = _env_bool("RUNNER_VERIFICATION_SUBPROCESS_ENABLED", True)
+        self.verification_warm_attach_enabled = _env_bool("RUNNER_VERIFICATION_WARM_ATTACH_ENABLED", True)
         self.verification_warm_attach_timeout_sec = max(1.0, _env_float("RUNNER_VERIFICATION_WARM_ATTACH_TIMEOUT_SEC", 3.0))
-        verification_subprocess_timeout_floor_sec = max(5.0, self.verification_warm_attach_timeout_sec + 2.0)
+        self.verification_terminal_log_timeout_sec = max(
+            1.0,
+            _env_float("RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC", 20.0),
+        )
+        verification_subprocess_timeout_floor_sec = max(
+            5.0,
+            self.verification_warm_attach_timeout_sec + 2.0,
+            self.verification_terminal_log_timeout_sec + 6.0,
+        )
+        verification_subprocess_timeout_default_sec = max(20.0, verification_subprocess_timeout_floor_sec)
+        verification_subprocess_timeout_default_cap_sec = max(26.0, verification_subprocess_timeout_default_sec)
         self.verification_subprocess_timeout_cap_sec = max(
-            verification_subprocess_timeout_floor_sec,
-            _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_CAP_SEC", 5.0),
+            1.0,
+            _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_CAP_SEC", verification_subprocess_timeout_default_cap_sec),
         )
         self.verification_subprocess_timeout_sec = min(
             self.verification_subprocess_timeout_cap_sec,
-            max(verification_subprocess_timeout_floor_sec, _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", 5.0)),
+            max(1.0, _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", verification_subprocess_timeout_default_sec)),
         )
         self.verification_hard_cap_sec = max(
             1.0,
@@ -299,7 +317,17 @@ class RunnerEnv:
         self.warm_reinit_after_job = _env_bool("WARM_REINIT_AFTER_JOB", False)
         default_slots_dir = str((find_project_root() / "engineer" / "slots").resolve())
         self.mt5_instances_dir = _env("MT5_INSTANCES_DIR", default_slots_dir)
-        self.templates_root = _env("TEMPLATES_ROOT")
+        default_templates_root = (find_project_root() / "engineer" / "templates" / "templates").resolve()
+        templates_root = _env("TEMPLATES_ROOT", str(default_templates_root))
+        try:
+            templates_root_path = Path(templates_root).expanduser()
+            if not templates_root_path.is_absolute():
+                templates_root_path = (find_project_root() / templates_root_path).resolve()
+            if not templates_root_path.is_dir() and default_templates_root.is_dir():
+                templates_root_path = default_templates_root
+            self.templates_root = str(templates_root_path)
+        except Exception:
+            self.templates_root = templates_root
         self.session_shard_id = current_shard_name(_env("SESSION_SHARD_ID") or _env("HETHONGSPIDER_MT5_SHARD_NAME"))
         self.session_shard_manifest_path = str(default_manifest_path()) if self.session_shard_id else _env("SESSION_SHARD_MANIFEST_PATH")
         self.session_shard_target_session_id = shard_target_session_id(
@@ -331,18 +359,7 @@ class RunnerEnv:
         self.mt5_warm_server = _env("MT5_WARM_SERVER")
         self.login_concurrency_per_server = max(1, _env_int("LOGIN_CONCURRENCY_PER_SERVER", 1))
 
-        self.parking_enabled = _env_bool("PARKING_ENABLED", _env_bool("PARKING_ACCOUNT_ENABLED", True))
-        self.parking_on_soft_detach = _env_bool("PARKING_ON_SOFT_DETACH", True)
-        self.parking_login = _env_int("PARKING_LOGIN", 0)
-        self.parking_password = _env("PARKING_PASSWORD")
-        self.parking_server = _env("PARKING_SERVER") or self.mt5_warm_server
-        self.parking_is_sticky_owner = False
-        self.parking_allow_trading = _env_bool("PARKING_ALLOW_TRADING", False)
-        self.parking_disable_algo = _env_bool("PARKING_DISABLE_ALGO", not self.parking_allow_trading)
-        self.parking_verify_timeout_sec = max(5.0, _env_float("PARKING_VERIFY_TIMEOUT_SEC", 20.0))
-
-        # No-parking / cold-idle migration (rollback: unset env vars)
-        self.no_parking_mode = _env_bool("NO_PARKING_MODE", False)
+        self.idle_template_mode = True
         self.disable_warm_standby = _env_bool("DISABLE_WARM_STANDBY", False)
         self.kill_terminal_on_stop = _env_bool("KILL_TERMINAL_ON_STOP", False)
         self.kill_terminal_on_detach = _env_bool("KILL_TERMINAL_ON_DETACH", False)

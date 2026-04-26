@@ -602,6 +602,10 @@ def _bot_catalog_summary(source: dict[str, Any], expected_bot: str) -> dict[str,
     available_bots = list(source.get("available_bots") or [])
     available_names = list(source.get("available_bot_names") or [])
     if isinstance(catalog, dict):
+        for value in list(catalog.get("bot_codes") or []):
+            code = _string(value)
+            if code and code not in available_bots:
+                available_bots.append(code)
         for item in list(catalog.get("bots") or []):
             if not isinstance(item, dict):
                 continue

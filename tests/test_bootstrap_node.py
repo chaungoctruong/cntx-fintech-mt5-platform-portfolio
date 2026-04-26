@@ -120,6 +120,38 @@ class BootstrapNodeTests(unittest.TestCase):
         self.assertEqual(headers["X-Backend-Api-Key"], "backend-secret")
         self.assertEqual(headers["Authorization"], "Bearer backend-secret")
 
+    def test_bot_catalog_summary_accepts_linux_readiness_bot_codes(self) -> None:
+        summary = bootstrap_node._bot_catalog_summary(
+            {
+                "bot_catalog": {
+                    "expected_bot": "XAU-60",
+                    "available": True,
+                    "bot_codes": ["XAU-60"],
+                }
+            },
+            "XAU-60",
+        )
+
+        self.assertTrue(summary["available"])
+        self.assertTrue(summary["expected_bot_available"])
+        self.assertEqual(summary["count"], 1)
+
+    def test_bot_catalog_summary_does_not_treat_expected_bot_as_available(self) -> None:
+        summary = bootstrap_node._bot_catalog_summary(
+            {
+                "bot_catalog": {
+                    "expected_bot": "XAU-60",
+                    "available": False,
+                    "bot_codes": [],
+                }
+            },
+            "XAU-60",
+        )
+
+        self.assertTrue(summary["available"])
+        self.assertFalse(summary["expected_bot_available"])
+        self.assertEqual(summary["count"], 0)
+
     def test_write_artifact_scrubs_backend_redis_and_mt5_secrets(self) -> None:
         with TemporaryDirectory() as tmpdir:
             path, scrubbed = bootstrap_node.write_artifact(

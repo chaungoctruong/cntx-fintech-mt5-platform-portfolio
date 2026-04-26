@@ -17,7 +17,14 @@ from runner.control_plane.client import LinuxBackendClient, hydrate_start_comman
 from runner.control_plane.idempotency import FileBackedIdempotencyStore
 from runner.control_plane.registration import RunnerRegistrationAgent, build_runner_registration_payload
 from runner.control_plane.service import BackendIntegratedEventPublisher, RunnerControlPlaneService
-from runner.control_plane.verification import AccountVerifier, _verification_mt5_init_lock, _verification_mt5_init_lock_path
+from runner.control_plane.verification import (
+    AccountVerifier,
+    _classify_terminal_login_log,
+    _read_terminal_log_since,
+    _wait_for_terminal_login_log,
+    _verification_mt5_init_lock,
+    _verification_mt5_init_lock_path,
+)
 from runner.models.slot_contract import slot_storage_id
 from runner.models.slot_runtime import SlotRuntimeRecord, SlotState
 from runner.schemas.commands import CommandType
@@ -579,7 +586,9 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertEqual(hydrated.broker_metadata["binding_state"], "active")
 
     def test_start_bot_hydrates_package_and_updates_delivery(self) -> None:
-        with runner_test_env(extra_env={"NODE_ID": "runner-win-01"}) as (env, root):
+        with runner_test_env(
+            extra_env={"NODE_ID": "runner-win-01", "RUNNER_VERIFICATION_LOG_FAST_PATH_ENABLED": "0"}
+        ) as (env, root):
             result = SimpleNamespace(
                 record=SlotRuntimeRecord(
                     slot_id="slot-01",
@@ -600,7 +609,9 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertEqual([status for _, status, _ in backend.deliveries], ["dispatched", "acknowledged"])
 
     def test_duplicate_command_id_does_not_reexecute(self) -> None:
-        with runner_test_env(extra_env={"NODE_ID": "runner-win-01"}) as (env, root):
+        with runner_test_env(
+            extra_env={"NODE_ID": "runner-win-01", "RUNNER_VERIFICATION_LOG_FAST_PATH_ENABLED": "0"}
+        ) as (env, root):
             backend = FakeBackendClient(package_payload=linux_package_response())
             manager = FakeManager(
                 result=SimpleNamespace(
@@ -647,7 +658,9 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertEqual(duplicate.payload["runner_state"], "ACTIVE")
 
     def test_command_can_be_resolved_from_backend_by_command_id(self) -> None:
-        with runner_test_env(extra_env={"NODE_ID": "runner-win-01"}) as (env, root):
+        with runner_test_env(
+            extra_env={"NODE_ID": "runner-win-01", "RUNNER_VERIFICATION_LOG_FAST_PATH_ENABLED": "0"}
+        ) as (env, root):
             backend = FakeBackendClient(command_payload=linux_command_row(), package_payload=linux_package_response())
             manager = FakeManager(
                 result=SimpleNamespace(
@@ -1692,6 +1705,71 @@ class VerificationBootstrapTests(unittest.TestCase):
         info._asdict = lambda data=dict(kwargs): dict(data)
         return info
 
+    def test_terminal_log_classifier_detects_authorized_login(self) -> None:
+        status, line = _classify_terminal_login_log(
+            "OE\t0\t17:07:47.277\tNetwork\t'463298561': authorized on Exness-MT5Trial17 through Access Point 1\n",
+            login="463298561",
+            server="Exness-MT5Trial17",
+        )
+
+        self.assertEqual(status, "authorized")
+        self.assertIn("authorized on Exness-MT5Trial17", line)
+
+    def test_terminal_log_classifier_detects_auth_failure(self) -> None:
+        status, _line = _classify_terminal_login_log(
+            "AB\t0\t17:07:47.277\tNetwork\t'463298561': authorization failed\n",
+            login="463298561",
+            server="Exness-MT5Trial17",
+        )
+
+        self.assertEqual(status, "auth_failed")
+
+    def test_terminal_log_classifier_ignores_old_other_login(self) -> None:
+        status, _line = _classify_terminal_login_log(
+            "OE\t0\t17:07:47.277\tNetwork\t'415572012': authorized on Exness-MT5Trial14 through Access Point 1\n",
+            login="463298561",
+            server="Exness-MT5Trial17",
+        )
+
+        self.assertEqual(status, "")
+
+    def test_terminal_log_wait_rereads_at_deadline(self) -> None:
+        with patch(
+            "runner.control_plane.verification._read_terminal_log_since",
+            return_value="OE\t0\t18:15:34.414\tNetwork\t'433511326': authorized on Exness-MT5Trial7 through Access Point #1\n",
+        ) as read_mock, patch(
+            "runner.control_plane.verification.time.monotonic",
+            side_effect=[0.0, 1.0, 1.0],
+        ):
+            status, line, elapsed_ms = _wait_for_terminal_login_log(
+                slot_dir="slot_01",
+                login="433511326",
+                server="Exness-MT5Trial7",
+                offset=100,
+                timeout_sec=0.5,
+            )
+
+        self.assertEqual(status, "authorized")
+        self.assertIn("authorized on Exness-MT5Trial7", line)
+        self.assertEqual(elapsed_ms, 1000)
+        read_mock.assert_called_once()
+
+    def test_terminal_log_read_resets_offset_when_log_was_recreated(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir)
+            log_dir = slot_dir / "logs"
+            log_dir.mkdir(parents=True)
+            stamp = time.strftime("%Y%m%d", time.localtime())
+            log_path = log_dir / f"{stamp}.log"
+            log_path.write_text(
+                "RQ\t0\t19:08:49.053\tNetwork\t'433511326': authorized on Exness-MT5Trial7 through Access Point #1\n",
+                encoding="utf-16le",
+            )
+
+            text = _read_terminal_log_since(slot_dir, offset=999999)
+
+        self.assertIn("'433511326': authorized on Exness-MT5Trial7", text)
+
     def test_mt5_init_lock_clears_dead_owner_without_waiting_for_stale_age(self) -> None:
         with runner_test_env(extra_env={"NODE_ID": "runner-win-01"}) as (env, _root):
             lock_path = _verification_mt5_init_lock_path(env)
@@ -1709,7 +1787,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             self.assertFalse(lock_path.exists())
 
     def test_account_verifier_waits_for_broker_and_tracks_phase(self) -> None:
-        with runner_test_env(extra_env={"NODE_ID": "runner-win-01"}) as (env, root):
+        with runner_test_env(
+            extra_env={"NODE_ID": "runner-win-01", "RUNNER_VERIFICATION_LOG_FAST_PATH_ENABLED": "0"}
+        ) as (env, root):
             verifier = AccountVerifier(
                 env,
                 execution_adapter=SimpleNamespace(resolve_terminal_path=lambda slot_id: "C:/mock/slot-01/terminal64.exe"),
@@ -1760,11 +1840,14 @@ class VerificationBootstrapTests(unittest.TestCase):
             self.assertTrue(init_mock.call_args.kwargs["spawn_terminal"])
             self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
             self.assertFalse(init_mock.call_args.kwargs["cleanup_on_ipc_retry"])
-            self.assertEqual(init_mock.call_args.kwargs["login"], "50123456")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
+            self.assertIsNone(init_mock.call_args.kwargs["login"])
+            self.assertEqual(init_mock.call_args.kwargs["password"], "")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "")
 
     def test_account_verifier_surfaces_mt5_init_reason(self) -> None:
-        with runner_test_env(extra_env={"NODE_ID": "runner-win-01"}) as (env, root):
+        with runner_test_env(
+            extra_env={"NODE_ID": "runner-win-01", "RUNNER_VERIFICATION_LOG_FAST_PATH_ENABLED": "0"}
+        ) as (env, root):
             verifier = AccountVerifier(
                 env,
                 execution_adapter=SimpleNamespace(resolve_terminal_path=lambda slot_id: "C:/mock/slot-02/terminal64.exe"),
@@ -1803,6 +1886,40 @@ class VerificationBootstrapTests(unittest.TestCase):
             )
             self.assertTrue(init_mock.call_args.kwargs["spawn_terminal"])
 
+    def test_account_verifier_log_fast_path_timeout_does_not_fall_back_to_mt5_initialize(self) -> None:
+        with runner_test_env(extra_env={"NODE_ID": "runner-win-01", "RUNNER_VERIFICATION_SUBPROCESS_ENABLED": "0"}) as (env, _root):
+            verifier = AccountVerifier(
+                env,
+                execution_adapter=SimpleNamespace(resolve_terminal_path=lambda slot_id: "C:/mock/slot-02/terminal64.exe"),
+                slot_manager=None,
+            )
+            bundle = {
+                "account_id": 102,
+                "broker": "exness",
+                "server": "Exness-MT5Real8",
+                "login": "50123457",
+                "password": "DummyPass!2026",
+                "sticky_binding": {"runner_id": "runner-win-01", "slot_id": "slot-02"},
+            }
+            dummy_mt5 = SimpleNamespace(shutdown=lambda: None, last_error=lambda: (-10005, "IPC timeout"))
+            with (
+                patch("runner.control_plane.verification._verification_mt5_init_lock", return_value=nullcontext("lock-path")),
+                patch.object(verifier, "_cleanup_slot_runtime"),
+                patch("runner.control_plane.verification.prepare_files"),
+                patch("runner.control_plane.verification.sanitize_slot_for_verification"),
+                patch("runner.control_plane.verification.write_common_login_ini"),
+                patch("runner.control_plane.verification._spawn_mt5_subprocess", return_value=True),
+                patch("runner.control_plane.verification._wait_for_terminal_login_log", return_value=("", "", 8000)),
+                patch("runner.control_plane.verification._safe_mt5_init_with_retry") as init_mock,
+                patch("runner.control_plane.verification.mt5", dummy_mt5),
+            ):
+                result = verifier.verify(bundle)
+
+            self.assertFalse(result["verified"])
+            self.assertEqual(result["phase"], "terminal_log_verification_timeout")
+            self.assertEqual(result["reason"], "terminal_log_verification_timeout")
+            init_mock.assert_not_called()
+
     def test_account_verifier_subprocess_timeout_does_not_cleanup_slot_runtime(self) -> None:
         with runner_test_env(
             extra_env={
@@ -1834,11 +1951,11 @@ class VerificationBootstrapTests(unittest.TestCase):
                 result = verifier.verify(bundle)
 
             cleanup_mock.assert_not_called()
-            self.assertEqual(run_mock.call_args.kwargs["timeout"], 5.0)
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 26.0)
             self.assertFalse(result["verified"])
             self.assertEqual(result["slot_id"], "slot-02")
             self.assertEqual(result["phase"], "verification_subprocess_timeout")
-            self.assertEqual(result["subprocess_timeout_sec"], 5.0)
+            self.assertEqual(result["subprocess_timeout_sec"], 26.0)
 
     def test_account_verifier_subprocess_default_timeout_is_fail_fast(self) -> None:
         with runner_test_env(
@@ -1867,10 +1984,10 @@ class VerificationBootstrapTests(unittest.TestCase):
                 result = verifier.verify(bundle)
 
             self.assertEqual(env.verification_warm_attach_timeout_sec, 3.0)
-            self.assertEqual(run_mock.call_args.kwargs["timeout"], 5.0)
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 26.0)
             self.assertFalse(result["verified"])
             self.assertEqual(result["phase"], "verification_subprocess_timeout")
-            self.assertEqual(result["subprocess_timeout_sec"], 5.0)
+            self.assertEqual(result["subprocess_timeout_sec"], 26.0)
 
     def test_account_verifier_subprocess_timeout_cap_overrides_stale_long_env(self) -> None:
         with runner_test_env(
@@ -1899,10 +2016,10 @@ class VerificationBootstrapTests(unittest.TestCase):
             ) as run_mock:
                 result = verifier.verify(bundle)
 
-            self.assertEqual(env.verification_subprocess_timeout_sec, 5.0)
-            self.assertEqual(run_mock.call_args.kwargs["timeout"], 5.0)
+            self.assertEqual(env.verification_subprocess_timeout_sec, 25.0)
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 25.0)
             self.assertFalse(result["verified"])
-            self.assertEqual(result["subprocess_timeout_sec"], 5.0)
+            self.assertEqual(result["subprocess_timeout_sec"], 25.0)
 
     def test_account_verifier_subprocess_timeout_covers_warm_attach_window(self) -> None:
         with runner_test_env(
@@ -1932,10 +2049,10 @@ class VerificationBootstrapTests(unittest.TestCase):
                 result = verifier.verify(bundle)
 
             self.assertEqual(env.verification_warm_attach_timeout_sec, 8.0)
-            self.assertEqual(env.verification_subprocess_timeout_sec, 10.0)
-            self.assertEqual(run_mock.call_args.kwargs["timeout"], 10.0)
+            self.assertEqual(env.verification_subprocess_timeout_sec, 26.0)
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 26.0)
             self.assertFalse(result["verified"])
-            self.assertEqual(result["subprocess_timeout_sec"], 10.0)
+            self.assertEqual(result["subprocess_timeout_sec"], 26.0)
 
     def test_account_verifier_subprocess_timeout_clears_dead_mt5_init_lock(self) -> None:
         with runner_test_env(
@@ -2045,8 +2162,111 @@ class VerificationBootstrapTests(unittest.TestCase):
 
             self.assertTrue(path.replace("\\", "/").endswith("D:/portable/mt5-slots/slot_04/terminal64.exe"))
 
-    def test_account_verifier_prefers_direct_warm_attach_before_cold_boot(self) -> None:
-        with runner_test_env(extra_env={"NODE_ID": "runner-win-01"}) as (env, root):
+    def test_account_verifier_uses_warm_attach_when_log_fast_path_disabled(self) -> None:
+        with runner_test_env(
+            extra_env={"NODE_ID": "runner-win-01", "RUNNER_VERIFICATION_LOG_FAST_PATH_ENABLED": "0"}
+        ) as (env, root):
+            verifier = AccountVerifier(
+                env,
+                execution_adapter=SimpleNamespace(resolve_terminal_path=lambda slot_id: "C:/mock/slot-03/terminal64.exe"),
+                slot_manager=None,
+            )
+            bundle = {
+                "account_id": 103,
+                "broker": "exness",
+                "server": "Exness-MT5Real8",
+                "login": "50123458",
+                "password": "DummyPass!2026",
+                "sticky_binding": {"runner_id": "runner-win-01", "slot_id": "slot-03"},
+            }
+            dummy_mt5 = SimpleNamespace(
+                account_info=lambda: self._info(login=50123458, server="Exness-MT5Real8"),
+                terminal_info=lambda: self._info(connected=True, build=4150),
+                shutdown=lambda: None,
+                last_error=lambda: (-10001, "IPC send failed"),
+            )
+            with (
+                patch("runner.control_plane.verification._verification_mt5_init_lock", return_value=nullcontext("lock-path")),
+                patch("runner.control_plane.verification._terminal_running", return_value=True),
+                patch("runner.control_plane.verification.prepare_files") as prepare_mock,
+                patch("runner.control_plane.verification.sanitize_slot_for_verification") as sanitize_mock,
+                patch("runner.control_plane.verification.write_common_login_ini") as common_mock,
+                patch("runner.control_plane.verification._safe_mt5_init_with_retry", return_value=True) as init_mock,
+                patch("runner.control_plane.verification.mt5_login_with_timeout", return_value=(True, "")),
+                patch("runner.control_plane.verification.verify_login_session", return_value=(True, "ok")),
+                patch("runner.control_plane.verification._wait_for_broker_connection", return_value=True),
+                patch("runner.control_plane.verification.mt5", dummy_mt5),
+            ):
+                result = verifier.verify(bundle)
+
+            self.assertTrue(result["verified"])
+            prepare_mock.assert_not_called()
+            sanitize_mock.assert_not_called()
+            common_mock.assert_not_called()
+            self.assertFalse(init_mock.call_args.kwargs["spawn_terminal"])
+            self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
+            self.assertIsNone(init_mock.call_args.kwargs["login"])
+            self.assertEqual(init_mock.call_args.kwargs["password"], "")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+
+    def test_account_verifier_can_disable_direct_warm_attach_before_cold_boot(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "NODE_ID": "runner-win-01",
+                "RUNNER_VERIFICATION_WARM_ATTACH_ENABLED": "0",
+                "RUNNER_VERIFICATION_LOG_FAST_PATH_ENABLED": "0",
+            }
+        ) as (env, root):
+            verifier = AccountVerifier(
+                env,
+                execution_adapter=SimpleNamespace(resolve_terminal_path=lambda slot_id: "C:/mock/slot-03/terminal64.exe"),
+                slot_manager=None,
+            )
+            bundle = {
+                "account_id": 103,
+                "broker": "exness",
+                "server": "Exness-MT5Real8",
+                "login": "50123458",
+                "password": "DummyPass!2026",
+                "sticky_binding": {"runner_id": "runner-win-01", "slot_id": "slot-03"},
+            }
+            dummy_mt5 = SimpleNamespace(
+                account_info=lambda: self._info(login=50123458, server="Exness-MT5Real8"),
+                terminal_info=lambda: self._info(connected=True, build=4150),
+                shutdown=lambda: None,
+                last_error=lambda: (-10001, "IPC send failed"),
+            )
+            with (
+                patch("runner.control_plane.verification._verification_mt5_init_lock", return_value=nullcontext("lock-path")),
+                patch("runner.control_plane.verification._terminal_running", return_value=True),
+                patch("runner.control_plane.verification.prepare_files") as prepare_mock,
+                patch("runner.control_plane.verification.sanitize_slot_for_verification") as sanitize_mock,
+                patch("runner.control_plane.verification.write_common_login_ini") as common_mock,
+                patch("runner.control_plane.verification._safe_mt5_init_with_retry", return_value=True) as init_mock,
+                patch("runner.control_plane.verification.mt5_login_with_timeout", return_value=(True, "")),
+                patch("runner.control_plane.verification.verify_login_session", return_value=(True, "ok")),
+                patch("runner.control_plane.verification._wait_for_broker_connection", return_value=True),
+                patch("runner.control_plane.verification.mt5", dummy_mt5),
+            ):
+                result = verifier.verify(bundle)
+
+            self.assertTrue(result["verified"])
+            prepare_mock.assert_called_once()
+            sanitize_mock.assert_called_once()
+            common_mock.assert_called_once()
+            self.assertTrue(init_mock.call_args.kwargs["spawn_terminal"])
+            self.assertIsNone(init_mock.call_args.kwargs["login"])
+            self.assertEqual(init_mock.call_args.kwargs["password"], "")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+
+    def test_account_verifier_can_opt_into_warm_attach_before_cold_boot(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "NODE_ID": "runner-win-01",
+                "RUNNER_VERIFICATION_WARM_ATTACH_ENABLED": "1",
+                "RUNNER_VERIFICATION_LOG_FAST_PATH_ENABLED": "0",
+            }
+        ) as (env, root):
             verifier = AccountVerifier(
                 env,
                 execution_adapter=SimpleNamespace(resolve_terminal_path=lambda slot_id: "C:/mock/slot-03/terminal64.exe"),
@@ -2084,9 +2304,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             sanitize_mock.assert_not_called()
             self.assertFalse(init_mock.call_args.kwargs["spawn_terminal"])
             self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
-            self.assertEqual(init_mock.call_args.kwargs["login"], "50123458")
-            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
+            self.assertIsNone(init_mock.call_args.kwargs["login"])
+            self.assertEqual(init_mock.call_args.kwargs["password"], "")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "")
 
 
 if __name__ == "__main__":

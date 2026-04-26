@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -28,11 +29,14 @@ from runner.app.shared.mt5_bootstrap_contract import (
     kill_existing_terminal,
     login_with_timeout as mt5_login_with_timeout,
     prepare_files,
+    prepare_terminal_log_verification_slot,
     sanitize_slot_for_verification,
     sanitize_slot_for_warm_prewarm,
+    spawn_mt5_subprocess as _spawn_mt5_subprocess,
     terminal_running as _terminal_running,
     verify_login_session,
     wait_for_broker_connection as _wait_for_broker_connection,
+    write_common_login_ini,
 )
 from runner.models.slot_contract import slot_contract_id, slot_storage_id
 
@@ -82,6 +86,145 @@ def _clear_dead_verification_init_lock(env: RunnerEnv) -> bool:
         return True
     except OSError:
         return False
+
+
+def _decode_terminal_log(raw: bytes) -> str:
+    if not raw:
+        return ""
+    for encoding in ("utf-16le", "utf-8-sig", "utf-8"):
+        try:
+            text = raw.decode(encoding, errors="ignore")
+        except Exception:
+            continue
+        if text and text.count("\x00") < max(1, len(text) // 10):
+            return text.replace("\x00", "")
+    return raw.decode(errors="ignore").replace("\x00", "")
+
+
+def _terminal_log_path(slot_dir: str | Path, *, now: float | None = None) -> Path:
+    stamp = time.strftime("%Y%m%d", time.localtime(now or time.time()))
+    return Path(slot_dir).resolve() / "logs" / f"{stamp}.log"
+
+
+def _terminal_log_offset(slot_dir: str | Path) -> int:
+    path = _terminal_log_path(slot_dir)
+    try:
+        return int(path.stat().st_size)
+    except OSError:
+        return 0
+
+
+def _read_terminal_log_bytes(path: Path, offset: int) -> bytes:
+    if os.name != "nt":
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            return fh.read()
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    generic_read = 0x80000000
+    file_share_read = 0x00000001
+    file_share_write = 0x00000002
+    file_share_delete = 0x00000004
+    open_existing = 3
+    file_attribute_normal = 0x00000080
+    invalid_handle_value = ctypes.c_void_p(-1).value
+
+    handle = kernel32.CreateFileW(
+        str(path),
+        generic_read,
+        file_share_read | file_share_write | file_share_delete,
+        None,
+        open_existing,
+        file_attribute_normal,
+        None,
+    )
+    if handle == invalid_handle_value:
+        raise OSError(ctypes.get_last_error(), f"CreateFileW failed for {path}")
+    try:
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY)
+    except Exception:
+        kernel32.CloseHandle(handle)
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        fh.seek(offset)
+        return fh.read()
+
+
+def _read_terminal_log_since(slot_dir: str | Path, offset: int) -> str:
+    path = _terminal_log_path(slot_dir)
+    try:
+        safe_offset = max(0, int(offset))
+        try:
+            size = int(path.stat().st_size)
+        except OSError:
+            size = 0
+        if safe_offset > size:
+            # MT5 can recreate/truncate the daily log during verification slot
+            # cleanup. An offset from the previous file would skip fresh login
+            # lines in the new smaller file, so fall back to reading from start.
+            safe_offset = 0
+        return _decode_terminal_log(_read_terminal_log_bytes(path, safe_offset))
+    except OSError:
+        return ""
+
+
+def _classify_terminal_login_log(text: str, *, login: str, server: str) -> tuple[str, str]:
+    expected_login = re.escape(str(login or "").strip())
+    expected_server = re.escape(str(server or "").strip())
+    if not expected_login:
+        return "", ""
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        lowered = line.lower()
+        if not re.search(rf"'{expected_login}'", line):
+            continue
+        if "authorized on" in lowered and (not expected_server or re.search(expected_server, line, re.IGNORECASE)):
+            return "authorized", line
+        if any(token in lowered for token in ("authorization failed", "invalid account", "connect failed", "login failed")):
+            return "auth_failed", line
+    return "", ""
+
+
+def _wait_for_terminal_login_log(
+    *,
+    slot_dir: str | Path,
+    login: str,
+    server: str,
+    offset: int,
+    timeout_sec: float,
+    poll_sec: float = 0.2,
+) -> tuple[str, str, int]:
+    started = time.monotonic()
+    deadline = started + max(0.5, float(timeout_sec))
+    last_text = ""
+    while time.monotonic() < deadline:
+        last_text = _read_terminal_log_since(slot_dir, offset)
+        status, line = _classify_terminal_login_log(last_text, login=login, server=server)
+        if status:
+            return status, line, int((time.monotonic() - started) * 1000)
+        time.sleep(max(0.05, float(poll_sec)))
+    # MT5 can flush terminal logs right at the edge of the wait window. Read
+    # once more at the deadline instead of classifying a stale previous poll.
+    final_text = _read_terminal_log_since(slot_dir, offset) or last_text
+    status, line = _classify_terminal_login_log(final_text, login=login, server=server)
+    return status, line, int((time.monotonic() - started) * 1000)
 
 
 @contextmanager
@@ -234,6 +377,18 @@ class AccountVerifier:
         if raw:
             return raw in {"1", "true", "yes", "on"}
         return bool(getattr(self._env, "verification_subprocess_enabled", True))
+
+    def _warm_attach_enabled(self) -> bool:
+        raw = str(os.getenv("RUNNER_VERIFICATION_WARM_ATTACH_ENABLED") or "").strip().lower()
+        if raw:
+            return raw in {"1", "true", "yes", "on"}
+        return bool(getattr(self._env, "verification_warm_attach_enabled", True))
+
+    def _log_fast_path_enabled(self) -> bool:
+        raw = str(os.getenv("RUNNER_VERIFICATION_LOG_FAST_PATH_ENABLED") or "").strip().lower()
+        if raw:
+            return raw in {"1", "true", "yes", "on"}
+        return True
 
     def _verification_work_dir(self) -> Path:
         root = (self._env.storage_dir / "verification_subprocess").resolve()
@@ -506,22 +661,28 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
             try:
                 with _verification_mt5_init_lock(self._env, timeout_sec=lock_timeout_sec) as lock_path:
                     self._set_phase(payload, "mt5_init_lock_acquired", mt5_init_lock_path=lock_path)
-                    warm_attach = _terminal_running(terminal_path)
+                    terminal_was_running = _terminal_running(terminal_path)
+                    log_fast_path = self._log_fast_path_enabled() and bool(login and password and server)
+                    warm_attach = terminal_was_running and self._warm_attach_enabled() and not log_fast_path
                     initialized = False
                     warm_attach_timeout_sec = min(
                         init_timeout_sec,
                         max(1.0, float(getattr(self._env, "verification_warm_attach_timeout_sec", 5.0) or 5.0)),
                     )
+                    if terminal_was_running and log_fast_path:
+                        self._set_phase(payload, "warm_attach_skipped_for_terminal_log_fast_path", terminal_running=True)
+                    elif terminal_was_running and not warm_attach:
+                        self._set_phase(payload, "warm_attach_skipped", terminal_running=True)
                     if warm_attach and login and password and server:
                         self._set_phase(
                             payload,
                             "mt5_initialize",
                             config_path=config_path,
-                            mt5_init_mode="warm_attach_direct_credentials",
+                            mt5_init_mode="warm_attach_path_only_then_login",
                         )
                         with self._trace_step(
                             payload,
-                            "mt5_initialize_warm_attach_direct_credentials",
+                            "mt5_initialize_warm_attach_path_only",
                             terminal_running=True,
                             timeout_sec=warm_attach_timeout_sec,
                         ):
@@ -535,17 +696,13 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                                 max_retries=0,
                                 kill_terminal_on_retry=False,
                                 spawn_terminal=False,
-                                login=login,
-                                password=password,
-                                server=server,
+                                login=None,
+                                password="",
+                                server="",
                             )
                         if not initialized:
                             direct_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
-                            if "authorization failed" in direct_error.lower():
-                                payload["reason"] = "login_returned_false"
-                                self._set_phase(payload, "mt5_login_failed", mt5_last_error=direct_error)
-                                return payload
-                            self._set_phase(payload, "warm_attach_direct_credentials_failed", mt5_last_error=direct_error)
+                            self._set_phase(payload, "warm_attach_path_only_failed", mt5_last_error=direct_error)
                     elif warm_attach:
                         self._set_phase(payload, "mt5_initialize", config_path=config_path, mt5_init_mode="warm_attach")
                         with self._trace_step(
@@ -578,33 +735,129 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                             payload["reason"] = template_error
                             self._set_phase(payload, "terminal_template_invalid", terminal_template_error=template_error)
                             return payload
-                        self._set_phase(payload, "slot_cleanup_start")
-                        with self._trace_step(payload, "slot_cleanup_runtime"):
-                            self._cleanup_slot_runtime(slot_id=slot_id, terminal_path=terminal_path)
-                        init_timeout_value = remaining(configured_init_timeout_sec, phase="verification_hard_timeout_before_spawn")
-                        if init_timeout_value is None:
-                            return payload
-                        init_timeout_sec = init_timeout_value
-                        self._set_phase(payload, "slot_cleanup_end")
-                        self._set_phase(payload, "prepare_files")
-                        with self._trace_step(payload, "prepare_files"):
-                            prepare_files(
-                                slot_dir=slot_dir,
-                                login=int(login),
-                                password=password,
-                                server=server,
-                                templates_root=self._env.templates_root,
-                                runtime_log=log,
-                                profile_id=profile_id,
-                                slot_id=storage_slot_id,
+                        if log_fast_path:
+                            self._set_phase(payload, "slot_cleanup_start", cleanup_mode="terminal_log_fast_path")
+                            with self._trace_step(payload, "slot_cleanup_runtime_fast"):
+                                try:
+                                    kill_existing_terminal(slot_dir)
+                                except Exception:
+                                    pass
+                                try:
+                                    clear_slot_execution_artifacts(self._env, slot_id)
+                                except Exception:
+                                    pass
+                            init_timeout_value = remaining(configured_init_timeout_sec, phase="verification_hard_timeout_before_spawn")
+                            if init_timeout_value is None:
+                                return payload
+                            init_timeout_sec = init_timeout_value
+                            self._set_phase(payload, "slot_cleanup_end", cleanup_mode="terminal_log_fast_path")
+                            self._set_phase(payload, "prepare_terminal_log_fast_path")
+                            with self._trace_step(payload, "prepare_terminal_log_fast_path"):
+                                prepare_terminal_log_verification_slot(
+                                    terminal_path,
+                                    login=login,
+                                    password=password,
+                                    server=server,
+                                    templates_root=self._env.templates_root,
+                                )
+                        else:
+                            self._set_phase(payload, "slot_cleanup_start")
+                            with self._trace_step(payload, "slot_cleanup_runtime"):
+                                self._cleanup_slot_runtime(slot_id=slot_id, terminal_path=terminal_path)
+                            init_timeout_value = remaining(configured_init_timeout_sec, phase="verification_hard_timeout_before_spawn")
+                            if init_timeout_value is None:
+                                return payload
+                            init_timeout_sec = init_timeout_value
+                            self._set_phase(payload, "slot_cleanup_end")
+                            self._set_phase(payload, "prepare_files")
+                            with self._trace_step(payload, "prepare_files"):
+                                prepare_files(
+                                    slot_dir=slot_dir,
+                                    login=int(login),
+                                    password=password,
+                                    server=server,
+                                    templates_root=self._env.templates_root,
+                                    runtime_log=log,
+                                    profile_id=profile_id,
+                                    slot_id=storage_slot_id,
+                                )
+                            self._set_phase(payload, "sanitize_verification_slot")
+                            with self._trace_step(payload, "sanitize_verification_slot"):
+                                sanitize_slot_for_verification(
+                                    terminal_path,
+                                    server=server,
+                                    templates_root=self._env.templates_root,
+                                )
+                                write_common_login_ini(
+                                    terminal_path,
+                                    login=login,
+                                    password=password,
+                                    server=server,
+                                    autoconnect=True,
+                                    experts_enabled=False,
+                                )
+                        if self._log_fast_path_enabled() and login and password and server:
+                            log_timeout_value = remaining(
+                                min(
+                                    max(1.0, float(getattr(self._env, "verification_terminal_log_timeout_sec", 20.0) or 20.0)),
+                                    init_timeout_sec,
+                                ),
+                                min_required_sec=1.0,
+                                phase="verification_hard_timeout_before_terminal_log_wait",
                             )
-                        self._set_phase(payload, "sanitize_verification_slot")
-                        with self._trace_step(payload, "sanitize_verification_slot"):
-                            sanitize_slot_for_verification(
+                            if log_timeout_value is None:
+                                return payload
+                            log_offset = _terminal_log_offset(slot_dir)
+                            self._set_phase(
+                                payload,
+                                "terminal_log_fast_path_spawn",
+                                config_path=config_path,
+                                terminal_log_offset=log_offset,
+                                terminal_log_timeout_sec=log_timeout_value,
+                            )
+                            spawned = _spawn_mt5_subprocess(
                                 terminal_path,
-                                server=server,
-                                templates_root=self._env.templates_root,
+                                slot_dir,
+                                config_path,
+                                log,
+                                login=None,
+                                password="",
+                                server="",
                             )
+                            if spawned:
+                                self._set_phase(payload, "terminal_log_fast_path_wait")
+                                status, line, elapsed_ms = _wait_for_terminal_login_log(
+                                    slot_dir=slot_dir,
+                                    login=login,
+                                    server=server,
+                                    offset=log_offset,
+                                    timeout_sec=log_timeout_value,
+                                )
+                                payload["terminal_log_elapsed_ms"] = elapsed_ms
+                                if status == "authorized":
+                                    payload["verified"] = True
+                                    payload["reason"] = "ok"
+                                    payload["verification_method"] = "terminal_log"
+                                    self._set_phase(payload, "verified", terminal_log_line=line)
+                                    return payload
+                                if status == "auth_failed":
+                                    payload["reason"] = "login_returned_false"
+                                    payload["verification_method"] = "terminal_log"
+                                    self._set_phase(payload, "mt5_login_failed", terminal_log_line=line)
+                                    return payload
+                                payload["reason"] = "terminal_log_verification_timeout"
+                                payload["verification_method"] = "terminal_log"
+                                self._set_phase(
+                                    payload,
+                                    "terminal_log_verification_timeout",
+                                    terminal_log_elapsed_ms=elapsed_ms,
+                                )
+                                return payload
+                            else:
+                                payload["reason"] = "terminal_log_fast_path_spawn_failed"
+                                payload["verification_method"] = "terminal_log"
+                                self._set_phase(payload, "terminal_log_fast_path_spawn_failed")
+                                return payload
                         self._set_phase(payload, "mt5_initialize", config_path=config_path, mt5_init_mode="spawn_then_login")
                         with self._trace_step(payload, "mt5_initialize_spawn_then_login", terminal_running=_terminal_running(terminal_path)):
                             initialized = _safe_mt5_init_with_retry(
@@ -618,9 +871,9 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                                 kill_terminal_on_retry=False,
                                 cleanup_on_ipc_retry=False,
                                 spawn_terminal=True,
-                                login=login,
-                                password=password,
-                                server=server,
+                                login=None,
+                                password="",
+                                server="",
                             )
                     if not initialized:
                         last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
