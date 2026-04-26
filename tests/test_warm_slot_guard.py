@@ -15,12 +15,15 @@ from runner.app.interactive_verification_handoff import (
 from runner.app.warm_slot_guard import (
     _effective_repair_batch,
     _missing_repair_candidates,
+    _mark_running_recovered_slots,
     _process_verification_requests,
     _requested_repair_candidates,
     _run_repair,
     _sleep_between_guard_cycles,
     _slot_is_idle_warm_candidate,
 )
+from runner.models.slot_runtime import SlotRuntimeRecord, SlotState
+from runner.slot_manager.state_store import SlotStateStore
 from tests.test_support import runner_test_env
 
 
@@ -223,6 +226,49 @@ class WarmSlotGuardTests(unittest.TestCase):
         self.assertEqual(exit_code, 124)
         proc.terminate.assert_called_once()
         proc.kill.assert_called_once()
+
+    def test_running_recovered_slot_promotes_stale_degraded_state(self) -> None:
+        with runner_test_env(max_slots=10) as (env, _root):
+            store = SlotStateStore(env.storage_dir / "slot_registry", env.node_id, "normal")
+            store.save(
+                SlotRuntimeRecord(
+                    slot_id="slot_01",
+                    runner_id=env.node_id,
+                    runner_profile="normal",
+                    state=SlotState.DEGRADED,
+                    last_reason="verification_subprocess_timeout",
+                    last_error="verification_recovery_requested",
+                    metadata={
+                        "warm_guard_recovery_status": "RECOVERING",
+                        "warm_guard_missing_pid": 100,
+                    },
+                )
+            )
+
+            recovered = _mark_running_recovered_slots(
+                env,
+                [
+                    {
+                        "slot_id": "slot_01",
+                        "running": True,
+                        "pid": 200,
+                        "active_job": False,
+                        "has_binding": False,
+                        "mode": "warm",
+                        "slot_state": "DEGRADED",
+                    }
+                ],
+                ["slot_01"],
+                recovered_at=123.0,
+            )
+
+            record = store.load("slot_01")
+
+        self.assertEqual(recovered, ["slot_01"])
+        self.assertIsNotNone(record)
+        self.assertEqual(record.state, SlotState.READY)
+        self.assertEqual(record.last_reason, "warm_guard_running_slot_recovered")
+        self.assertEqual(record.metadata["warm_guard_recovery_status"], "READY")
 
     @patch("runner.app.warm_slot_guard.subprocess.Popen")
     def test_process_verification_requests_queues_worker_without_inline_mt5_block(self, popen_mock) -> None:

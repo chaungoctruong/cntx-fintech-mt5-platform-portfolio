@@ -221,6 +221,50 @@ def _mark_repair_finished(
         )
 
 
+def _mark_running_recovered_slots(
+    env: RunnerEnv,
+    rows: list[dict[str, Any]],
+    selected_slots: list[str],
+    *,
+    recovered_at: float,
+) -> list[str]:
+    row_map = {str(row.get("slot_id") or "").strip().lower(): dict(row) for row in rows}
+    store = _slot_state_store(env)
+    recovered_slots: list[str] = []
+    for slot_id in selected_slots:
+        row = row_map.get(slot_id.lower()) or {}
+        if not bool(row.get("running")):
+            continue
+        if bool(row.get("active_job")) or bool(row.get("has_binding")):
+            continue
+        if str(row.get("mode") or "warm").strip().lower() != "warm":
+            continue
+        record = store.load(slot_id)
+        if record is None or record.binding is not None or record.state != SlotState.DEGRADED:
+            continue
+        if str(record.metadata.get("warm_guard_recovery_status") or "").strip().upper() != "RECOVERING":
+            continue
+        current_pid = int(row.get("pid") or 0)
+        missing_pid = int(record.metadata.get("warm_guard_missing_pid") or 0)
+        if missing_pid and current_pid and current_pid == missing_pid:
+            continue
+        _transition_slot_record(
+            store,
+            record,
+            SlotState.READY,
+            reason="warm_guard_running_slot_recovered",
+            metadata={
+                "warm_guard_recovery_status": "READY",
+                "warm_guard_recovered_at": recovered_at,
+                "warm_guard_running_recovered_at": recovered_at,
+                "warm_guard_repair_exit_code": 0,
+                "warm_guard_repair_fail_count": 0,
+            },
+        )
+        recovered_slots.append(slot_id)
+    return recovered_slots
+
+
 def _publish_repair_health(env: RunnerEnv, slot_ids: list[str], *, reason: str) -> None:
     if not slot_ids or not str(getattr(env, "backend_url", "") or "").strip():
         return
@@ -816,6 +860,24 @@ def _guard_cycle(
         final_running = int(final_report.get("running_slots") or 0)
         missing_after = list(final_report.get("missing_slots") or [])
         running_after = int(final_report.get("running_slots") or 0)
+    running_recovered_slots = _mark_running_recovered_slots(
+        env,
+        list(final_report.get("slots") or []),
+        selected_slots,
+        recovered_at=time.time(),
+    )
+    if running_recovered_slots:
+        _publish_repair_health(env, running_recovered_slots, reason="warm_guard_running_slot_recovered")
+        final_report = build_report(
+            env,
+            slots=len(selected_slots),
+            slot_ids=",".join(selected_slots),
+            shard_name=shard_name,
+            report_suffix=report_suffix,
+        )
+        final_running = int(final_report.get("running_slots") or 0)
+        missing_after = list(final_report.get("missing_slots") or [])
+        running_after = int(final_report.get("running_slots") or 0)
     report_path_value = str(
         suffixed_path(
             (APP.parents[1] / "logs" / "interactive_prewarm_report.json").resolve(),
@@ -862,6 +924,7 @@ def _guard_cycle(
         "effective_repair_batch": _effective_repair_batch(len(candidates), repair_batch),
         "repair_slots": repair_slots,
         "repair_exit_code": repair_exit_code,
+        "running_recovered_slots": running_recovered_slots,
         "skipped": skipped,
         "running_slots": final_running,
         "running_delta": final_running - initially_running,
