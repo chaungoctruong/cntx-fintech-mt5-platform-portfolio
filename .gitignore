@@ -9,13 +9,16 @@ desktop.ini
 # Python
 __pycache__/
 *.py[cod]
+*.pyc
 *.pyo
 *.pyd
 .pytest_cache/
+.ruff_cache/
 .venv/
 venv/
 ENV/
 env/
+node_modules/
 
 # Secrets / env
 .env
@@ -27,13 +30,17 @@ secrets.json
 
 # Runtime artifacts
 *.log
+logs/
 runner/logs/
 engineer/slots/
 runner/app/storage/
+runner/app/storage/**
 system_monitor.log
 user_login.log
 logs/*.json
 logs/*.jsonl
+frontend-v2/.next/
+frontend-v2/out/
 
 # Large binaries / temp
 engineer/templates/exness/terminal64.exe
