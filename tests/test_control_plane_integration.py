@@ -2035,7 +2035,7 @@ class VerificationBootstrapTests(unittest.TestCase):
 
             self.assertTrue(path.replace("\\", "/").endswith("D:/portable/mt5-slots/slot_04/terminal64.exe"))
 
-    def test_account_verifier_prefers_warm_attach_before_cold_boot(self) -> None:
+    def test_account_verifier_prefers_direct_warm_attach_before_cold_boot(self) -> None:
         with runner_test_env(extra_env={"NODE_ID": "runner-win-01"}) as (env, root):
             verifier = AccountVerifier(
                 env,
@@ -2074,9 +2074,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             sanitize_mock.assert_not_called()
             self.assertFalse(init_mock.call_args.kwargs["spawn_terminal"])
             self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
-            self.assertIsNone(init_mock.call_args.kwargs["login"])
-            self.assertEqual(init_mock.call_args.kwargs["password"], "")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+            self.assertEqual(init_mock.call_args.kwargs["login"], "50123458")
+            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
 
 
 if __name__ == "__main__":

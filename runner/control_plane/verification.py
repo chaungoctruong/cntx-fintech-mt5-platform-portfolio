@@ -512,7 +512,41 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                         init_timeout_sec,
                         max(1.0, float(getattr(self._env, "verification_warm_attach_timeout_sec", 5.0) or 5.0)),
                     )
-                    if warm_attach:
+                    if warm_attach and login and password and server:
+                        self._set_phase(
+                            payload,
+                            "mt5_initialize",
+                            config_path=config_path,
+                            mt5_init_mode="warm_attach_direct_credentials",
+                        )
+                        with self._trace_step(
+                            payload,
+                            "mt5_initialize_warm_attach_direct_credentials",
+                            terminal_running=True,
+                            timeout_sec=warm_attach_timeout_sec,
+                        ):
+                            initialized = _safe_mt5_init_with_retry(
+                                terminal_path=terminal_path,
+                                slot_dir=slot_dir,
+                                timeout_sec=warm_attach_timeout_sec,
+                                config_path=config_path,
+                                log=log,
+                                boot_wait_sec=self._env.mt5_init_boot_wait_sec,
+                                max_retries=0,
+                                kill_terminal_on_retry=False,
+                                spawn_terminal=False,
+                                login=login,
+                                password=password,
+                                server=server,
+                            )
+                        if not initialized:
+                            direct_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
+                            if "authorization failed" in direct_error.lower():
+                                payload["reason"] = "login_returned_false"
+                                self._set_phase(payload, "mt5_login_failed", mt5_last_error=direct_error)
+                                return payload
+                            self._set_phase(payload, "warm_attach_direct_credentials_failed", mt5_last_error=direct_error)
+                    elif warm_attach:
                         self._set_phase(payload, "mt5_initialize", config_path=config_path, mt5_init_mode="warm_attach")
                         with self._trace_step(
                             payload,
@@ -537,40 +571,6 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                         if not initialized:
                             last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
                             self._set_phase(payload, "warm_attach_failed", mt5_last_error=last_error)
-                            if login and password and server:
-                                self._set_phase(
-                                    payload,
-                                    "mt5_initialize",
-                                    config_path=config_path,
-                                    mt5_init_mode="warm_attach_direct_credentials",
-                                )
-                                with self._trace_step(
-                                    payload,
-                                    "mt5_initialize_warm_attach_direct_credentials",
-                                    terminal_running=True,
-                                    timeout_sec=warm_attach_timeout_sec,
-                                ):
-                                    initialized = _safe_mt5_init_with_retry(
-                                        terminal_path=terminal_path,
-                                        slot_dir=slot_dir,
-                                        timeout_sec=warm_attach_timeout_sec,
-                                        config_path=config_path,
-                                        log=log,
-                                        boot_wait_sec=0.0,
-                                        max_retries=0,
-                                        kill_terminal_on_retry=False,
-                                        spawn_terminal=False,
-                                        login=login,
-                                        password=password,
-                                        server=server,
-                                    )
-                                if not initialized:
-                                    direct_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
-                                    if "authorization failed" in direct_error.lower():
-                                        payload["reason"] = "login_returned_false"
-                                        self._set_phase(payload, "mt5_login_failed", mt5_last_error=direct_error)
-                                        return payload
-                                    self._set_phase(payload, "warm_attach_direct_credentials_failed", mt5_last_error=direct_error)
 
                     if not initialized:
                         template_error = self._template_terminal_error(self._env.templates_root)
