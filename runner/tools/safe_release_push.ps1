@@ -1,8 +1,9 @@
 param(
     [string]$RepoRoot = "",
-    [string]$RemoteUrl = "https://github.com/chaungoctruong/hethongwindownsmt5.git",
+    [string]$RemoteUrl = "git@github.com:chaungoctruong/hethongwindownsmt5.git",
     [string]$Branch = "main",
     [string]$CommitMessage = "chore: sync windows mt5 runner",
+    [string]$SshKeyPath = "",
     [int]$MaxDeleted = 20,
     [switch]$NoPush,
     [switch]$PushExistingCommitsOnly,
@@ -304,6 +305,26 @@ if %ERRORLEVEL%==0 (
     return $askPass
 }
 
+function Resolve-SshKeyPath {
+    param([string]$Root)
+
+    if ($SshKeyPath) {
+        return (Resolve-Path -LiteralPath $SshKeyPath).Path
+    }
+
+    $workspaceRoot = (Resolve-Path -LiteralPath (Join-Path $Root "..")).Path
+    $candidate = Join-Path $workspaceRoot ".ssh\hethongwindownsmt5_deploy_key"
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $candidate).Path
+    }
+    return ""
+}
+
+function Test-SshRemote {
+    param([string]$Url)
+    return ($Url -match "^git@" -or $Url -match "^ssh://")
+}
+
 $root = Resolve-RepoRoot
 $git = Resolve-GitExe -Root $root
 Set-Location -LiteralPath $root
@@ -386,8 +407,15 @@ if ($NoPush) {
 $askPass = New-TokenAskPass -Root $root
 $oldAskPass = $env:GIT_ASKPASS
 $oldPrompt = $env:GIT_TERMINAL_PROMPT
+$oldSshCommand = $env:GIT_SSH_COMMAND
 try {
-    if ($askPass) {
+    if (Test-SshRemote $RemoteUrl) {
+        $keyPath = Resolve-SshKeyPath -Root $root
+        if (-not $keyPath) {
+            Stop-Release "SSH remote selected but deploy key was not found. Add -SshKeyPath or create C:\hethongspider\.ssh\hethongwindownsmt5_deploy_key." 8
+        }
+        $env:GIT_SSH_COMMAND = ('ssh -i "{0}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new' -f $keyPath)
+    } elseif ($askPass) {
         $env:GIT_ASKPASS = $askPass
         $env:GIT_TERMINAL_PROMPT = "0"
     }
@@ -399,6 +427,7 @@ finally {
     }
     $env:GIT_ASKPASS = $oldAskPass
     $env:GIT_TERMINAL_PROMPT = $oldPrompt
+    $env:GIT_SSH_COMMAND = $oldSshCommand
 }
 
 Write-Host "Release push complete."
