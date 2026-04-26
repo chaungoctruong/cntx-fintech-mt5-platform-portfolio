@@ -14,6 +14,7 @@ from runner.app.interactive_verification_handoff import (
     write_verification_request,
     write_verification_response,
 )
+from runner.app import interactive_verification_handoff as handoff
 from runner.app.shared.config import RunnerEnv
 from tests.test_support import runner_test_env
 
@@ -73,6 +74,32 @@ class InteractiveVerificationHandoffTests(unittest.TestCase):
         self.assertTrue(response["accepted"])
         self.assertFalse(response["result"]["verified"])
         self.assertEqual(response["current_session_id"], 2)
+
+    def test_write_request_retries_when_windows_temporarily_locks_target(self) -> None:
+        with runner_test_env() as (env, _root):
+            target = handoff.request_path(env, "job-retry")
+            original_replace = Path.replace
+            calls = {"count": 0}
+
+            def flaky_replace(path: Path, target_path: Path) -> Path:
+                if Path(target_path) == target and calls["count"] < 2:
+                    calls["count"] += 1
+                    raise OSError(32, "file in use", str(target_path))
+                return original_replace(path, target_path)
+
+            with patch.object(Path, "replace", flaky_replace):
+                payload = write_verification_request(
+                    env,
+                    "job-retry",
+                    slot_id="slot-02",
+                    account_id="202",
+                    bundle={"account_id": "202"},
+                )
+            pending = list_pending_verification_requests(env)
+
+        self.assertEqual(payload["job_id"], "job-retry")
+        self.assertEqual(calls["count"], 2)
+        self.assertIn("job-retry", pending)
 
     def test_clear_helpers_remove_request_and_response(self) -> None:
         with runner_test_env() as (env, _root):
