@@ -313,6 +313,10 @@ function Resolve-SshKeyPath {
     }
 
     $workspaceRoot = (Resolve-Path -LiteralPath (Join-Path $Root "..")).Path
+    $candidate = Join-Path $workspaceRoot ".ssh\hethongwindownsmt5_deploy_key_v2"
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $candidate).Path
+    }
     $candidate = Join-Path $workspaceRoot ".ssh\hethongwindownsmt5_deploy_key"
     if (Test-Path -LiteralPath $candidate -PathType Leaf) {
         return (Resolve-Path -LiteralPath $candidate).Path
