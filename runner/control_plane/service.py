@@ -815,6 +815,18 @@ class RunnerControlPlaneService:
             },
             "completed": False,
         }
+        response["payload"].update(
+            self._verification_public_failure_metadata(
+                ok=False,
+                error_text=str(reason or "verification_dispatch_rejected"),
+                payload=dict(response["payload"]),
+                category=self._verification_failure_category(
+                    ok=False,
+                    error_text=str(reason or "verification_dispatch_rejected"),
+                    payload=dict(response["payload"]),
+                ),
+            )
+        )
         with self._verification_lock:
             queue = self._verification_slot_queues.get(storage_slot_id)
             if queue:
@@ -917,7 +929,19 @@ class RunnerControlPlaneService:
         mt5_last_error = str(payload.get("mt5_last_error") or "").strip().lower()
         reason = str(error_text or payload.get("reason") or "").strip().lower()
         login_failed = phase == "mt5_login_failed" or "login_returned_false" in reason
-        auth_failed = "-6" in mt5_last_error or "authorization failed" in mt5_last_error
+        user_input_failed = any(
+            token in " ".join([reason, mt5_last_error])
+            for token in (
+                "authorization failed",
+                "invalid account",
+                "account_not_found",
+                "account not found",
+                "invalid server",
+                "wrong password",
+                "bad credentials",
+            )
+        )
+        auth_failed = "-6" in mt5_last_error or user_input_failed
         return bool(login_failed and auth_failed)
 
     def _verification_failure_category(self, *, ok: bool, error_text: str, payload: dict[str, Any]) -> str:
@@ -959,6 +983,96 @@ class RunnerControlPlaneService:
         if "interactive_verification_timeout" in lowered:
             return "interactive_verification_timeout"
         return "verification_failed"
+
+    def _verification_public_failure_metadata(
+        self,
+        *,
+        ok: bool,
+        error_text: str,
+        payload: dict[str, Any],
+        category: str = "",
+    ) -> dict[str, Any]:
+        if ok:
+            return {}
+
+        text = " ".join(
+            [
+                str(error_text or ""),
+                str(payload.get("reason") or ""),
+                str(payload.get("error") or ""),
+                str(payload.get("phase") or ""),
+                str(payload.get("mt5_last_error") or ""),
+            ]
+        ).lower()
+        if "invalid server" in text:
+            return {
+                "failure_kind": "credential",
+                "failure_category": SlotFailureCategory.CREDENTIAL.value,
+                "error_code": "INVALID_SERVER",
+                "retryable": False,
+                "user_message_key": "mt5_invalid_server",
+            }
+        if "invalid account" in text or "account_not_found" in text or "account not found" in text:
+            return {
+                "failure_kind": "credential",
+                "failure_category": SlotFailureCategory.CREDENTIAL.value,
+                "error_code": "ACCOUNT_NOT_FOUND",
+                "retryable": False,
+                "user_message_key": "mt5_account_not_found",
+            }
+        if str(category or "") == SlotFailureCategory.CREDENTIAL.value or self._verification_is_credential_failure(error_text, payload):
+            return {
+                "failure_kind": "credential",
+                "failure_category": SlotFailureCategory.CREDENTIAL.value,
+                "error_code": "INVALID_CREDENTIALS",
+                "retryable": False,
+                "user_message_key": "mt5_invalid_credentials",
+            }
+        if "slot_busy:" in text:
+            return {
+                "failure_kind": "runner_slot_busy",
+                "failure_category": str(category or SlotFailureCategory.UNKNOWN.value),
+                "error_code": "RUNNER_SLOT_BUSY",
+                "retryable": True,
+                "user_message_key": "runner_slot_busy_retry",
+            }
+        if "slot_unhealthy" in text or "no_healthy_slot" in text or "slot_unavailable" in text:
+            return {
+                "failure_kind": "runner_slot_unavailable",
+                "failure_category": str(category or SlotFailureCategory.UNKNOWN.value),
+                "error_code": "RUNNER_SLOT_UNAVAILABLE",
+                "retryable": True,
+                "user_message_key": "runner_slot_unavailable_retry",
+            }
+        if any(
+            token in text
+            for token in (
+                "verification_subprocess_timeout",
+                "verification_hard_timeout",
+                "interactive_verification_timeout",
+                "interactive_verification_worker_timeout",
+                "terminal_initialize_failed",
+                "verification_mt5_init_lock_timeout",
+                "warm_attach_failed",
+                "warm_attach_direct_credentials_failed",
+                "ipc",
+                "broker_connection_timeout",
+            )
+        ):
+            return {
+                "failure_kind": "mt5_temporary_unavailable",
+                "failure_category": str(category or SlotFailureCategory.MT5.value),
+                "error_code": "TRANSIENT_MT5",
+                "retryable": True,
+                "user_message_key": "mt5_temporary_unavailable",
+            }
+        return {
+            "failure_kind": "verification_failed",
+            "failure_category": str(category or SlotFailureCategory.UNKNOWN.value),
+            "error_code": "MT5_VERIFICATION_FAILED",
+            "retryable": True,
+            "user_message_key": "mt5_verification_retry",
+        }
 
     @staticmethod
     def _verification_failure_should_recover(*, ok: bool, category: str, error_text: str, payload: dict[str, Any]) -> bool:
@@ -1557,6 +1671,14 @@ class RunnerControlPlaneService:
                 "completed": False,
             }
             category = self._verification_failure_category(ok=ok, error_text=error_text, payload=payload_blob)
+            payload_blob.update(
+                self._verification_public_failure_metadata(
+                    ok=ok,
+                    error_text=error_text,
+                    payload=payload_blob,
+                    category=category,
+                )
+            )
             self._verification_status(
                 job_id,
                 status="completed_local",
@@ -1632,6 +1754,14 @@ class RunnerControlPlaneService:
                 "completed": False,
             }
             category = self._verification_failure_category(ok=False, error_text=reason, payload=payload_blob)
+            payload_blob.update(
+                self._verification_public_failure_metadata(
+                    ok=False,
+                    error_text=reason,
+                    payload=payload_blob,
+                    category=category,
+                )
+            )
             self._verification_status(
                 job_id,
                 status="completed_local",

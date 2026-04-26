@@ -765,6 +765,11 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(result["error_text"], "login_returned_false")
             self.assertEqual(backend.verification_results[-1]["error_text"], "login_returned_false")
+            payload = backend.verification_results[-1]["payload"]
+            self.assertEqual(payload["error_code"], "INVALID_CREDENTIALS")
+            self.assertFalse(payload["retryable"])
+            self.assertEqual(payload["failure_kind"], "credential")
+            self.assertEqual(payload["user_message_key"], "mt5_invalid_credentials")
             self.assertEqual(manager.slot_manager.finish_calls[-1][4], "credential_failure")
             self.assertEqual(manager.slot_manager.records["slot_01"].state, SlotState.READY)
 
@@ -861,6 +866,11 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(record["callback_http_ms"], 0)
             self.assertGreater(record["callback_done_at"], 0)
             self.assertGreater(record["completed_at"], 0)
+            payload = backend.verification_results[-1]["payload"]
+            self.assertEqual(payload["error_code"], "TRANSIENT_MT5")
+            self.assertTrue(payload["retryable"])
+            self.assertEqual(payload["failure_kind"], "mt5_temporary_unavailable")
+            self.assertEqual(payload["user_message_key"], "mt5_temporary_unavailable")
             self.assertIn(("slot-01", "506", "verification_subprocess_timeout"), manager.slot_manager.recover_calls)
 
     def test_verification_can_wait_for_interactive_handoff_result_without_calling_local_verifier(self) -> None:
