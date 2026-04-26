@@ -1894,6 +1894,39 @@ class VerificationBootstrapTests(unittest.TestCase):
             self.assertFalse(result["verified"])
             self.assertEqual(result["subprocess_timeout_sec"], 5.0)
 
+    def test_account_verifier_subprocess_timeout_covers_warm_attach_window(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "NODE_ID": "runner-win-01",
+                "RUNNER_VERIFICATION_SUBPROCESS_ENABLED": "1",
+                "RUNNER_VERIFICATION_WARM_ATTACH_TIMEOUT_SEC": "8",
+            }
+        ) as (env, _root):
+            verifier = AccountVerifier(
+                env,
+                execution_adapter=SimpleNamespace(resolve_terminal_path=lambda slot_id: "C:/mock/slot-02/terminal64.exe"),
+                slot_manager=None,
+            )
+            bundle = {
+                "account_id": 102,
+                "broker": "exness",
+                "server": "Exness-MT5Real8",
+                "login": "50123457",
+                "password": "DummyPass!2026",
+                "sticky_binding": {"runner_id": "runner-win-01", "slot_id": "slot-02"},
+            }
+            with patch(
+                "runner.control_plane.verification.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=["python"], timeout=10),
+            ) as run_mock:
+                result = verifier.verify(bundle)
+
+            self.assertEqual(env.verification_warm_attach_timeout_sec, 8.0)
+            self.assertEqual(env.verification_subprocess_timeout_sec, 10.0)
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 10.0)
+            self.assertFalse(result["verified"])
+            self.assertEqual(result["subprocess_timeout_sec"], 10.0)
+
     def test_account_verifier_subprocess_timeout_clears_dead_mt5_init_lock(self) -> None:
         with runner_test_env(
             extra_env={

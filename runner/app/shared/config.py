@@ -233,13 +233,14 @@ class RunnerEnv:
         self.verification_callback_max_attempts = max(1, _env_int("RUNNER_VERIFICATION_CALLBACK_MAX_ATTEMPTS", 30))
         self.verification_subprocess_enabled = _env_bool("RUNNER_VERIFICATION_SUBPROCESS_ENABLED", True)
         self.verification_warm_attach_timeout_sec = max(1.0, _env_float("RUNNER_VERIFICATION_WARM_ATTACH_TIMEOUT_SEC", 3.0))
+        verification_subprocess_timeout_floor_sec = max(5.0, self.verification_warm_attach_timeout_sec + 2.0)
         self.verification_subprocess_timeout_cap_sec = max(
-            1.0,
+            verification_subprocess_timeout_floor_sec,
             _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_CAP_SEC", 5.0),
         )
         self.verification_subprocess_timeout_sec = min(
             self.verification_subprocess_timeout_cap_sec,
-            max(1.0, _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", 5.0)),
+            max(verification_subprocess_timeout_floor_sec, _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", 5.0)),
         )
         self.verification_hard_cap_sec = max(
             1.0,
