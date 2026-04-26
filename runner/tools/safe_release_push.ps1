@@ -414,7 +414,8 @@ try {
         if (-not $keyPath) {
             Stop-Release "SSH remote selected but deploy key was not found. Add -SshKeyPath or create C:\hethongspider\.ssh\hethongwindownsmt5_deploy_key." 8
         }
-        $env:GIT_SSH_COMMAND = ('ssh -i "{0}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new' -f $keyPath)
+        $knownHosts = Join-Path (Split-Path -Parent $keyPath) "known_hosts"
+        $env:GIT_SSH_COMMAND = ('ssh -i "{0}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="{1}"' -f $keyPath, $knownHosts)
     } elseif ($askPass) {
         $env:GIT_ASKPASS = $askPass
         $env:GIT_TERMINAL_PROMPT = "0"
