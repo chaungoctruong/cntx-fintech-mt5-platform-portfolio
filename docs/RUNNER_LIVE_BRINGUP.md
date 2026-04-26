@@ -59,6 +59,40 @@ Important:
 - `404` on `/api/v2/runner/*` is a real blocker, not a passing reachability result
 - `401/403` means the route exists but auth is wrong or missing
 
+## Bootstrap A New Runner Node
+
+For a new Windows VPS, use the bootstrap tool before starting any runner service:
+
+```powershell
+cd C:\hethongspider\spider-windows
+python -m runner.tools.bootstrap_node `
+  --runner-id runner-win-02 `
+  --runner-profile normal `
+  --expected-bot XAU-60 `
+  --slots 10 `
+  --backend-url https://<linux-backend> `
+  --templates-root C:\hethongspider\spider-windows\engineer\templates\exness `
+  --register `
+  --self-check `
+  --pretty
+```
+
+Keep `BACKEND_API_KEY` and `REDIS_URL` or `BOT_COMMAND_QUEUE_REDIS_URL` in local env or `.env`; do not put secrets in handoff logs. The tool prints only redacted backend/Redis targets and writes a scrubbed artifact:
+
+```text
+runner/logs/bootstrap_node_YYYYMMDD_HHMMSS.json
+```
+
+The bootstrap flow is read-only except for the optional runner registration POST and the local artifact/slot inventory files. It does not send `START_BOT`, does not send `STOP_BOT`, does not clear Redis or DB state, and does not install/start/restart services.
+
+Linux remains the final authority for whether the runner can receive users. After registration the tool calls:
+
+```text
+GET /api/v2/system/runner-readiness/{runner_id}?expected_bot=XAU-60
+```
+
+Use `ok`, `safe_to_accept_users`, `blockers`, `slots`, `queues`, and `bot_catalog` from that response as the go/no-go signal.
+
 ## Start The Runner
 
 ```powershell

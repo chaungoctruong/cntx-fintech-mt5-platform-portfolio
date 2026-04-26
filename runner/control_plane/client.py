@@ -227,6 +227,14 @@ class LinuxBackendClient:
         quoted = parse.quote(_string(command_id), safe="")
         return self._request("GET", f"{self._env.backend_runner_api_prefix}/commands/{quoted}")
 
+    def fetch_runner_readiness(self, runner_id: str, expected_bot: str | None = None) -> dict[str, Any]:
+        quoted = parse.quote(_string(runner_id), safe="")
+        path = f"/api/v2/system/runner-readiness/{quoted}"
+        expected = _string(expected_bot)
+        if expected:
+            path = f"{path}?{parse.urlencode({'expected_bot': expected})}"
+        return self._request("GET", path)
+
     def post_runner_registration(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request(
             "POST",

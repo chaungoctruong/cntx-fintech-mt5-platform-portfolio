@@ -14,6 +14,7 @@ Rules:
 
 Current manual tools:
 
+- `bootstrap_node.py`: one-command new-runner bootstrap; loads env/.env, validates runner id/templates/backend/Redis, checks backend TCP + Redis PING + runner queues, optionally posts `/api/v2/runner/register`, then reads `/api/v2/system/runner-readiness/{runner_id}` and writes a scrubbed artifact under `runner/logs/`
 - `register_runner.py`: one-shot inventory registration helper
 - `seed_slots.py`: bulk slot directory seeding helper
 - `stress_watch.py`: read-only stress watch snapshot logger
@@ -42,6 +43,9 @@ Mutating/manual-maintenance tools:
 
 MT5 runtime stabilization gates:
 
+- New Windows runner bootstrap without starting services or bots:
+  `python -m runner.tools.bootstrap_node --runner-id runner-win-02 --runner-profile normal --expected-bot XAU-60 --slots 10 --backend-url https://<linux-backend> --templates-root C:\hethongspider\spider-windows\engineer\templates\exness --register --self-check --pretty`
+  Prefer `BACKEND_API_KEY` and `REDIS_URL`/`BOT_COMMAND_QUEUE_REDIS_URL` from local env or `.env`; if a Redis URL is printed or written to the artifact, credentials are redacted.
 - Snapshot without touching terminals:
   `python -m runner.tools.mt5_runtime_health --all-slots --out .\runner\logs\mt5_runtime_health_report_no_probe.json`
 - Runner observability snapshot without touching terminals:

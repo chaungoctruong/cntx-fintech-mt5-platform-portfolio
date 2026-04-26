@@ -4,9 +4,11 @@ import json
 import re
 import time
 from dataclasses import asdict, dataclass, is_dataclass
-from datetime import UTC, date, datetime, time as dt_time
+from datetime import date, datetime, time as dt_time, timezone
 from pathlib import Path
 from typing import Any
+
+UTC = timezone.utc
 
 _SCHEMA_VERSION = 1
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")

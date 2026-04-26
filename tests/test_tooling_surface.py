@@ -35,6 +35,7 @@ class ToolingSurfaceTests(unittest.TestCase):
     def test_manual_tools_live_under_runner_tools(self) -> None:
         expected = (
             "04_CAP_NHAT_CODE_KHONG_RESTART.bat",
+            "bootstrap_node.py",
             "register_runner.py",
             "seed_slots.py",
             "stress_watch.py",
@@ -49,6 +50,7 @@ class ToolingSurfaceTests(unittest.TestCase):
         readme = self._read(RUNNER_ROOT / "tools" / "README.md")
 
         self.assertIn("04_CAP_NHAT_CODE_KHONG_RESTART.bat", readme)
+        self.assertIn("bootstrap_node.py", readme)
         self.assertIn("register_runner.py", readme)
         self.assertIn("seed_slots.py", readme)
         self.assertIn("stress_watch.py", readme)
