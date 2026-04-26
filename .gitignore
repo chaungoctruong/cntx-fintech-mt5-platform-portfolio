@@ -13,6 +13,7 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+.mypy_cache/
 .ruff_cache/
 .venv/
 venv/
@@ -30,11 +31,19 @@ secrets.json
 
 # Runtime artifacts
 *.log
+*.sqlite
+*.db
+*.bak
+*.dump
 logs/
 runner/logs/
 engineer/slots/
 runner/app/storage/
 runner/app/storage/**
+interactive_verification_requests/
+runtime/
+state/
+cache/
 system_monitor.log
 user_login.log
 logs/*.json
