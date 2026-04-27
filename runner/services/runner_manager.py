@@ -76,7 +76,11 @@ class RunnerManager:
             1,
             configured_workers or max(2, int(self.env.cold_start_concurrency)),
         )
-        self.reconcile_interval_sec = max(1.0, float(getattr(self.env, "mt5_auto_recovery_poll_sec", 5.0)))
+        try:
+            reconcile_interval = float(os.getenv("RUNNER_RECONCILE_INTERVAL_SEC") or 1.0)
+        except Exception:
+            reconcile_interval = 1.0
+        self.reconcile_interval_sec = max(0.5, reconcile_interval)
         self.logs_dir = self.env.logs_dir.resolve()
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.log = setup_isolated_logger(
@@ -122,6 +126,7 @@ class RunnerManager:
             bot_catalog_provider=lambda: discover_bot_catalog(
                 self.env.bot_trading_root,
                 enabled=bool(self.env.runner_bot_catalog_enabled),
+                excluded_bots=getattr(self.env, "runner_bot_catalog_excluded_bots", []),
             ),
         )
         self._stop = threading.Event()
@@ -161,7 +166,10 @@ class RunnerManager:
         close_logger_handlers(self.log)
 
     def _publish_reject(self, command: RunnerCommand, reason: str, error: str = "") -> None:
-        self.publisher.publish(
+        publish = getattr(self.publisher, "publish_async", None)
+        if not callable(publish):
+            publish = self.publisher.publish
+        publish(
             RunnerEvent(
                 event_type=EventType.COMMAND_REJECTED,
                 trace_id=command.trace_id,

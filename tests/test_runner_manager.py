@@ -73,7 +73,7 @@ class FakeRuntimeLauncher:
             self._process_manager.live_pids.discard(record.worker_pid)
         return True
 
-    def cleanup_slot(self, record) -> None:
+    def cleanup_slot(self, record, *, clear_runtime_snapshot: bool = False) -> None:
         return
 
 
@@ -274,6 +274,7 @@ class RunnerManagerTests(unittest.TestCase):
                         for event in publisher.events
                     )
                 )
+                pending = next(item for item in manager.slot_manager.list_records() if item.account_id == "acc-handoff")
                 write_launch_response(
                     env,
                     "slot_01",
@@ -281,6 +282,13 @@ class RunnerManagerTests(unittest.TestCase):
                     ready=True,
                     current_session_id=2,
                     target_session_id=2,
+                    request={
+                        "slot_id": pending.slot_id,
+                        "profile_id": pending.account_id,
+                        "command_id": pending.binding.command_id,
+                        "trace_id": pending.binding.trace_id,
+                    },
+                    worker_pid=8001,
                 )
                 self._wait_for(
                     lambda: any(event.event_type == EventType.BOT_STARTED for event in publisher.events),
@@ -370,6 +378,7 @@ class RunnerManagerTests(unittest.TestCase):
                     ),
                     timeout_sec=8.0,
                 )
+                pending = next(item for item in manager.slot_manager.list_records() if item.account_id == "acc-rec")
                 write_launch_response(
                     env,
                     active.slot_id,
@@ -377,6 +386,13 @@ class RunnerManagerTests(unittest.TestCase):
                     ready=True,
                     current_session_id=2,
                     target_session_id=2,
+                    request={
+                        "slot_id": pending.slot_id,
+                        "profile_id": pending.account_id,
+                        "command_id": pending.binding.command_id,
+                        "trace_id": pending.binding.trace_id,
+                    },
+                    worker_pid=8002,
                 )
                 self._wait_for(
                     lambda: any(

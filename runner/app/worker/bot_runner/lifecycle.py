@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import os
@@ -136,10 +136,14 @@ def _perform_soft_detach_cleanup(
         or command_meta.get("cmd_type")
         or "soft_detach"
     ).strip().lower()
+    keep_mt5_for_stop_bot = (
+        requested_cmd_type == "stop_bot"
+        and not bool(getattr(cfg, "kill_terminal_on_stop", False))
+        and not bool(getattr(cfg, "kill_terminal_on_detach", False))
+    )
     use_kill = (
         requested_cmd_type == "disconnect_account"
-        or getattr(cfg, "no_parking_mode", False)
-        or getattr(cfg, "kill_terminal_on_detach", False)
+        or bool(getattr(cfg, "kill_terminal_on_detach", False))
     )
 
     def _cleanup_signal_file() -> None:
@@ -172,11 +176,41 @@ def _perform_soft_detach_cleanup(
             _cleanup_signal_file()
         return False
 
+    if keep_mt5_for_stop_bot:
+        try:
+            from worker.mt5_idle_cleanup import disable_algo_trading_if_enabled
+        except ImportError:
+            from runner.app.worker.mt5_idle_cleanup import disable_algo_trading_if_enabled
+        try:
+            disable_algo_trading_if_enabled(terminal_path, log, cfg)
+        except Exception as e:
+            log.debug("[STOP_BOT] keep-terminal disable_algo skipped profile_id=%s err=%s", profile_id, e)
+        if mt5:
+            try:
+                mt5.shutdown()
+                log.info("[STOP_BOT] mt5.shutdown detached worker IPC slot_id=%s", slot_id)
+            except Exception as e:
+                log.debug("[STOP_BOT] mt5.shutdown err=%s", e)
+        try:
+            _write_detach_ack_file(
+                profile_id,
+                slot_id,
+                ok=True,
+                reason="",
+                terminal_killed=False,
+                slot_release_mode="terminal_only",
+                command_meta=command_meta,
+                message="bot_worker_stopped_mt5_kept",
+            )
+        finally:
+            _cleanup_signal_file()
+        return True
+
     if use_kill:
         try:
-            from worker.mt5_parking import no_parking_session_end_cleanup
+            from worker.mt5_idle_cleanup import idle_session_end_cleanup
         except ImportError:
-            from runner.app.worker.mt5_parking import no_parking_session_end_cleanup
+            from runner.app.worker.mt5_idle_cleanup import idle_session_end_cleanup
         log.info(
             "[TERMINAL_KILL_CLEANUP] [DETACH] cmd_id=%s cmd_type=%s profile_id=%s slot_id=%s terminal=%s kill_path=1",
             command_meta.get("cmd_id"),
@@ -186,7 +220,7 @@ def _perform_soft_detach_cleanup(
             terminal_path,
         )
         try:
-            no_parking_session_end_cleanup(
+            idle_session_end_cleanup(
                 log,
                 cfg,
                 terminal_path,
@@ -200,10 +234,10 @@ def _perform_soft_detach_cleanup(
             return _fail_detach("detach_cleanup_failed", str(e))
     else:
         try:
-            from worker.mt5_parking import transition_terminal_to_parking_standby
+            from worker.mt5_idle_cleanup import transition_terminal_to_idle_standby
         except ImportError:
-            from runner.app.worker.mt5_parking import transition_terminal_to_parking_standby
-        parking_ok = transition_terminal_to_parking_standby(
+            from runner.app.worker.mt5_idle_cleanup import transition_terminal_to_idle_standby
+        idle_cleanup_ok = transition_terminal_to_idle_standby(
             log,
             cfg,
             terminal_path,
@@ -211,8 +245,8 @@ def _perform_soft_detach_cleanup(
             profile_id,
             slot_id,
         )
-        if not parking_ok:
-            return _fail_detach("parking_switch_failed")
+        if not idle_cleanup_ok:
+            return _fail_detach("idle_cleanup_failed")
         try:
             sk = _slot_key_from_id(slot_id)
             _write_warm_registry_file(cfg, sk, log)

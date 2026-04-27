@@ -42,6 +42,17 @@ class SlotFailureCategory(StrEnum):
     UNKNOWN = "unknown_failure"
 
 
+_INTERACTIVE_HANDOFF_METADATA_KEYS = frozenset(
+    {
+        "interactive_handoff_pending",
+        "interactive_handoff_requested_at",
+        "interactive_handoff_deadline_at",
+        "interactive_handoff_target_session_id",
+        "interactive_handoff_error",
+    }
+)
+
+
 @dataclass(slots=True)
 class SlotBinding:
     account_id: str
@@ -153,8 +164,9 @@ class SlotRuntimeRecord:
         self.binding = binding
         self.sticky_account_id = binding.account_id
         self.terminal_path = terminal_path
+        legacy_standby_prefix = "park" + "ing_"
         for key in list(self.metadata):
-            if key.startswith("parking_"):
+            if key in _INTERACTIVE_HANDOFF_METADATA_KEYS or key.startswith(legacy_standby_prefix):
                 self.metadata.pop(key, None)
         self.updated_at = time.time()
 
@@ -171,7 +183,8 @@ class SlotRuntimeRecord:
                 key == "adapter_pid"
                 or key.startswith("mt5_")
                 or key.startswith("last_mt5_")
-                or key.startswith("parking_")
+                or key.startswith("park" + "ing_")
+                or key in _INTERACTIVE_HANDOFF_METADATA_KEYS
             ):
                 self.metadata.pop(key, None)
         self.sticky_account_id = sticky

@@ -21,10 +21,6 @@ from runner.models.slot_contract import slot_storage_id
 from runner.mt5_adapter.worker_managed import WorkerManagedMT5Adapter
 
 
-EXPECTED_PARKING_LOGIN = "415572012"
-EXPECTED_PARKING_SERVER = "Exness-MT5Trial14"
-
-
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
@@ -287,10 +283,6 @@ def _slot_registry(env: RunnerEnv, slot_id: str) -> dict[str, Any]:
         "sticky_account_id": record.get("sticky_account_id") or "",
         "active_account_id": binding.get("account_id") or "",
         "active_deployment_id": binding.get("deployment_id") or "",
-        "parking_state": metadata.get("parking_state") or "",
-        "parking_login": metadata.get("parking_login") or "",
-        "parking_is_sticky_owner": metadata.get("parking_is_sticky_owner"),
-        "parking_allow_trading": metadata.get("parking_allow_trading"),
         "last_error": record.get("last_error") or "",
     }
 
@@ -319,17 +311,8 @@ def _slot_health(
     registry_ready = state == "READY"
     sticky_present = bool(str(registry.get("sticky_account_id") or "").strip())
     active_present = bool(str(registry.get("active_account_id") or "").strip())
-    parking_expected = not sticky_present and not active_present
-    parking_contract_ok = not bool(registry.get("parking_is_sticky_owner")) and not bool(registry.get("parking_allow_trading"))
-    parking_config_ok = (
-        str(config.get("login") or "") == EXPECTED_PARKING_LOGIN
-        and str(config.get("server") or "").lower() == EXPECTED_PARKING_SERVER.lower()
-    )
-    parking_log_ok = (
-        bool(log.get("authorized_exness"))
-        and bool(log.get("synchronized_exness"))
-    )
-    broker_seed_ok = (not parking_expected) or (parking_config_ok and parking_log_ok)
+    idle_slot = not sticky_present and not active_present
+    clean_idle_config_ok = (not idle_slot) or str(config.get("login") or "0").strip() in {"", "0"}
     attach_probe = (
         _run_attach_probe(slot_id, timeout_sec, single_call_timeout_ms)
         if run_probe
@@ -344,7 +327,7 @@ def _slot_health(
         and session_ok
         and terminal_path_ok
         and registry_ready
-        and broker_seed_ok
+        and clean_idle_config_ok
         and not bool(log.get("open_account_popup_risk"))
         and not bool(log.get("reconnect_loop_risk"))
         and not active_mismatch
@@ -363,11 +346,8 @@ def _slot_health(
         "registry": registry,
         "config": config,
         "log": log,
-        "parking_contract_ok": parking_contract_ok,
-        "parking_expected": parking_expected,
-        "parking_config_ok": parking_config_ok,
-        "parking_log_ok": parking_log_ok,
-        "broker_seed_ok": broker_seed_ok,
+        "idle_slot": idle_slot,
+        "clean_idle_config_ok": clean_idle_config_ok,
         "attach_probe": attach_probe,
         "registry_ready": registry_ready,
         "runtime_ready": runtime_ready,
@@ -377,10 +357,7 @@ def _slot_health(
             terminal_path_ok=terminal_path_ok,
             registry_ready=registry_ready,
             state=state,
-            broker_seed_ok=broker_seed_ok,
-            parking_expected=parking_expected,
-            parking_config_ok=parking_config_ok,
-            parking_log_ok=parking_log_ok,
+            clean_idle_config_ok=clean_idle_config_ok,
             log=log,
             run_probe=run_probe,
             attach_ok=attach_ok,
@@ -396,10 +373,7 @@ def _skip_reason(
     terminal_path_ok: bool,
     registry_ready: bool,
     state: str,
-    broker_seed_ok: bool,
-    parking_expected: bool,
-    parking_config_ok: bool,
-    parking_log_ok: bool,
+    clean_idle_config_ok: bool,
     log: dict[str, Any],
     run_probe: bool,
     attach_ok: bool,
@@ -413,12 +387,8 @@ def _skip_reason(
         return "terminal_wrong_session"
     if not registry_ready:
         return f"registry_state_{state.lower() or 'unknown'}"
-    if not broker_seed_ok:
-        if parking_expected and not parking_config_ok:
-            return "parking_config_missing_or_wrong"
-        if parking_expected and not parking_log_ok:
-            return "parking_log_not_authorized_or_not_synchronized"
-        return "broker_seed_missing_or_not_authorized"
+    if not clean_idle_config_ok:
+        return "idle_slot_has_account_login"
     if bool(log.get("open_account_popup_risk")):
         return "open_account_popup_or_no_sync_evidence"
     if bool(log.get("reconnect_loop_risk")):
@@ -492,11 +462,7 @@ def main() -> int:
         "probe_enabled": bool(args.probe),
         "running_slots": sum(1 for s in last_slots if s.get("process_ok")),
         "session_ok_slots": sum(1 for s in last_slots if s.get("session_ok")),
-        "broker_seed_ok_slots": sum(1 for s in last_slots if s.get("broker_seed_ok")),
-        "parking_contract_ok_slots": sum(1 for s in last_slots if s.get("parking_contract_ok")),
-        "parking_expected_slots": sum(1 for s in last_slots if s.get("parking_expected")),
-        "parking_config_ok_slots": sum(1 for s in last_slots if s.get("parking_config_ok")),
-        "parking_log_ok_slots": sum(1 for s in last_slots if s.get("parking_log_ok")),
+        "clean_idle_config_ok_slots": sum(1 for s in last_slots if s.get("clean_idle_config_ok")),
         "registry_ready_slots": sum(1 for s in last_slots if s.get("registry_ready")),
         "state_counts": {
             state: sum(1 for s in last_slots if str((s.get("registry") or {}).get("state") or "").upper() == state)

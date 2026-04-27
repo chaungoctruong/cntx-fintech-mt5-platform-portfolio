@@ -26,6 +26,7 @@ def main() -> None:
     catalog = discover_bot_catalog(
         args.root or env.bot_trading_root,
         enabled=bool(env.runner_bot_catalog_enabled),
+        excluded_bots=getattr(env, "runner_bot_catalog_excluded_bots", []),
     )
     print(json.dumps(catalog, indent=2 if args.pretty else None))
 

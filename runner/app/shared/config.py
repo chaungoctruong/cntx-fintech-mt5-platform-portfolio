@@ -189,6 +189,14 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _env_list(name: str, default: str = "") -> list[str]:
+    raw = os.getenv(name)
+    text = str(default if raw is None else raw or "").strip()
+    if not text or text.lower() in {"0", "false", "no", "none", "off"}:
+        return []
+    return [item.strip() for item in text.replace(";", ",").split(",") if item.strip()]
+
+
 class RunnerEnv:
     def __init__(self) -> None:
         self.node_id = _env("NODE_ID") or f"node-{os.getpid()}"
@@ -313,6 +321,18 @@ class RunnerEnv:
         _force_default = _env_int("WARM_POOL_SIZE", 0) == 0
         self.force_cold_start = _env_bool("FORCE_COLD_START", _force_default)
         self.stop_bot_use_soft_detach = _env_bool("STOP_BOT_USE_SOFT_DETACH", True)
+        self.stop_bot_soft_detach_timeout_sec = max(
+            0.5,
+            _env_float("STOP_BOT_SOFT_DETACH_TIMEOUT_SEC", 2.0),
+        )
+        self.stop_bot_hard_kill_on_soft_timeout = _env_bool("STOP_BOT_HARD_KILL_ON_SOFT_TIMEOUT", True)
+        # Product STOP_BOT stops only the bot Python worker and keeps the verified MT5 terminal/account open.
+        # Set STOP_BOT_KEEP_PREPARED_SESSION=1 only for the old prepared-worker reuse mode.
+        self.stop_bot_keep_prepared_session = _env_bool("STOP_BOT_KEEP_PREPARED_SESSION", False)
+        self.stop_bot_strategy_join_timeout_sec = max(
+            0.2,
+            _env_float("STOP_BOT_STRATEGY_JOIN_TIMEOUT_SEC", 1.0),
+        )
         self.force_logout_on_stop = _env_bool("FORCE_LOGOUT_ON_STOP", True)
         self.warm_reinit_after_job = _env_bool("WARM_REINIT_AFTER_JOB", False)
         self.sticky_slot_midnight_release_enabled = _env_bool("STICKY_SLOT_MIDNIGHT_RELEASE_ENABLED", True)
@@ -345,6 +365,31 @@ class RunnerEnv:
         )
 
         self.mt5_boot_timeout_sec = max(5.0, _env_float("MT5_BOOT_TIMEOUT_SEC", 45.0))
+        self.start_bot_interactive_handoff_timeout_sec = min(
+            2.0,
+            max(
+                0.5,
+                _env_float("START_BOT_INTERACTIVE_HANDOFF_TIMEOUT_SEC", 2.0),
+            ),
+        )
+        self.start_bot_interactive_handoff_final_timeout_sec = min(
+            45.0,
+            max(
+                self.start_bot_interactive_handoff_timeout_sec,
+                _env_float(
+                    "START_BOT_INTERACTIVE_HANDOFF_FINAL_TIMEOUT_SEC",
+                    max(30.0, self.warm_pool_refill_sec + 20.0),
+                ),
+            ),
+        )
+        self.start_bot_attached_ready_timeout_sec = max(
+            0.5,
+            _env_float("START_BOT_ATTACHED_READY_TIMEOUT_SEC", 3.0),
+        )
+        self.start_bot_prepared_ready_timeout_sec = max(
+            0.5,
+            _env_float("START_BOT_PREPARED_READY_TIMEOUT_SEC", 2.0),
+        )
         self.mt5_init_boot_wait_sec = max(0.5, _env_float("MT5_INIT_BOOT_WAIT_SEC", 6.0))
         self.mt5_init_poll_sec = max(0.1, _env_float("MT5_INIT_POLL_SEC", 0.5))
         self.mt5_init_retry_count = max(0, _env_int("MT5_INIT_RETRY_COUNT", 2))
@@ -366,7 +411,9 @@ class RunnerEnv:
 
         self.idle_template_mode = True
         self.disable_warm_standby = _env_bool("DISABLE_WARM_STANDBY", False)
-        self.kill_terminal_on_stop = _env_bool("KILL_TERMINAL_ON_STOP", False)
+        # Product STOP_BOT is non-destructive: kill/detach only the bot worker/cmd process, never terminal64.exe.
+        # Keep explicit terminal kills in disconnect/recovery/admin recycle paths instead of honoring KILL_TERMINAL_ON_STOP.
+        self.kill_terminal_on_stop = False
         self.kill_terminal_on_detach = _env_bool("KILL_TERMINAL_ON_DETACH", False)
         self.kill_terminal_on_profile_purge = _env_bool("KILL_TERMINAL_ON_PROFILE_PURGE", True)
 
@@ -377,6 +424,9 @@ class RunnerEnv:
         default_bot_trading_root = (find_project_root().parent / "bot-trading").resolve()
         self.bot_trading_root = str(Path(_env("BOT_TRADING_ROOT", str(default_bot_trading_root))).expanduser().resolve())
         self.runner_bot_catalog_enabled = _env_bool("RUNNER_BOT_CATALOG_ENABLED", True)
+        # XAU-60 is retired from the product catalog by default. Keep this as a config list so
+        # future removals do not require editing the bot package or Linux backend from Windows.
+        self.runner_bot_catalog_excluded_bots = _env_list("RUNNER_BOT_CATALOG_EXCLUDED_BOTS", "XAU-60")
 
         app_dir = Path(__file__).resolve().parents[1]
         project_root = Path(__file__).resolve().parents[2]

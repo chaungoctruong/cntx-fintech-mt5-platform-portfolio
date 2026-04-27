@@ -360,7 +360,17 @@ def hydrate_start_command(command: RunnerCommand, package_payload: dict[str, Any
     }
     merged["deployment_id"] = _string(deployment.get("deployment_id") or package_payload.get("deployment_id") or command.deployment_id)
     merged["runner_id"] = _string(binding.get("runner_id") or deployment.get("runner_id") or command.runner_id)
-    merged["slot_id"] = slot_contract_id(binding.get("slot_id") or deployment.get("slot_id") or command.slot_id)
+    command_slot_id = slot_contract_id(command.slot_id)
+    package_slot_ids = [
+        slot_contract_id(binding.get("slot_id")),
+        slot_contract_id(deployment.get("slot_id")),
+    ]
+    if command_slot_id and any(slot_id and slot_id != command_slot_id for slot_id in package_slot_ids):
+        raise RuntimeError("command_slot_mismatch")
+    # The queued command is the scheduler decision for this execution attempt.
+    # Package binding can lag behind during retries/reconciliation, so it must
+    # not override an explicit command slot.
+    merged["slot_id"] = slot_contract_id(command_slot_id or binding.get("slot_id") or deployment.get("slot_id"))
     merged["trace_id"] = _string(package_payload.get("trace_id") or deployment.get("trace_id") or command.trace_id)
     merged["runner_profile"] = _runner_profile(
         deployment.get("profile_class")
@@ -378,14 +388,26 @@ def hydrate_start_command(command: RunnerCommand, package_payload: dict[str, Any
         "checksum": _string(bot_info.get("checksum")),
     }
     fallback_bot = command.bot
+    fallback_strategy_tags = list(fallback_bot.strategy_tags or []) if fallback_bot else []
+    package_strategy_tags = list(bot_info.get("strategy_tags") or [])
+    fallback_resource_hints = dict(fallback_bot.resource_hints or {}) if fallback_bot else {}
+    package_resource_hints = dict(bot_info.get("resource_hints") or {})
     merged["bot"] = {
         "bot_name": _string(bot_info.get("bot_name") or deployment.get("bot_name") or deployment.get("bot_code")),
         "bot_version": _string(bot_info.get("version") or (fallback_bot.bot_version if fallback_bot else "")),
-        "runtime_language": _runtime_language(bot_info.get("language")).value,
+        "runtime_language": _runtime_language(
+            bot_info.get("language")
+            or bot_info.get("runtime_language")
+            or (fallback_bot.runtime_language.value if fallback_bot else "")
+        ).value,
         "entrypoint": _string(bot_info.get("runtime_entry") or (fallback_bot.entrypoint if fallback_bot else "main.py")),
         "config_path": _string(bot_info.get("default_config_path") or (fallback_bot.config_path if fallback_bot else "")),
-        "profile_class": _runner_profile(bot_info.get("profile_class") or deployment.get("profile_class")),
-        "strategy_tags": list(bot_info.get("strategy_tags") or []),
-        "resource_hints": dict(bot_info.get("resource_hints") or {}),
+        "profile_class": _runner_profile(
+            bot_info.get("profile_class")
+            or deployment.get("profile_class")
+            or (fallback_bot.profile_class.value if fallback_bot else "")
+        ),
+        "strategy_tags": package_strategy_tags or fallback_strategy_tags,
+        "resource_hints": package_resource_hints or fallback_resource_hints,
     }
     return RunnerCommand.model_validate(merged)

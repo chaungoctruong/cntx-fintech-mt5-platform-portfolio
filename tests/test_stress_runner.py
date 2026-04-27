@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import threading
 import time
 import unittest
@@ -25,28 +26,59 @@ class FakeProcessManager:
 
 
 class FakeRuntimeLauncher:
-    def __init__(self, process_manager: FakeProcessManager) -> None:
+    def __init__(self, process_manager: FakeProcessManager, env=None) -> None:
         self._process_manager = process_manager
+        self._env = env
         self._next_pid = 12000
 
     def launch_start(self, command, record):
         self._next_pid += 1
         pid = self._next_pid
         self._process_manager.live_pids.add(pid)
+        active_job_path = record_metadata_path(record.slot_id)
+        if self._env is not None:
+            active_job_path = self._env.active_jobs_dir() / f"{command.account_id}.json"
+            active_job_path.write_text(
+                json.dumps(
+                    {
+                        "account_id": command.account_id,
+                        "deployment_id": command.deployment_id,
+                        "slot_id": record.slot_id,
+                        "pid": pid,
+                        "runtime_state": "bootstrapping",
+                        "terminal_path": record.terminal_path,
+                        "updated_at": time.time(),
+                    }
+                ),
+                encoding="utf-8",
+            )
         return RuntimeLaunchResult(
             slot_id=record.slot_id,
             worker_pid=pid,
             terminal_path=record.terminal_path,
-            active_job_path=record_metadata_path(record.slot_id),
+            active_job_path=active_job_path,
         )
 
     def stop(self, record, *, keep_sticky: bool = True) -> bool:
         if record.worker_pid:
             self._process_manager.live_pids.discard(record.worker_pid)
+        if self._env is not None and record.account_id:
+            (self._env.active_jobs_dir() / f"{record.account_id}.json").unlink(missing_ok=True)
         return True
 
-    def cleanup_slot(self, record) -> None:
+    def cleanup_slot(self, record, *, clear_runtime_snapshot: bool = False) -> None:
+        if self._env is not None and record.account_id:
+            (self._env.active_jobs_dir() / f"{record.account_id}.json").unlink(missing_ok=True)
         return
+
+    def load_active_job(self, profile_id: str) -> dict:
+        if self._env is None:
+            return {}
+        path = self._env.active_jobs_dir() / f"{profile_id}.json"
+        try:
+            return dict(json.loads(path.read_text(encoding="utf-8")))
+        except Exception:
+            return {}
 
 
 def record_metadata_path(slot_id: str):
@@ -67,11 +99,12 @@ class RunnerStressTests(unittest.TestCase):
                 "WORKER_TELEMETRY_SEC": "1",
                 "RUNNER_SCALE_REDIRECT_AT": str(account_count + 4),
                 "RUNNER_SCALE_HARD_LIMIT": str(account_count + 4),
+                "RUNNER_MT5_AUTO_RECOVERY_ENABLED": "0",
             },
         ) as (env, root):
             publisher = InMemoryEventPublisher()
             process_manager = FakeProcessManager()
-            runtime_launcher = FakeRuntimeLauncher(process_manager)
+            runtime_launcher = FakeRuntimeLauncher(process_manager, env)
             state_store = SlotStateStore(root / "slot_registry", env.node_id, "normal")
             manager = RunnerManager(
                 env=env,

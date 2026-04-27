@@ -2,6 +2,7 @@ param(
     [string]$TaskName = "SpiderRunnerWeeklyRecycle",
     [int]$Slots = 15,
     [string]$StartTime = "05:00",
+    [string[]]$DaysOfWeek = @("Saturday", "Sunday"),
     [int]$WarmChartMaxBars = 500,
     [string]$SlotIds = "",
     [string]$ShardName = "",
@@ -38,7 +39,7 @@ if (-not [string]::IsNullOrWhiteSpace($ShardName)) { $arguments += " -ShardName 
 if (-not [string]::IsNullOrWhiteSpace($ReportSuffix)) { $arguments += " -ReportSuffix `"$ReportSuffix`"" }
 if (-not [string]::IsNullOrWhiteSpace($SessionShardManifestPath)) { $arguments += " -SessionShardManifestPath `"$SessionShardManifestPath`"" }
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arguments -WorkingDirectory $repoRoot
-$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At $StartTime
+$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $DaysOfWeek -At $StartTime
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
 $settings.ExecutionTimeLimit = "PT0S"
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest

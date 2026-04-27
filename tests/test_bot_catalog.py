@@ -7,7 +7,12 @@ from types import SimpleNamespace
 
 from tests.test_support import runner_test_env
 
-from runner.control_plane.bot_catalog import available_bot_codes, available_bot_names, discover_bot_catalog
+from runner.control_plane.bot_catalog import (
+    available_bot_codes,
+    available_bot_names,
+    bot_catalog_payload_fields,
+    discover_bot_catalog,
+)
 from runner.control_plane.registration import build_runner_registration_payload
 from runner.models.slot_runtime import SlotRuntimeRecord, SlotState
 
@@ -72,13 +77,33 @@ class BotCatalogTests(unittest.TestCase):
             self.assertNotIn("api_token", rendered)
             self.assertNotIn("password", rendered)
 
-    def test_registration_payload_includes_bot_catalog_for_linux_and_mini_app(self) -> None:
+    def test_discover_bot_catalog_can_exclude_retired_bot(self) -> None:
+        with runner_test_env() as (_env, root):
+            package = root / "bot-trading" / "XAU-60"
+            package.mkdir(parents=True)
+            (package / "bot.json").write_text(
+                json.dumps({"bot_id": "XAU-60", "bot_name": "XAU-60"}),
+                encoding="utf-8",
+            )
+
+            catalog = discover_bot_catalog(root / "bot-trading", excluded_bots=["XAU-60"])
+
+            self.assertEqual(catalog["count"], 0)
+            self.assertEqual(catalog["bots"], [])
+
+    def test_registration_payload_excludes_retired_xau60_bot_for_linux_and_mini_app(self) -> None:
         with runner_test_env(max_slots=1, extra_env={"NODE_ID": "runner-win-01"}) as (env, root):
             bot_root = root / "bot-trading"
-            package = bot_root / "XAU-60"
-            (package / "app").mkdir(parents=True)
-            (package / "app" / "bootstrap.py").write_text(
+            xau_package = bot_root / "XAU-60"
+            safe_package = bot_root / "safe-bot"
+            (xau_package / "app").mkdir(parents=True)
+            (safe_package / "app").mkdir(parents=True)
+            (xau_package / "app" / "bootstrap.py").write_text(
                 'BOT_ID = "XAU-60"\nBOT_NAME = "XAU-60"\nENTRYPOINT = "app.runner_impl:run"\n',
+                encoding="utf-8",
+            )
+            (safe_package / "app" / "bootstrap.py").write_text(
+                'BOT_ID = "safe-bot"\nBOT_NAME = "Safe Bot"\nENTRYPOINT = "app.runner_impl:run"\n',
                 encoding="utf-8",
             )
             env.bot_trading_root = str(bot_root)
@@ -97,10 +122,31 @@ class BotCatalogTests(unittest.TestCase):
                 scale_vps={"accepting_new_accounts": True},
             )
 
-            self.assertEqual(payload["available_bots"], ["XAU-60"])
-            self.assertEqual(payload["available_bot_names"], ["XAU-60"])
+            self.assertEqual(payload["available_bots"], ["safe-bot"])
+            self.assertEqual(payload["available_bot_names"], ["Safe Bot"])
+            self.assertEqual(payload["bot_codes"], ["safe-bot"])
+            self.assertEqual(payload["bot_names"], ["Safe Bot"])
+            self.assertEqual(payload["capabilities"]["available_bots"], ["safe-bot"])
+            self.assertEqual(payload["capabilities"]["bot_codes"], ["safe-bot"])
             self.assertEqual(payload["bot_catalog"]["count"], 1)
-            self.assertEqual(payload["capabilities"]["bot_catalog"]["bots"][0]["bot_name"], "XAU-60")
+            rendered = json.dumps(payload)
+            self.assertIn("Safe Bot", rendered)
+            self.assertNotIn("XAU-60", rendered)
+
+    def test_bot_catalog_payload_fields_are_shared_by_register_and_heartbeat(self) -> None:
+        catalog = {
+            "source": "bot-trading",
+            "count": 1,
+            "bots": [{"bot_id": "gsalgo_mt5_bot", "bot_code": "gsalgo_mt5_bot", "bot_name": "GsAlgo"}],
+        }
+
+        fields = bot_catalog_payload_fields(catalog)
+
+        self.assertEqual(fields["available_bots"], ["gsalgo_mt5_bot"])
+        self.assertEqual(fields["available_bot_names"], ["GsAlgo"])
+        self.assertEqual(fields["bot_codes"], ["gsalgo_mt5_bot"])
+        self.assertEqual(fields["bot_names"], ["GsAlgo"])
+        self.assertEqual(fields["bot_catalog"], catalog)
 
     def test_heartbeat_agent_can_append_bot_catalog(self) -> None:
         from runner.monitoring.heartbeat import HeartbeatAgent
@@ -119,7 +165,11 @@ class BotCatalogTests(unittest.TestCase):
             slot_manager,
             runner_id="runner-win-01",
             interval_sec=3,
-            bot_catalog_provider=lambda: {"source": "bot-trading", "count": 1, "bots": [{"bot_name": "XAU-60"}]},
+            bot_catalog_provider=lambda: {
+                "source": "bot-trading",
+                "count": 1,
+                "bots": [{"bot_code": "gsalgo_mt5_bot", "bot_name": "GsAlgo"}],
+            },
         )
 
         agent.start()
@@ -131,7 +181,11 @@ class BotCatalogTests(unittest.TestCase):
             agent.stop()
 
         self.assertTrue(publisher.events)
-        self.assertEqual(publisher.events[0].payload["bot_catalog"]["bots"][0]["bot_name"], "XAU-60")
+        self.assertEqual(publisher.events[0].payload["bot_catalog"]["bots"][0]["bot_name"], "GsAlgo")
+        self.assertEqual(publisher.events[0].payload["available_bots"], ["gsalgo_mt5_bot"])
+        self.assertEqual(publisher.events[0].payload["available_bot_names"], ["GsAlgo"])
+        self.assertEqual(publisher.events[0].payload["bot_codes"], ["gsalgo_mt5_bot"])
+        self.assertEqual(publisher.events[0].payload["bot_names"], ["GsAlgo"])
 
 
 if __name__ == "__main__":

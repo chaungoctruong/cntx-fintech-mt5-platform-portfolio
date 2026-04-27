@@ -14,7 +14,7 @@ if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
 try:
-    from interactive_mt5_handoff import clear_launch_request, list_pending_requests, write_launch_response
+    from interactive_mt5_handoff import clear_launch_request, list_pending_requests, update_launch_request, write_launch_response
     from interactive_verification_handoff import (
         clear_verification_request,
         list_pending_verification_requests,
@@ -27,7 +27,7 @@ try:
     from runner_live_status import _current_process_session_id, _policy_target_session_id
     from warm_pool_report import build_report
 except Exception:
-    from runner.app.interactive_mt5_handoff import clear_launch_request, list_pending_requests, write_launch_response
+    from runner.app.interactive_mt5_handoff import clear_launch_request, list_pending_requests, update_launch_request, write_launch_response
     from runner.app.interactive_verification_handoff import (
         clear_verification_request,
         list_pending_verification_requests,
@@ -240,13 +240,12 @@ def _mark_running_recovered_slots(
         if str(row.get("mode") or "warm").strip().lower() != "warm":
             continue
         record = store.load(slot_id)
-        if record is None or record.binding is not None or record.state != SlotState.DEGRADED:
-            continue
-        if str(record.metadata.get("warm_guard_recovery_status") or "").strip().upper() != "RECOVERING":
+        if record is None or record.binding is not None or record.state not in {SlotState.DEGRADED, SlotState.BROKEN}:
             continue
         current_pid = int(row.get("pid") or 0)
         missing_pid = int(record.metadata.get("warm_guard_missing_pid") or 0)
-        if missing_pid and current_pid and current_pid == missing_pid:
+        recovery_status = str(record.metadata.get("warm_guard_recovery_status") or "").strip().upper()
+        if recovery_status == "RECOVERING" and missing_pid and current_pid and current_pid == missing_pid:
             continue
         _transition_slot_record(
             store,
@@ -592,6 +591,129 @@ def _verification_worker_log_path(env: RunnerEnv) -> Path:
     return (env.logs_dir / "interactive_verification_worker.log").resolve()
 
 
+def _interactive_start_worker_log_path(env: RunnerEnv) -> Path:
+    return (env.logs_dir / "interactive_start_worker.log").resolve()
+
+
+def _active_job_path_for_launch_request(env: RunnerEnv, request: dict[str, Any]) -> Path:
+    profile_id = str(request.get("profile_id") or request.get("account_id") or "").strip()
+    return env.active_jobs_dir().resolve() / f"{profile_id}.json" if profile_id else Path()
+
+
+def _active_job_worker_pid(path: Path) -> int:
+    if not path or not path.is_file():
+        return 0
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    try:
+        return int(payload.get("pid") or 0) if isinstance(payload, dict) else 0
+    except Exception:
+        return 0
+
+
+def _start_interactive_start_worker(env: RunnerEnv, slot_id: str, request: dict[str, Any]) -> tuple[int, str, str, str]:
+    request = dict(request or {})
+    active_job_path = _active_job_path_for_launch_request(env, request)
+    active_job_path_text = str(active_job_path) if active_job_path else ""
+    profile_id = str(request.get("profile_id") or request.get("account_id") or "").strip()
+    if not profile_id:
+        return 0, "profile_id_missing", "profile_id_missing", active_job_path_text
+    if not active_job_path or not active_job_path.is_file():
+        return 0, "active_job_missing", "active_job_missing", active_job_path_text
+
+    existing_pid = _active_job_worker_pid(active_job_path)
+    if existing_pid and _process_running(existing_pid):
+        update_launch_request(
+            env,
+            slot_id,
+            {
+                "worker_pid": existing_pid,
+                "worker_status": "running",
+                "worker_attached_from": "active_job",
+            },
+        )
+        return existing_pid, "running", "", active_job_path_text
+
+    try:
+        request_pid = int(request.get("worker_pid") or 0)
+    except Exception:
+        request_pid = 0
+    if request_pid and _process_running(request_pid):
+        return request_pid, "running", "", active_job_path_text
+
+    enabled = str(os.getenv("START_BOT_INTERACTIVE_WORKER_ENABLED", "1")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if not enabled:
+        return 0, "interactive_worker_disabled", "interactive_worker_disabled", active_job_path_text
+
+    attempts = int(request.get("worker_start_attempts") or 0)
+    if attempts >= 1 and request_pid:
+        return 0, "worker_exited_before_response", "worker_exited_before_response", active_job_path_text
+
+    log_path = _interactive_start_worker_log_path(env)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    # This is the per-user bot worker/cmd process. It attaches to the existing slot MT5;
+    # STOP_BOT terminates this worker so no bot can keep placing orders after the user turns it off.
+    cmd = [sys.executable, "-m", "runner.app.worker.bootstrap", str(slot_id), profile_id]
+    proc_env = os.environ.copy()
+    proc_env["RUNNER_SLOT_ID"] = str(slot_id)
+    proc_env["RUNNER_PROFILE_ID"] = profile_id
+    proc_env["RUNNER_START_SOURCE"] = "interactive_launch_request"
+    proc_env["RUNNER_REQUIRE_INTERACTIVE_MT5_SESSION"] = "1"
+    target_session_id = request.get("target_session_id")
+    if target_session_id is not None:
+        proc_env["RUNNER_MT5_TARGET_SESSION_ID"] = str(target_session_id)
+    kwargs: dict[str, Any] = {}
+    visible_console = str(os.getenv("START_BOT_VISIBLE_WORKER_CONSOLE", "1")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if os.name == "nt":
+        # START_BOT owns a visible per-user bot cmd process. STOP_BOT kills this
+        # worker process tree only; the existing slot MT5 terminal is preserved.
+        kwargs["creationflags"] = (0x00000010 if visible_console else 0x00000008) | 0x00000200
+    stdout_target: Any = None
+    stderr_target: Any = None
+    stream = None
+    if not visible_console:
+        stream = log_path.open("ab")
+        stdout_target = stream
+        stderr_target = stream
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(APP.parents[1]),
+            stdout=stdout_target,
+            stderr=stderr_target,
+            env=proc_env,
+            **kwargs,
+        )
+    finally:
+        if stream is not None:
+            stream.close()
+    worker_pid = int(proc.pid)
+    update_launch_request(
+        env,
+        slot_id,
+        {
+            "worker_pid": worker_pid,
+            "worker_started_at": time.time(),
+            "worker_status": "started",
+            "worker_start_attempts": attempts + 1,
+            "active_job_path": active_job_path_text,
+        },
+    )
+    return worker_pid, "started", "", active_job_path_text
+
+
 def _start_verification_worker(env: RunnerEnv, job_id: str, request: dict[str, Any] | None = None) -> int:
     request = dict(request or {})
     try:
@@ -887,10 +1009,22 @@ def _guard_cycle(
     for slot_id, request in pending_requests.items():
         ready = slot_id not in missing_after
         error = ""
+        worker_pid = 0
+        worker_status = ""
+        active_job_path_value = ""
         if paused:
             error = pause_reason or "warm_guard_paused"
         elif not ready and repair_slots and slot_id in repair_slots and repair_exit_code:
             error = f"repair_exit_code_{repair_exit_code}"
+        elif ready and str((request or {}).get("request_type") or "").strip().lower() == "start_bot":
+            worker_pid, worker_status, worker_error, active_job_path_value = _start_interactive_start_worker(
+                env,
+                slot_id,
+                request,
+            )
+            if not worker_pid:
+                ready = False
+                error = worker_error or "interactive_start_worker_failed"
         write_launch_response(
             env,
             slot_id,
@@ -903,6 +1037,9 @@ def _guard_cycle(
             current_session_id=current_session_id,
             target_session_id=target_session_id,
             request=request,
+            worker_pid=worker_pid,
+            worker_status=worker_status,
+            active_job_path=active_job_path_value,
         )
         if ready:
             clear_launch_request(env, slot_id)
@@ -944,7 +1081,7 @@ def _sleep_between_guard_cycles(env: RunnerEnv, *, poll_sec: float, elapsed_sec:
     wake_poll_sec = max(0.1, min(float(verification_wake_poll_sec), remaining))
     deadline = time.monotonic() + remaining
     while time.monotonic() < deadline:
-        if list_pending_verification_requests(env):
+        if list_pending_verification_requests(env) or list_pending_requests(env):
             return
         time.sleep(min(wake_poll_sec, max(0.0, deadline - time.monotonic())))
 
@@ -963,8 +1100,8 @@ def main() -> int:
     parser.add_argument(
         "--verification-wake-poll-sec",
         type=float,
-        default=0.5,
-        help="During the guard sleep window, wake early when an interactive verification request appears.",
+        default=0.1,
+        help="During the guard sleep window, wake early when an interactive verification or launch request appears.",
     )
     parser.add_argument("--repair-batch", type=int, default=1, help="Maximum missing warm slots to repair per cycle.")
     parser.add_argument("--repair-cooldown-sec", type=float, default=20.0, help="Per-slot cooldown before retrying repair.")

@@ -8,7 +8,7 @@ import time
 from typing import Any, Iterable
 
 from runner._version import runner_version_info
-from runner.control_plane.bot_catalog import available_bot_codes, available_bot_names, discover_bot_catalog
+from runner.control_plane.bot_catalog import bot_catalog_payload_fields, discover_bot_catalog
 from runner.models.slot_contract import slot_contract_id, slot_control_plane_state, slot_inventory_entry
 from runner.models.slot_runtime import RunnerProfileClass, SlotRuntimeRecord, runner_profile_supports
 
@@ -39,19 +39,12 @@ def _slot_registration(record: SlotRuntimeRecord, *, runner_profile: str, now: f
         "runner_state": inventory["runner_state"],
         "control_plane_state": inventory["control_plane_state"],
         "state_version": inventory["state_version"],
+        "observed_at": now,
+        "updated_at": inventory["updated_at"],
         "sticky_account_id": inventory["sticky_account_id"],
         "active_account_id": inventory["active_account_id"],
         "available_for_new_account": inventory["available_for_new_account"],
     }
-    if inventory.get("parking_state"):
-        metadata["parking_state"] = inventory["parking_state"]
-    if inventory.get("parking_login"):
-        metadata["parking_login"] = inventory["parking_login"]
-    if inventory.get("parking_server"):
-        metadata["parking_server"] = inventory["parking_server"]
-    if inventory.get("parking_state"):
-        metadata["parking_is_sticky_owner"] = inventory["parking_is_sticky_owner"]
-        metadata["parking_allow_trading"] = inventory["parking_allow_trading"]
     if inventory.get("account_id"):
         metadata["account_id"] = inventory["account_id"]
     if inventory.get("deployment_id"):
@@ -88,7 +81,9 @@ def build_runner_registration_payload(
     bot_catalog = discover_bot_catalog(
         getattr(env, "bot_trading_root", ""),
         enabled=bool(getattr(env, "runner_bot_catalog_enabled", True)),
+        excluded_bots=getattr(env, "runner_bot_catalog_excluded_bots", []),
     )
+    catalog_fields = bot_catalog_payload_fields(bot_catalog)
     capabilities = {
         "control_plane_consumer_count": int(env.control_plane_consumer_count),
         "heartbeat_sec": int(env.heartbeat_sec),
@@ -99,7 +94,7 @@ def build_runner_registration_payload(
         "runner_version": version["runner_version"],
         "runner_git_sha": version["runner_git_sha"],
         "runner_build_time": version["runner_build_time"],
-        "bot_catalog": bot_catalog,
+        **catalog_fields,
     }
     return {
         "runner_id": runner_id,
@@ -107,9 +102,7 @@ def build_runner_registration_payload(
         "host": str(env.runner_host or platform.node() or runner_id),
         "status": _runner_status(scale),
         "supported_profiles": _supported_profiles(runner_profile),
-        "available_bots": available_bot_codes(bot_catalog),
-        "available_bot_names": available_bot_names(bot_catalog),
-        "bot_catalog": bot_catalog,
+        **catalog_fields,
         "capability_tags": [
             "windows",
             "runner-cluster",
@@ -124,6 +117,19 @@ def build_runner_registration_payload(
         "slots": slots,
         "version": version,
     }
+
+
+def _registration_signature_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    stable = dict(payload)
+    slots: list[dict[str, Any]] = []
+    for slot in list(payload.get("slots") or []):
+        slot_copy = dict(slot or {})
+        metadata = dict(slot_copy.get("metadata") or {})
+        metadata.pop("observed_at", None)
+        slot_copy["metadata"] = metadata
+        slots.append(slot_copy)
+    stable["slots"] = slots
+    return stable
 
 
 class RunnerRegistrationAgent:
@@ -172,7 +178,7 @@ class RunnerRegistrationAgent:
             records=self._slot_manager.list_records(),
             scale_vps=dict(self._slot_manager.metrics_snapshot().get("scale_vps") or {}),
         )
-        signature = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        signature = json.dumps(_registration_signature_payload(payload), sort_keys=True, separators=(",", ":"))
         if not force and signature == self._last_signature:
             return None
         response = self._backend_client.post_runner_registration(payload)

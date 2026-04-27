@@ -5,7 +5,7 @@ param(
     [double]$RepairCooldownSec = 45,
     [int]$RepairBatch = 1,
     [double]$StableSec = 20,
-    [double]$VerificationWakePollSec = 0.5,
+    [double]$VerificationWakePollSec = 0.1,
     [string]$SlotIds = "",
     [string]$ShardName = "",
     [string]$ReportSuffix = "",

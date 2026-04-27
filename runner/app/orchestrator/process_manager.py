@@ -28,25 +28,30 @@ if str(_app) not in sys.path:
     sys.path.insert(0, str(_app))
 
 
+def _is_mt5_terminal_process(proc: Any) -> bool:
+    try:
+        name = str(proc.name() or "").strip().lower()
+    except Exception:
+        name = ""
+    if name == "terminal64.exe":
+        return True
+    try:
+        exe_name = Path(str(proc.exe() or "")).name.lower()
+    except Exception:
+        exe_name = ""
+    return exe_name == "terminal64.exe"
+
+
 def terminate_worker(pid: int) -> None:
     if not pid:
-        return
-
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                capture_output=True,
-                timeout=5,
-            )
-        except Exception:
-            pass
         return
 
     if psutil:
         try:
             proc = psutil.Process(pid)
-            children = proc.children(recursive=True)
+            if _is_mt5_terminal_process(proc):
+                return
+            children = [child for child in proc.children(recursive=True) if not _is_mt5_terminal_process(child)]
             for child in children:
                 try:
                     child.terminate()
@@ -58,12 +63,26 @@ def terminate_worker(pid: int) -> None:
                 pass
             gone, alive = psutil.wait_procs([*children, proc], timeout=2.0)
             for p in alive:
+                if _is_mt5_terminal_process(p):
+                    continue
                 try:
                     p.kill()
                 except Exception:
                     pass
+            return
         except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return
+
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True,
+                timeout=5,
+            )
+        except Exception:
             pass
+        return
 
 
 class ProcessManager:
@@ -287,7 +306,15 @@ class ProcessManager:
         try:
             kwargs = {}
             if os.name == "nt":
-                kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+                visible_console = os.getenv("START_BOT_VISIBLE_WORKER_CONSOLE", "1").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                )
+                # START_BOT owns a visible per-user bot cmd process. STOP_BOT kills this
+                # worker process tree only; the existing slot MT5 terminal is preserved.
+                kwargs["creationflags"] = (0x00000010 if visible_console else 0x00000008) | 0x00000200
             proc = subprocess.Popen(cmd, env=env, cwd=str(_app), stdout=None, stderr=None, **kwargs)
             with self._lock:
                 self._profile_to_slot_pid[profile_id] = (norm, proc.pid)
@@ -463,7 +490,7 @@ class ProcessManager:
         return True
 
     def forget_busy_slot_after_failed_detach(self, profile_id: str, slot_id: str, pid: int) -> None:
-        """Parking/detach failed: clear busy mapping; do not return slot to warm pool."""
+        """Detach cleanup failed: clear busy mapping; do not return slot to warm pool."""
         norm = self._normalize_slot_id(slot_id)
         if not profile_id or not norm:
             return

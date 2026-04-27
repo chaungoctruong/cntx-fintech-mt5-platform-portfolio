@@ -21,15 +21,12 @@ Current manual tools:
 - `verification_probe.py`: one-shot verification probe harness
 - `verification_stress.py`: parallel verification stress harness
 - `mt5_attach_probe.py`: bounded path + `portable=True` MT5 attach probe for an already-live slot terminal; must be run from the interactive MT5 session
-- `mt5_parking_seed.py`: bounded one-slot parking seed/login probe for an unreserved warm slot; must be run from the interactive MT5 session and reads `PARKING_PASSWORD` only from local env/secret
 - `mt5_runtime_health.py`: read-only MT5 runtime health snapshot and optional sequential attach stress harness; without `--probe` it is safe from Session 0 because it only reads slot registry, terminal process/session ownership, config summaries, and MT5 logs with passwords masked; use `--probe` only from the interactive MT5 session
 - `runner_metrics_report.py`: read-only node observability snapshot writer; writes `runner/logs/runner_metrics.json` from warm-pool reports, slot registry, local job stores, event retry state, and verification lifecycle files without reading credential bundles or emitting secrets
 - `bot_catalog_report.py`: read-only bot-trading catalog scanner; prints the bot names and metadata included in runner registration and heartbeat payloads for Linux/Mini App projection
-- `run_parking_seed_canary.ps1`: Session 2 wrapper that prompts for the parking password without echo, seeds/probes slot-03 then slot-02, and leaves `warm_guard.pause` in place; use `-RelaunchSlot` to restart only the targeted slot after writing parking config when a live Open Account popup is already blocking MT5 attach; use `-AllEligibleSlots` to process every unreserved/non-active slot while skipping sticky/user-owned slots
-- `launch_parking_seed_session.py`: best-effort Session 0 launcher for opening `run_parking_seed_canary.ps1` in the interactive MT5 session without putting the parking password on the command line; fails closed if Windows denies the required session-token privilege
 - `launch_runtime_health_probe_session.py`: best-effort one-slot Session 2 launcher for `mt5_runtime_health --probe`; tries WTS first and can use one-off schtasks fallback, then deletes the temporary task
-- `run_session2_operator_bridge.ps1`: starts an allowlisted Session 2 bridge after a secure parking-password prompt; keeps the password process-local and waits for request files
-- `session2_operator_bridge.py`: Session 2 allowlisted worker for `status`, `parking_seed_canary`, `attach_probe`, and `stop_bridge`
+- `run_session2_operator_bridge.ps1`: starts an allowlisted Session 2 bridge without standby credentials and waits for request files
+- `session2_operator_bridge.py`: Session 2 allowlisted worker for `status`, `attach_probe`, `runtime_health_probe`, and `stop_bridge`
 - `session2_operator_request.py`: Session 0-safe client that writes allowlisted request files for the Session 2 bridge
 - `sandbox_recovery_flow.py`: sandbox MT5 recovery validation harness
 - `04_CAP_NHAT_CODE_KHONG_RESTART.bat`: manual code-only update helper

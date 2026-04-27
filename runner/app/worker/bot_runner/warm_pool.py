@@ -18,17 +18,15 @@ try:
 except Exception:
     from runner.app.worker.mt5_surgeon import sanitize_slot_for_warm_prewarm
 
-try:
-    from worker.parking_policy import record_parking_state, slot_allows_parking
-except Exception:
-    from runner.app.worker.parking_policy import record_parking_state, slot_allows_parking
-
-
 def _warm_inbox_wants_cold_start(job: dict[str, Any], *, first_inbox_job: bool) -> bool:
-    """Kill terminal then full boot (already_initialized=False): reliability over zero-kill hot-swap."""
+    """Return whether a legacy warm-inbox job may use destructive cold start."""
+    cmd = str(job.get("cmd_type") or "").strip().lower()
+    if cmd == "start_bot":
+        # Product START_BOT must attach a new bot worker to the existing slot MT5.
+        # Never honor cold_start/WARM_FORCE_COLD_FIRST_USER_ATTACH here because that kills/reopens terminal64.exe.
+        return False
     if str(job.get("cold_start") or "").strip().lower() in ("1", "true", "yes", "on"):
         return True
-    cmd = str(job.get("cmd_type") or "").strip().lower()
     if cmd == "prepare_account":
         return os.getenv("WARM_PREPARE_ACCOUNT_COLD_START", "1").strip().lower() in ("1", "true", "yes", "on")
     if first_inbox_job and os.getenv("WARM_FORCE_COLD_FIRST_USER_ATTACH", "1").strip().lower() in (
@@ -39,21 +37,6 @@ def _warm_inbox_wants_cold_start(job: dict[str, Any], *, first_inbox_job: bool) 
     ):
         return True
     return False
-
-
-def _usable_parking(cfg: Any) -> bool:
-    if getattr(cfg, "no_parking_mode", False):
-        return False
-    login = int(getattr(cfg, "parking_login", 0) or 0)
-    pw = str(getattr(cfg, "parking_password", "") or "").strip()
-    srv = str(getattr(cfg, "parking_server", "") or "").strip()
-    return bool(
-        getattr(cfg, "parking_enabled", True)
-        and getattr(cfg, "parking_on_soft_detach", True)
-        and login > 0
-        and pw
-        and srv
-    )
 
 
 def _rebuild_idle_warm_terminal(
@@ -70,10 +53,7 @@ def _rebuild_idle_warm_terminal(
     init_retry_count = int(os.getenv("MT5_INIT_RETRY_COUNT", "2"))
     templates_root = str(getattr(env, "templates_root", "") or os.getenv("TEMPLATES_ROOT", "")).strip()
     warm_server = str(getattr(env, "mt5_warm_server", "") or os.getenv("MT5_WARM_SERVER", "")).strip()
-    cfg = _runner_env_storage()
-    parking_allowed, parking_reason = slot_allows_parking(cfg, slot_key)
-    use_parking = _usable_parking(cfg) and parking_allowed
-    server_hint = str(getattr(cfg, "parking_server", "") or "").strip() if use_parking else warm_server
+    server_hint = warm_server
 
     try:
         sanitize_slot_for_warm_prewarm(
@@ -83,13 +63,13 @@ def _rebuild_idle_warm_terminal(
         )
         prepare_files(
             slot_dir,
-            login=int(getattr(cfg, "parking_login", 0) or 0) if use_parking else None,
-            password=str(getattr(cfg, "parking_password", "") or "") if use_parking else None,
+            login=None,
+            password=None,
             server=server_hint,
             templates_root=None,
             kill_first=False,
             warm_mode=True,
-            warm_parking_mode=use_parking,
+            warm_idle_template_mode=False,
             runtime_log=log,
             profile_id="",
             slot_id=slot_key,
@@ -134,36 +114,6 @@ def _rebuild_idle_warm_terminal(
         )
         return False
 
-    if use_parking:
-        try:
-            from worker.mt5_parking import login_parking_for_warm_boot, verify_parking_account_matches_cfg
-        except ImportError:
-            from runner.app.worker.mt5_parking import login_parking_for_warm_boot, verify_parking_account_matches_cfg
-
-        if not login_parking_for_warm_boot(log, cfg):
-            _mark_slot_unhealthy(
-                slot_id,
-                "warm_rebuild_parking_login_failed",
-                log,
-                profile_id="",
-                terminal_path=terminal_path,
-                extra={},
-            )
-            return False
-        if not verify_parking_account_matches_cfg(log, cfg):
-            _mark_slot_unhealthy(
-                slot_id,
-                "warm_rebuild_parking_verify_failed",
-                log,
-                profile_id="",
-                terminal_path=terminal_path,
-                extra={},
-            )
-            return False
-        record_parking_state(cfg, slot_key, "logged_in", reason="warm_rebuild", terminal_path=terminal_path)
-    elif parking_reason:
-        record_parking_state(cfg, slot_key, "not_applied", reason=parking_reason, terminal_path=terminal_path)
-
     return True
 
 
@@ -192,54 +142,8 @@ def _post_job_warm_transition(
             }
         )
 
-    parking_allowed = False
-    parking_reason = "parking_config_unavailable"
-    if cfg is not None:
-        parking_allowed, parking_reason = slot_allows_parking(cfg, slot_key)
-
-    if cfg is not None and _usable_parking(cfg) and not parking_allowed and parking_reason not in {
-        "parking_credentials_missing",
-        "parking_disabled",
-        "no_parking_mode",
-    }:
-        log.info(
-            "[WARM_POOL] skip parking profile slot=%s reason=%s; preserving user-owned terminal state",
-            slot_id,
-            parking_reason,
-        )
-        record_parking_state(cfg, slot_key, "blocked", reason=parking_reason)
-        return True
-
-    if cfg is not None and not _usable_parking(cfg):
-        log.info("[WARM_POOL] rebuild warm terminal slot=%s reason=no_usable_parking", slot_id)
-        return _rebuild_idle_warm_terminal(slot_id, slot_key, slot_dir, env, log)
-
-    try:
-        parking_server = str(getattr(cfg, "parking_server", "") or "").strip() if parking_allowed else ""
-        prepare_files(
-            slot_dir,
-            login=int(getattr(cfg, "parking_login", 0) or 0) if parking_allowed else None,
-            password=str(getattr(cfg, "parking_password", "") or "") if parking_allowed else None,
-            server=parking_server,
-            kill_first=False,
-            warm_mode=True,
-            warm_parking_mode=parking_allowed,
-            runtime_log=log,
-            profile_id="",
-            slot_id=slot_key,
-        )
-        if parking_allowed:
-            record_parking_state(
-                cfg,
-                slot_key,
-                "seeded",
-                reason="post_job_warm_transition",
-                terminal_path=str(Path(slot_dir).resolve() / "terminal64.exe"),
-            )
-        return True
-    except Exception as ex:
-        log.warning("[WARM_POOL] post-job warm prepare_files slot=%s err=%s", slot_id, ex)
-        return _rebuild_idle_warm_terminal(slot_id, slot_key, slot_dir, env, log)
+    log.info("[WARM_POOL] rebuild warm terminal slot=%s reason=idle_template_cleanup", slot_id)
+    return _rebuild_idle_warm_terminal(slot_id, slot_key, slot_dir, env, log)
 
 
 def run_slot_inbox_loop(
@@ -321,10 +225,10 @@ def run_warm_loop(slot_id: str, env, log) -> None:
     cfg0 = _runner_env_storage()
     if getattr(cfg0, "disable_warm_standby", False):
         log.info(
-            "[DISABLE_WARM_STANDBY] warm worker exiting immediately slot_id=%s disable_warm=%s no_parking=%s",
+            "[DISABLE_WARM_STANDBY] warm worker exiting immediately slot_id=%s disable_warm=%s idle_template_mode=%s",
             slot_id,
             getattr(cfg0, "disable_warm_standby", False),
-            getattr(cfg0, "no_parking_mode", False),
+            getattr(cfg0, "idle_template_mode", False),
         )
         return
 

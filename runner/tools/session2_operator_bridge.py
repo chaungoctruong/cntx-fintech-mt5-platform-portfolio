@@ -14,7 +14,7 @@ from runner.app.runner_live_status import _current_process_session_id, _policy_t
 from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
 
 
-ALLOWED_ACTIONS = {"status", "parking_seed_canary", "attach_probe", "runtime_health_probe", "stop_bridge"}
+ALLOWED_ACTIONS = {"status", "attach_probe", "runtime_health_probe", "stop_bridge"}
 
 
 def _repo_root() -> Path:
@@ -64,26 +64,11 @@ def _append_log(env: RunnerEnv, payload: dict[str, Any]) -> None:
 
 
 def _redact(text: str) -> str:
-    password = str(os.getenv("PARKING_PASSWORD") or "")
-    if password:
-        text = text.replace(password, "<redacted>")
     return text
 
 
 def _target_session_id() -> int | None:
     return _policy_target_session_id([_repo_root() / "engineer" / "slots"])
-
-
-def _parking_env_status() -> dict[str, Any]:
-    return {
-        "parking_enabled": os.getenv("PARKING_ENABLED", ""),
-        "parking_login": os.getenv("PARKING_LOGIN", ""),
-        "parking_server": os.getenv("PARKING_SERVER", ""),
-        "parking_password": "<present>" if os.getenv("PARKING_PASSWORD") else "<missing>",
-        "parking_is_sticky_owner": os.getenv("PARKING_IS_STICKY_OWNER", ""),
-        "parking_allow_trading": os.getenv("PARKING_ALLOW_TRADING", ""),
-        "parking_disable_algo": os.getenv("PARKING_DISABLE_ALGO", ""),
-    }
 
 
 def _base_status(env: RunnerEnv) -> dict[str, Any]:
@@ -98,7 +83,6 @@ def _base_status(env: RunnerEnv) -> dict[str, Any]:
         "session_allowed": _session_is_allowed(current_session_id, target_session_id),
         "requests_dir": str(_requests_dir(env)),
         "responses_dir": str(_responses_dir(env)),
-        "parking_env": _parking_env_status(),
         "warm_guard_pause_present": (_repo_root() / "logs" / "warm_guard.pause").is_file(),
         "warm_pool": {
             "running_slots": warm_pool.get("running_slots"),
@@ -138,53 +122,6 @@ def _run_command(cmd: list[str], *, timeout_sec: float, env: dict[str, str] | No
             "stderr": _redact(str(exc.stderr or "")),
             "error": "operator_subprocess_timeout",
         }
-
-
-def _handle_parking_seed_canary(request: dict[str, Any]) -> dict[str, Any]:
-    if not (_repo_root() / "logs" / "warm_guard.pause").is_file():
-        return {"ok": False, "error": "warm_guard_pause_missing"}
-    password = str(os.getenv("PARKING_PASSWORD") or "")
-    if not password:
-        return {"ok": False, "error": "parking_password_missing_in_bridge_process"}
-    script = _repo_root() / "runner" / "tools" / "run_parking_seed_canary.ps1"
-    cmd = [
-        "powershell.exe",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(script),
-        "-UseExistingEnvOnly",
-    ]
-    if bool(request.get("all_eligible", True)):
-        cmd.append("-AllEligibleSlots")
-    else:
-        slot_ids = request.get("slot_ids") or []
-        if isinstance(slot_ids, str):
-            slot_ids = [slot_ids]
-        if slot_ids:
-            cmd.append("-SlotIds")
-            cmd.extend(str(item) for item in slot_ids)
-    if bool(request.get("relaunch_slot", True)):
-        cmd.append("-RelaunchSlot")
-    if bool(request.get("continue_on_failure", False)):
-        cmd.append("-ContinueOnFailure")
-    timeout_sec = float(request.get("timeout_sec") or 900.0)
-    env = os.environ.copy()
-    env.update(
-        {
-            "PARKING_ENABLED": "true",
-            "PARKING_LOGIN": "415572012",
-            "PARKING_SERVER": "Exness-MT5Trial14",
-            "PARKING_IS_STICKY_OWNER": "false",
-            "PARKING_ALLOW_TRADING": "false",
-            "PARKING_DISABLE_ALGO": "true",
-            "PARKING_PASSWORD": password,
-        }
-    )
-    result = _run_command(cmd, timeout_sec=timeout_sec, env=env)
-    result["command"] = [part if part != password else "<redacted>" for part in cmd]
-    return result
 
 
 def _handle_attach_probe(request: dict[str, Any]) -> dict[str, Any]:
@@ -249,8 +186,6 @@ def _handle_request(env: RunnerEnv, request: dict[str, Any]) -> tuple[dict[str, 
         return {**base, **_base_status(env)}, False
     if action == "stop_bridge":
         return {**base, "ok": True, "stopping": True}, True
-    if action == "parking_seed_canary":
-        return {**base, **_handle_parking_seed_canary(request)}, False
     if action == "attach_probe":
         return {**base, **_handle_attach_probe(request)}, False
     if action == "runtime_health_probe":
@@ -330,8 +265,6 @@ def main() -> int:
         raise SystemExit("session2_operator_bridge_requires_interactive_session")
     if target_session_id is not None and not _session_is_allowed(current_session_id, target_session_id):
         raise SystemExit(f"session2_operator_bridge_session_mismatch current={current_session_id} target={target_session_id}")
-    if not os.getenv("PARKING_PASSWORD"):
-        raise SystemExit("session2_operator_bridge_requires_process_env_PARKING_PASSWORD")
     return _run_loop(env, poll_sec=float(args.poll_sec))
 
 

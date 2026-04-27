@@ -40,6 +40,9 @@ class StartupContractsTests(unittest.TestCase):
         self.assertIn("warm_guard_live.log", warm_guard_runtime)
         self.assertIn("warm_guard_live.python.log", warm_guard_runtime)
         self.assertIn("*>> $guardPythonLogPath", warm_guard_runtime)
+        self.assertIn("MT5_WARM_SEED_ACCOUNT_ENABLED", warm_guard_runtime)
+        self.assertIn("MT5_DEMO_TEMPLATE_LOGIN_MODE", warm_guard_runtime)
+        self.assertIn("MT5_WARM_REJECT_NETTING_ACCOUNT", warm_guard_runtime)
 
     def test_watchdog_defaults_to_cluster_mode(self) -> None:
         watchdog = self._read_runner_script("watchdog.py")

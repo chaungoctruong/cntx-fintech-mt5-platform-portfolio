@@ -445,7 +445,7 @@ class RunnerControlPlaneService:
                 if result:
                     return result
                 raise RuntimeError("interactive_verification_missing_result")
-            time.sleep(min(0.2, max(0.05, deadline - time.monotonic())))
+            time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
         clear_verification_request(self._env, job_id)
         raise TimeoutError("interactive_verification_timeout")
 
@@ -754,6 +754,8 @@ class RunnerControlPlaneService:
             if not allowed:
                 if self._verification_dispatch_rejection_is_transient(reason):
                     continue
+                # Linux records and validates the exact runner/slot assigned to a verification job.
+                # A local redirect can verify MT5 successfully but then be rejected by callback slot mismatch.
                 self._fail_pending_verification_dispatch(
                     storage_slot_id=storage_slot_id,
                     payload=payload,
@@ -960,6 +962,8 @@ class RunnerControlPlaneService:
             return SlotFailureCategory.MT5.value
         if "verification_hard_timeout" in lowered or "interactive_verification_timeout" in lowered:
             return SlotFailureCategory.MT5.value
+        if "terminal_log_verification_timeout" in lowered:
+            return SlotFailureCategory.MT5.value
         if "terminal_initialize_failed" in lowered or "ipc" in lowered or "broker_connection_timeout" in lowered:
             return SlotFailureCategory.MT5.value
         if "login_" in lowered and "authorization failed" not in lowered:
@@ -982,6 +986,8 @@ class RunnerControlPlaneService:
             return "interactive_verification_worker_timeout"
         if "interactive_verification_timeout" in lowered:
             return "interactive_verification_timeout"
+        if "terminal_log_verification_timeout" in lowered:
+            return "terminal_log_verification_timeout"
         return "verification_failed"
 
     def _verification_public_failure_metadata(
@@ -1043,6 +1049,14 @@ class RunnerControlPlaneService:
                 "error_code": "RUNNER_SLOT_UNAVAILABLE",
                 "retryable": True,
                 "user_message_key": "runner_slot_unavailable_retry",
+            }
+        if "terminal_log_verification_timeout" in text:
+            return {
+                "failure_kind": "terminal_log_timeout",
+                "failure_category": str(category or SlotFailureCategory.MT5.value),
+                "error_code": "TERMINAL_LOG_TIMEOUT",
+                "retryable": True,
+                "user_message_key": "mt5_terminal_log_timeout_retry",
             }
         if any(
             token in text
@@ -1349,8 +1363,11 @@ class RunnerControlPlaneService:
     def _emit_failure(self, command: RunnerCommand | None, reason: str, *, command_type: str = "", payload: dict[str, Any] | None = None) -> None:
         if self._publisher is None:
             return
+        publish = getattr(self._publisher, "publish_async", None)
+        if not callable(publish):
+            publish = self._publisher.publish
         if command is not None:
-            self._publisher.publish(
+            publish(
                 RunnerEvent(
                     event_type=EventType.COMMAND_REJECTED,
                     trace_id=command.trace_id,
@@ -1365,7 +1382,7 @@ class RunnerControlPlaneService:
                 )
             )
             return
-        self._publisher.publish(
+        publish(
             RunnerEvent(
                 event_type=EventType.RUNTIME_LOG,
                 runner_id=self._env.node_id,
@@ -1450,6 +1467,14 @@ class RunnerControlPlaneService:
             if self._backend_client.enabled:
                 self._backend_client.post_command_delivery(command.command_id, final_status, payload=payload)
             return DeliveryResult(final_status, payload)
+        if existing and str(existing.get("status") or "") == "dispatched":
+            updated_at = float(existing.get("updated_at") or 0.0)
+            fresh_for = max(10.0, float(getattr(self._env, "command_execution_timeout_sec", 180.0) or 180.0))
+            if updated_at > 0.0 and time.time() - updated_at < fresh_for:
+                payload = self._replayed_delivery_payload(command, existing)
+                if self._backend_client.enabled:
+                    self._backend_client.post_command_delivery(command.command_id, "dispatched", payload=payload)
+                return DeliveryResult("dispatched", payload)
 
         dispatched_payload = self._delivery_payload(command)
         self._command_store.put(command.command_id, {"status": "dispatched", **dispatched_payload})

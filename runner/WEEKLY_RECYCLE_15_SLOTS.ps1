@@ -140,6 +140,9 @@ function Set-MT5SessionPolicy {
 }
 
 $python = Resolve-SpiderPython -RepoRoot $repoRoot
+$env:MT5_WARM_SEED_ACCOUNT_ENABLED = "1"
+$env:MT5_DEMO_TEMPLATE_LOGIN_MODE = "1"
+$env:MT5_WARM_REJECT_NETTING_ACCOUNT = "1"
 $env:MT5_WARM_MINIMAL_UI_ENABLED = "1"
 $env:MT5_WARM_CHART_MAX_BARS = [string]$WarmChartMaxBars
 $env:MT5_WARM_OBSERVATION_UI_ENABLED = "0"

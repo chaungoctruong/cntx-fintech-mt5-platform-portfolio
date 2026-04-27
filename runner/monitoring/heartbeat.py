@@ -4,6 +4,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from runner.control_plane.bot_catalog import bot_catalog_payload_fields
 from runner.schemas.events import EventType, RunnerEvent
 
 
@@ -44,10 +45,14 @@ class HeartbeatAgent:
             if self._bot_catalog_provider is not None:
                 try:
                     summary = dict(summary)
-                    summary["bot_catalog"] = self._bot_catalog_provider()
+                    summary.update(bot_catalog_payload_fields(self._bot_catalog_provider()))
                 except Exception as exc:
                     summary = dict(summary)
                     summary["bot_catalog"] = {"source": "bot-trading", "count": 0, "error": str(exc)}
+                    summary["available_bots"] = []
+                    summary["available_bot_names"] = []
+                    summary["bot_codes"] = []
+                    summary["bot_names"] = []
             self._publish_scale_vps_transition(summary)
             self._publish_mt5_recovery_transition(summary)
             self._publish_event(

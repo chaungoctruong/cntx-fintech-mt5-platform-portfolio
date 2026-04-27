@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import time
 import unittest
+import os
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from runner.app.interactive_mt5_handoff import write_launch_request
 from runner.app.interactive_prewarm import _selected_slot_names, _slot_has_core_runtime
 from runner.app.interactive_verification_handoff import (
     load_verification_request,
@@ -21,6 +23,7 @@ from runner.app.warm_slot_guard import (
     _run_repair,
     _sleep_between_guard_cycles,
     _slot_is_idle_warm_candidate,
+    _start_interactive_start_worker,
 )
 from runner.models.slot_runtime import SlotRuntimeRecord, SlotState
 from runner.slot_manager.state_store import SlotStateStore
@@ -270,6 +273,85 @@ class WarmSlotGuardTests(unittest.TestCase):
         self.assertEqual(record.last_reason, "warm_guard_running_slot_recovered")
         self.assertEqual(record.metadata["warm_guard_recovery_status"], "READY")
 
+    def test_running_recovered_slot_promotes_stale_broken_state(self) -> None:
+        with runner_test_env(max_slots=10) as (env, _root):
+            store = SlotStateStore(env.storage_dir / "slot_registry", env.node_id, "normal")
+            store.save(
+                SlotRuntimeRecord(
+                    slot_id="slot_04",
+                    runner_id=env.node_id,
+                    runner_profile="normal",
+                    state=SlotState.BROKEN,
+                    last_reason="warm_guard_slot_repair_failed",
+                    last_error="repair_exit_code_124",
+                    metadata={"warm_guard_recovery_status": "BROKEN"},
+                )
+            )
+
+            recovered = _mark_running_recovered_slots(
+                env,
+                [
+                    {
+                        "slot_id": "slot_04",
+                        "running": True,
+                        "pid": 444,
+                        "active_job": False,
+                        "has_binding": False,
+                        "mode": "warm",
+                        "slot_state": "BROKEN",
+                    }
+                ],
+                ["slot_04"],
+                recovered_at=456.0,
+            )
+
+            record = store.load("slot_04")
+
+        self.assertEqual(recovered, ["slot_04"])
+        self.assertIsNotNone(record)
+        self.assertEqual(record.state, SlotState.READY)
+        self.assertEqual(record.last_reason, "warm_guard_running_slot_recovered")
+        self.assertEqual(record.metadata["warm_guard_recovery_status"], "READY")
+
+    @patch("runner.app.warm_slot_guard.subprocess.Popen")
+    def test_start_launch_request_spawns_worker_inside_interactive_guard(self, popen_mock) -> None:
+        popen_mock.return_value = Mock(pid=23456)
+        with runner_test_env() as (env, _root):
+            active_job = env.active_jobs_dir() / "acc-start.json"
+            active_job.write_text(
+                '{"profile_id":"acc-start","account_id":"acc-start","runtime_state":"interactive_mt5_pending"}',
+                encoding="utf-8",
+            )
+            request = write_launch_request(
+                env,
+                "slot_01",
+                request_type="start_bot",
+                profile_id="acc-start",
+                target_session_id=2,
+            )
+
+            worker_pid, worker_status, error, active_path = _start_interactive_start_worker(
+                env,
+                "slot_01",
+                request,
+            )
+            updated = list((env.interactive_launch_requests_dir()).glob("slot_01.json"))[0].read_text(encoding="utf-8")
+
+        self.assertEqual(worker_pid, 23456)
+        self.assertEqual(worker_status, "started")
+        self.assertEqual(error, "")
+        self.assertTrue(active_path.endswith("acc-start.json"))
+        cmd = popen_mock.call_args.args[0]
+        self.assertEqual(cmd[:3], [__import__("sys").executable, "-m", "runner.app.worker.bootstrap"])
+        self.assertIn("slot_01", cmd)
+        self.assertIn("acc-start", cmd)
+        kwargs = popen_mock.call_args.kwargs
+        if os.name == "nt":
+            self.assertEqual(kwargs["creationflags"], 0x00000010 | 0x00000200)
+        self.assertIsNone(kwargs["stdout"])
+        self.assertIsNone(kwargs["stderr"])
+        self.assertIn('"worker_pid": 23456', updated)
+
     @patch("runner.app.warm_slot_guard.subprocess.Popen")
     def test_process_verification_requests_queues_worker_without_inline_mt5_block(self, popen_mock) -> None:
         popen_mock.return_value = Mock(pid=12345)
@@ -410,6 +492,27 @@ class WarmSlotGuardTests(unittest.TestCase):
                 slot_id="slot-01",
                 account_id="101",
                 bundle={"login": "101", "password": "secret", "server": "Demo"},
+                target_session_id=2,
+            )
+
+            started = time.monotonic()
+            _sleep_between_guard_cycles(
+                env,
+                poll_sec=10.0,
+                elapsed_sec=0.0,
+                verification_wake_poll_sec=0.5,
+            )
+
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_guard_sleep_wakes_early_for_pending_launch_request(self) -> None:
+        with runner_test_env() as (env, _root):
+            write_launch_request(
+                env,
+                "slot-01",
+                request_type="start_bot",
+                profile_id="101",
+                command_id="cmd-wake",
                 target_session_id=2,
             )
 

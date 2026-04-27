@@ -15,13 +15,13 @@ def _runner_env_storage() -> Any:
 
 
 def _warm_inbox_after_ttl(cfg: Any) -> bool:
-    if getattr(cfg, "no_parking_mode", False) or getattr(cfg, "disable_warm_standby", False):
+    if getattr(cfg, "idle_template_mode", False) or getattr(cfg, "disable_warm_standby", False):
         return False
     return True
 
 
 def _warm_inbox_after_detach(cfg: Any) -> bool:
-    if getattr(cfg, "no_parking_mode", False) or getattr(cfg, "disable_warm_standby", False):
+    if getattr(cfg, "idle_template_mode", False) or getattr(cfg, "disable_warm_standby", False):
         return False
     if getattr(cfg, "kill_terminal_on_detach", False):
         return False

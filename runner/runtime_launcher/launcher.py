@@ -7,13 +7,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from runner.app.interactive_mt5_handoff import clear_launch_request, clear_launch_response, write_launch_request
+from runner.app.interactive_mt5_handoff import (
+    clear_launch_request,
+    clear_launch_response,
+    load_launch_response,
+    write_launch_request,
+)
 from runner.app.runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
 from runner.app.orchestrator.process_manager import ProcessManager
 from runner.app.shared.config import RunnerEnv
 from runner.app.shared.execution_artifacts import clear_slot_execution_artifacts
 from runner.models.resource_policy import resolve_runner_resource_policy
 from runner.models.slot_runtime import SlotRuntimeRecord
+from runner.runtime_launcher.snapshot_store import snapshot_path_for_job
 from runner.schemas.commands import RunnerCommand, RuntimeLanguage
 
 
@@ -27,9 +33,12 @@ class RuntimeLaunchResult:
     handoff_pending: bool = False
     attach_existing_terminal: bool = False
     target_session_id: int | None = None
+    ready_timeout_sec: float | None = None
 
 
 class RuntimeLauncher:
+    inline_interactive_handoff_wait_enabled = True
+
     def __init__(self, env: RunnerEnv, process_manager: ProcessManager, log) -> None:
         self._env = env
         self._process_manager = process_manager
@@ -38,6 +47,66 @@ class RuntimeLauncher:
     def _active_job_path(self, profile_id: str) -> Path:
         return self._env.active_jobs_dir().resolve() / f"{profile_id}.json"
 
+    def _pending_start_path(self, profile_id: str) -> Path:
+        return self._env.pending_jobs_dir().resolve() / f"{profile_id}.json"
+
+    def _detach_signal_path(self, profile_id: str) -> Path:
+        return self._env.detach_signals_dir().resolve() / f"{profile_id}.json"
+
+    def _detach_ack_path(self, profile_id: str) -> Path:
+        return self._env.detach_ack_dir().resolve() / f"{profile_id}.json"
+
+    def _clear_detach_artifacts(self, profile_id: str) -> None:
+        profile_id = str(profile_id or "").strip()
+        if not profile_id:
+            return
+        for path in (self._detach_signal_path(profile_id), self._detach_ack_path(profile_id)):
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def cleanup_account_slot(
+        self,
+        *,
+        account_id: str,
+        slot_id: str,
+        deployment_id: str = "",
+        bot_name: str = "",
+        bot_version: str = "",
+        clear_runtime_snapshot: bool = False,
+    ) -> None:
+        account_id = str(account_id or "").strip()
+        slot_id = str(slot_id or "").strip()
+        deployment_id = str(deployment_id or "").strip()
+        if slot_id:
+            clear_launch_request(self._env, slot_id)
+            clear_launch_response(self._env, slot_id)
+            clear_slot_execution_artifacts(self._env, slot_id)
+        if account_id:
+            try:
+                self._active_job_path(account_id).unlink(missing_ok=True)
+            except Exception:
+                pass
+            self._clear_detach_artifacts(account_id)
+        if clear_runtime_snapshot and (deployment_id or account_id):
+            try:
+                runtime_snapshots_dir = (self._env.storage_dir / "runtime_snapshots").resolve()
+                runtime_snapshots_dir.mkdir(parents=True, exist_ok=True)
+                snapshot_path_for_job(
+                    {
+                        "deployment_id": deployment_id,
+                        "account_id": account_id,
+                        "profile_id": account_id,
+                        "strategy_id": bot_name,
+                        "bot_version": bot_version,
+                        "slot_id": slot_id,
+                    },
+                    base_dir=runtime_snapshots_dir,
+                ).unlink(missing_ok=True)
+            except Exception:
+                pass
+
     def load_active_job(self, profile_id: str) -> dict[str, Any]:
         return self._read_json(self._active_job_path(profile_id))
 
@@ -45,6 +114,14 @@ class RuntimeLauncher:
         path = self._active_job_path(profile_id)
         self._write_json(path, payload)
         return path
+
+    def _process_running(self, pid: int) -> bool:
+        if pid <= 0:
+            return False
+        is_running = getattr(self._process_manager, "is_process_running", None)
+        if callable(is_running):
+            return bool(is_running(pid))
+        return True
 
     def _write_json(self, path: Path, payload: dict[str, Any]) -> None:
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -77,6 +154,7 @@ class RuntimeLauncher:
         strategy_params = dict(command.strategy_params or {})
         payload = dict(command.payload or {})
         broker_metadata = dict(command.broker_metadata or {})
+        resource_hints = dict(command.bot.resource_hints or {}) if command.bot is not None else {}
 
         for source in (
             strategy_params.get("symbols"),
@@ -85,6 +163,10 @@ class RuntimeLauncher:
             payload.get("symbol"),
             broker_metadata.get("symbols"),
             broker_metadata.get("symbol"),
+            resource_hints.get("symbols"),
+            resource_hints.get("symbol"),
+            resource_hints.get("default_symbols"),
+            resource_hints.get("default_symbol"),
         ):
             symbols = self._coerce_symbols(source)
             if symbols:
@@ -188,13 +270,21 @@ class RuntimeLauncher:
     def interactive_handoff_decision(self) -> tuple[bool, int | None]:
         return self._interactive_handoff_decision()
 
+    def _interactive_handoff_timeout_sec(self) -> float:
+        try:
+            return max(0.5, float(getattr(self._env, "start_bot_interactive_handoff_timeout_sec", 2.0) or 2.0))
+        except Exception:
+            return 2.0
+
+    def _interactive_handoff_final_timeout_sec(self) -> float:
+        try:
+            configured = float(getattr(self._env, "start_bot_interactive_handoff_final_timeout_sec", 15.0) or 15.0)
+            return max(self._interactive_handoff_timeout_sec(), configured)
+        except Exception:
+            return max(self._interactive_handoff_timeout_sec(), 15.0)
+
     def _interactive_request_expiry(self) -> float:
-        timeout_sec = max(
-            30.0,
-            float(getattr(self._env, "mt5_boot_timeout_sec", 30.0) or 30.0),
-            float(getattr(self._env, "command_execution_timeout_sec", 30.0) or 30.0),
-        )
-        return time.time() + timeout_sec
+        return time.time() + self._interactive_handoff_final_timeout_sec()
 
     def _pending_handoff_result(
         self,
@@ -338,6 +428,94 @@ class RuntimeLauncher:
             attach_existing_terminal=bool(attached_terminal),
         )
 
+    def _prepared_ready_timeout(self) -> float:
+        try:
+            return max(0.5, float(getattr(self._env, "start_bot_prepared_ready_timeout_sec", 0.0) or 0.0))
+        except Exception:
+            return 0.0
+
+    def _attached_ready_timeout(self) -> float:
+        try:
+            return max(0.5, float(getattr(self._env, "start_bot_attached_ready_timeout_sec", 0.0) or 0.0))
+        except Exception:
+            return 0.0
+
+    def _try_start_from_prepared_worker(
+        self,
+        *,
+        command: RunnerCommand,
+        record: SlotRuntimeRecord,
+        payload: dict[str, Any],
+    ) -> RuntimeLaunchResult | None:
+        active_path = self._active_job_path(command.account_id)
+        active = self._read_json(active_path)
+        if not active:
+            return None
+        runtime_state = str(active.get("runtime_state") or "").strip().lower()
+        if runtime_state != "prepared_waiting":
+            return None
+        try:
+            worker_pid = int(active.get("pid") or 0)
+        except Exception:
+            worker_pid = 0
+        if not self._process_running(worker_pid):
+            return None
+        active_slot_id = str(active.get("slot_id") or "").strip()
+        if active_slot_id and active_slot_id != record.slot_id:
+            return None
+        try:
+            expires_at = float(active.get("prepared_expires_at") or 0.0)
+        except Exception:
+            expires_at = 0.0
+        if expires_at > 0.0 and expires_at <= time.time():
+            return None
+
+        terminal_path = str(active.get("terminal_path") or record.terminal_path or "").strip()
+        if not terminal_path:
+            return None
+        payload.update(
+            {
+                "attach_existing_terminal": True,
+                "already_initialized": True,
+                "runtime_attach": "prepared",
+                "runtime_state": "prepared_start_requested",
+                "pid": worker_pid,
+                "spawn_pending": False,
+                "terminal_path": terminal_path,
+            }
+        )
+        self._write_json(self._pending_start_path(command.account_id), payload)
+        active.update(
+            {
+                "runtime_state": "prepared_start_requested",
+                "cmd_id": command.command_id,
+                "cmd_type": "start_bot",
+                "requested_cmd_type": "start_bot",
+                "deployment_id": command.deployment_id,
+                "strategy_id": str(payload.get("strategy_id") or payload.get("bot_code") or "").strip(),
+                "updated_at": time.time(),
+            }
+        )
+        self._write_json(active_path, active)
+        if self._log is not None:
+            self._log.info(
+                "[RUNTIME_LAUNCH] command=start_bot account_id=%s deployment_id=%s slot_id=%s pid=%s source=prepared_worker",
+                command.account_id,
+                command.deployment_id,
+                record.slot_id,
+                worker_pid,
+            )
+        return RuntimeLaunchResult(
+            slot_id=record.slot_id,
+            worker_pid=worker_pid,
+            adapter_pid=None,
+            terminal_path=terminal_path,
+            active_job_path=active_path,
+            handoff_pending=False,
+            attach_existing_terminal=True,
+            ready_timeout_sec=self._prepared_ready_timeout() or 2.0,
+        )
+
     def build_job_payload(
         self,
         command: RunnerCommand,
@@ -398,10 +576,20 @@ class RuntimeLauncher:
 
     def launch_start(self, command: RunnerCommand, record: SlotRuntimeRecord) -> RuntimeLaunchResult:
         profile_id = command.profile_id
+        self._clear_detach_artifacts(profile_id)
         path = self._active_job_path(profile_id)
+        prepared_payload = self.build_job_payload(command, record, attach_existing_terminal=True)
+        prepared_launch = self._try_start_from_prepared_worker(
+            command=command,
+            record=record,
+            payload=prepared_payload,
+        )
+        if prepared_launch is not None:
+            return prepared_launch
+
         handoff_required, target_session_id = self._interactive_handoff_decision()
         if handoff_required:
-            payload = self.build_job_payload(command, record, attach_existing_terminal=True)
+            payload = prepared_payload
             return self.queue_interactive_handoff(
                 record=record,
                 profile_id=profile_id,
@@ -414,14 +602,16 @@ class RuntimeLauncher:
                 target_session_id=target_session_id,
             )
 
-        payload = self.build_job_payload(command, record)
+        # START_BOT is a per-user bot worker attached to the exact slot MT5 that is already open.
+        # Do not spawn/reopen/kill terminal64.exe from the product start path; STOP_BOT kills this worker only.
+        payload = prepared_payload
         self._write_json(path, payload)
         try:
             return self._spawn_runtime_from_payload(
                 payload=payload,
                 record=record,
                 path=path,
-                attached_terminal=False,
+                attached_terminal=True,
             )
         except Exception:
             try:
@@ -455,10 +645,154 @@ class RuntimeLauncher:
             attached_terminal=attached_terminal,
         )
 
+    def _resume_from_interactive_worker_response(
+        self,
+        record: SlotRuntimeRecord,
+        response: dict[str, Any],
+    ) -> RuntimeLaunchResult | None:
+        try:
+            worker_pid = int(response.get("worker_pid") or 0)
+        except Exception:
+            worker_pid = 0
+        if worker_pid <= 0:
+            return None
+        is_running = getattr(self._process_manager, "is_process_running", None)
+        if callable(is_running) and not bool(is_running(worker_pid)):
+            raise RuntimeError("interactive_start_worker_not_running")
+
+        path = self._active_job_path(record.account_id)
+        payload = self._read_json(path)
+        if not payload:
+            raise RuntimeError("interactive_handoff_missing_active_job")
+        runtime_state = str(payload.get("runtime_state") or "").strip().lower()
+        if runtime_state.startswith("fatal_"):
+            raise RuntimeError(f"slot_bootstrap_failed:{runtime_state}")
+        if runtime_state != "running":
+            payload["runtime_state"] = "bootstrapping_attached_terminal"
+        payload["pid"] = worker_pid
+        payload["spawn_pending"] = False
+        payload["attach_existing_terminal"] = True
+        payload["already_initialized"] = True
+        payload["execution_bridge_owner"] = "worker_inline"
+        payload["interactive_worker_spawned"] = True
+        payload["interactive_worker_pid"] = worker_pid
+        payload["interactive_worker_status"] = str(response.get("worker_status") or "").strip()
+        if response.get("target_session_id") is not None:
+            payload["interactive_mt5_target_session_id"] = response.get("target_session_id")
+        self._write_json(path, payload)
+        if self._log is not None:
+            self._log.info(
+                "[RUNTIME_LAUNCH] command=start_bot account_id=%s deployment_id=%s slot_id=%s pid=%s attached_terminal=%s source=interactive_worker",
+                str(payload.get("account_id") or record.account_id or "").strip(),
+                str(payload.get("deployment_id") or record.deployment_id or "").strip(),
+                record.slot_id,
+                worker_pid,
+                True,
+            )
+        return RuntimeLaunchResult(
+            slot_id=record.slot_id,
+            worker_pid=worker_pid,
+            adapter_pid=None,
+            terminal_path=str(payload.get("terminal_path") or record.terminal_path or "").strip(),
+            active_job_path=path,
+            handoff_pending=False,
+            attach_existing_terminal=True,
+            target_session_id=response.get("target_session_id"),
+            ready_timeout_sec=self._attached_ready_timeout() or 3.0,
+        )
+
     def resume_interactive_start(self, record: SlotRuntimeRecord) -> RuntimeLaunchResult:
-        return self.restart_from_active_job(record, attached_terminal=True)
+        response = load_launch_response(self._env, record.slot_id)
+        from_response = self._resume_from_interactive_worker_response(record, response)
+        if from_response is not None:
+            return from_response
+        raise RuntimeError("interactive_start_worker_missing")
+
+    def _request_soft_stop(self, record: SlotRuntimeRecord) -> dict[str, Any] | bool | None:
+        if not bool(getattr(self._env, "stop_bot_use_soft_detach", True)):
+            return None
+        if bool(getattr(self._env, "kill_terminal_on_stop", False)):
+            return None
+        profile_id = str(record.account_id or "").strip()
+        if not profile_id:
+            return None
+        worker_pid = int(record.worker_pid or 0)
+        active = self._read_json(self._active_job_path(profile_id))
+        if worker_pid <= 0:
+            try:
+                worker_pid = int(active.get("pid") or 0)
+            except Exception:
+                worker_pid = 0
+        if not self._process_running(worker_pid):
+            return None
+
+        signal_path = self._detach_signal_path(profile_id)
+        ack_path = self._detach_ack_path(profile_id)
+        try:
+            ack_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        binding = record.binding.to_dict() if record.binding else {}
+        payload = {
+            **binding,
+            "profile_id": profile_id,
+            "account_id": profile_id,
+            "slot_id": record.slot_id,
+            "pid": worker_pid,
+            "terminal_path": record.terminal_path or active.get("terminal_path") or "",
+            "cmd_type": "stop_bot",
+            "requested_cmd_type": "stop_bot",
+            "keep_prepared_session": bool(getattr(self._env, "stop_bot_keep_prepared_session", False)),
+            "strategy_join_timeout_sec": float(getattr(self._env, "stop_bot_strategy_join_timeout_sec", 1.0) or 1.0),
+            "requested_at": time.time(),
+        }
+        self._write_json(signal_path, payload)
+        timeout_sec = max(0.5, float(getattr(self._env, "stop_bot_soft_detach_timeout_sec", 2.0) or 2.0))
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            ack = self._read_json(ack_path)
+            if ack:
+                ok = bool(ack.get("ok"))
+                if self._log is not None:
+                    self._log.info(
+                        "[RUNTIME_LAUNCH] soft_stop_ack account_id=%s slot_id=%s pid=%s ok=%s mode=%s reason=%s",
+                        profile_id,
+                        record.slot_id,
+                        worker_pid,
+                        ok,
+                        str(ack.get("slot_release_mode") or ""),
+                        str(ack.get("reason") or ""),
+                    )
+                return dict(ack) if ok else False
+            time.sleep(0.1)
+        if self._log is not None:
+            self._log.warning(
+                "[RUNTIME_LAUNCH] soft_stop_timeout account_id=%s slot_id=%s pid=%s timeout_sec=%s",
+                profile_id,
+                record.slot_id,
+                worker_pid,
+                timeout_sec,
+            )
+        return False
 
     def stop(self, record: SlotRuntimeRecord, *, keep_sticky: bool = True) -> bool:
+        soft_result = self._request_soft_stop(record)
+        if isinstance(soft_result, dict):
+            clear_launch_request(self._env, record.slot_id)
+            clear_launch_response(self._env, record.slot_id)
+            slot_mode = str(soft_result.get("slot_release_mode") or "").strip().lower()
+            if slot_mode in {"terminal_only", "worker_stopped", "mt5_kept"}:
+                forget_profile = getattr(self._process_manager, "forget_profile", None)
+                if callable(forget_profile) and record.account_id:
+                    forget_profile(record.account_id)
+                self.cleanup_slot(record)
+            return True
+        if soft_result:
+            clear_launch_request(self._env, record.slot_id)
+            clear_launch_response(self._env, record.slot_id)
+            return True
+        if soft_result is False and not bool(getattr(self._env, "stop_bot_hard_kill_on_soft_timeout", True)):
+            return False
         stopped = self._process_manager.stop_by_profile(
             record.account_id,
             slot_id_override=record.slot_id,
@@ -474,11 +808,13 @@ class RuntimeLauncher:
         self.cleanup_slot(record)
         return stopped
 
-    def cleanup_slot(self, record: SlotRuntimeRecord) -> None:
-        clear_launch_request(self._env, record.slot_id)
-        clear_launch_response(self._env, record.slot_id)
-        try:
-            self._active_job_path(record.account_id).unlink(missing_ok=True)
-        except Exception:
-            pass
-        clear_slot_execution_artifacts(self._env, record.slot_id)
+    def cleanup_slot(self, record: SlotRuntimeRecord, *, clear_runtime_snapshot: bool = False) -> None:
+        binding = record.binding
+        self.cleanup_account_slot(
+            account_id=record.account_id,
+            slot_id=record.slot_id,
+            deployment_id=record.deployment_id,
+            bot_name=str(getattr(binding, "bot_name", "") or "") if binding else "",
+            bot_version=str(getattr(binding, "bot_version", "") or "") if binding else "",
+            clear_runtime_snapshot=clear_runtime_snapshot,
+        )

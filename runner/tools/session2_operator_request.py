@@ -38,14 +38,8 @@ def _responses_dir(env: RunnerEnv) -> Path:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Send an allowlisted request to the Session 2 operator bridge.")
-    parser.add_argument("action", choices=["status", "parking_seed_canary", "attach_probe", "runtime_health_probe", "stop_bridge"])
+    parser.add_argument("action", choices=["status", "attach_probe", "runtime_health_probe", "stop_bridge"])
     parser.add_argument("--slot-id", default="")
-    parser.add_argument("--slot-ids", default="")
-    parser.add_argument("--all-eligible", action="store_true")
-    parser.add_argument("--no-all-eligible", action="store_true")
-    parser.add_argument("--relaunch-slot", action="store_true")
-    parser.add_argument("--no-relaunch-slot", action="store_true")
-    parser.add_argument("--continue-on-failure", action="store_true")
     parser.add_argument("--timeout-sec", type=float, default=0.0)
     parser.add_argument("--single-call-timeout-ms", type=int, default=0)
     parser.add_argument("--wait-sec", type=float, default=0.0)
@@ -65,18 +59,6 @@ def main() -> int:
     }
     if args.slot_id:
         payload["slot_id"] = args.slot_id
-    if args.slot_ids:
-        payload["slot_ids"] = [item.strip() for item in args.slot_ids.replace(";", ",").split(",") if item.strip()]
-    if args.all_eligible:
-        payload["all_eligible"] = True
-    if args.no_all_eligible:
-        payload["all_eligible"] = False
-    if args.relaunch_slot:
-        payload["relaunch_slot"] = True
-    if args.no_relaunch_slot:
-        payload["relaunch_slot"] = False
-    if args.continue_on_failure:
-        payload["continue_on_failure"] = True
     if args.timeout_sec > 0:
         payload["timeout_sec"] = float(args.timeout_sec)
     if args.single_call_timeout_ms > 0:
