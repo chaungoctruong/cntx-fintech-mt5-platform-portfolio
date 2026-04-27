@@ -31,14 +31,19 @@ from runner.scale_vps_bridge import evaluate_scale_vps
 from runner.schemas.commands import CommandType, RiskPolicy, RunnerCommand
 from runner.schemas.events import EventType, RunnerEvent
 from runner.state_sync.service import StateSyncService
-from runner.monitoring.mt5_liveness import MT5LivenessState, MT5TerminalLivenessWatchdog
+from runner.monitoring.mt5_liveness import MT5LivenessReport, MT5LivenessState, MT5TerminalLivenessWatchdog
 from runner.services.mt5_recovery_coordinator import MT5RecoveryCoordinator
+from runner.control_plane.bot_catalog import bot_identifier_excluded
 
 
 @dataclass(slots=True)
 class SlotCommandResult:
     record: SlotRuntimeRecord
     message: str = ""
+
+
+class _StartBotFastFailure(RuntimeError):
+    pass
 
 
 def _sticky_release_cutoff_ts(*, timezone_name: str, now_ts: float | None = None) -> float:
@@ -95,6 +100,13 @@ class SlotManager:
         )
         self._lock = threading.RLock()
 
+    def _publish_event(self, event: RunnerEvent) -> None:
+        publish_async = getattr(self._publisher, "publish_async", None)
+        if callable(publish_async):
+            publish_async(event)
+            return
+        self._publisher.publish(event)
+
     def _publish_state_change(self, record: SlotRuntimeRecord, previous: SlotState, reason: str) -> None:
         previous_control_plane = slot_control_plane_state(previous)
         current_control_plane = slot_control_plane_state(record.state)
@@ -114,7 +126,7 @@ class SlotManager:
             "verification_attempt": int(record.metadata.get("verification_attempt") or 0),
             "sticky_account_id": str(record.sticky_account_id or "").strip(),
         }
-        self._publisher.publish(
+        self._publish_event(
             RunnerEvent(
                 event_type=EventType.SLOT_STATE_CHANGED,
                 runner_id=self._runner_id,
@@ -127,7 +139,7 @@ class SlotManager:
             )
         )
         if record.state == SlotState.DEGRADED:
-            self._publisher.publish(
+            self._publish_event(
                 RunnerEvent(
                     event_type=EventType.SLOT_DEGRADED,
                     runner_id=self._runner_id,
@@ -140,7 +152,7 @@ class SlotManager:
                 )
             )
         elif record.state == SlotState.BROKEN:
-            self._publisher.publish(
+            self._publish_event(
                 RunnerEvent(
                     event_type=EventType.SLOT_BROKEN,
                     runner_id=self._runner_id,
@@ -155,15 +167,16 @@ class SlotManager:
             )
 
     def _publish_state_change_async(self, record: SlotRuntimeRecord, previous: SlotState, reason: str) -> None:
+        snapshot = record.clone()
         threading.Thread(
             target=self._publish_state_change,
-            args=(record, previous, reason),
+            args=(snapshot, previous, reason),
             daemon=True,
             name=f"slot_state_change_publish_{record.slot_id}_{record.state.value}",
         ).start()
 
     def _machine(self, record: SlotRuntimeRecord) -> SlotStateMachine:
-        return SlotStateMachine(record, persist=self._state_store.save, emit=self._publish_state_change)
+        return SlotStateMachine(record, persist=self._state_store.save, emit=self._publish_state_change_async)
 
     def metrics_snapshot(self) -> dict[str, Any]:
         from runner.monitoring.log_metrics import LogMetricsCollector
@@ -252,7 +265,7 @@ class SlotManager:
         return released
 
     def _runtime_log(self, record: SlotRuntimeRecord, *, status: str, reason: str = "", message: str = "", payload: dict[str, Any] | None = None) -> None:
-        self._publisher.publish(
+        self._publish_event(
             RunnerEvent(
                 event_type=EventType.RUNTIME_LOG,
                 runner_id=self._runner_id,
@@ -266,8 +279,126 @@ class SlotManager:
             )
         )
 
+    def _publish_bot_start_failed(
+        self,
+        command: RunnerCommand,
+        record: SlotRuntimeRecord,
+        *,
+        reason: str,
+        message: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        self._publish_bot_start_failed_event(
+            trace_id=command.trace_id,
+            command_id=command.command_id,
+            account_id=command.account_id,
+            deployment_id=command.deployment_id,
+            command_type=command.command_type.value,
+            record=record,
+            reason=reason,
+            message=message,
+            payload=payload,
+        )
+
+    def _publish_bot_start_failed_event(
+        self,
+        *,
+        trace_id: str,
+        command_id: str,
+        account_id: str,
+        deployment_id: str,
+        command_type: str,
+        record: SlotRuntimeRecord,
+        reason: str,
+        message: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        failure_reason = str(reason or "bot_start_failed").strip() or "bot_start_failed"
+        failure_payload = {
+            "error_event_type": "BOT_START_FAILED",
+            "reason": failure_reason,
+            "message": str(message or failure_reason).strip(),
+            "runner_state": record.state.value,
+            "storage_slot_id": record.slot_id,
+            "worker_pid": record.worker_pid,
+            "active_job_path": str(self._env.active_jobs_dir().resolve() / f"{account_id}.json"),
+            "execution_snapshot_path": str(self._env.execution_snapshots_dir().resolve() / f"{record.slot_id}.json"),
+        }
+        failure_payload.update(dict(payload or {}))
+        self._publish_event(
+            RunnerEvent(
+                event_type=EventType.RUNTIME_LOG,
+                trace_id=trace_id,
+                command_id=command_id,
+                account_id=account_id,
+                deployment_id=deployment_id,
+                runner_id=self._runner_id,
+                slot_id=slot_contract_id(record.slot_id),
+                command_type=command_type,
+                state=slot_control_plane_state(record.state),
+                status="BOT_START_FAILED",
+                reason=failure_reason,
+                error=failure_reason,
+                message=failure_payload["message"],
+                payload=failure_payload,
+            )
+        )
+
     def _candidate_slots(self) -> list[SlotRuntimeRecord]:
         return [self._records[f"slot_{idx:02d}"] for idx in range(1, self._env.max_slots + 1)]
+
+    def _recover_stale_inactive_execution_record(
+        self,
+        record: SlotRuntimeRecord,
+        report: MT5LivenessReport,
+        *,
+        now: float,
+    ) -> SlotRuntimeRecord | None:
+        if record.state != SlotState.BROKEN:
+            return None
+        if report.reason != "active_job_missing_for_target":
+            return None
+        if report.active_job_present or report.worker_alive or report.adapter_alive:
+            return None
+        if not record.binding:
+            return None
+
+        previous = {
+            "account_id": record.binding.account_id,
+            "deployment_id": record.binding.deployment_id,
+            "command_id": record.binding.command_id,
+            "trace_id": record.binding.trace_id,
+            "worker_pid": record.worker_pid,
+            "terminal_path": record.terminal_path,
+            "last_reason": record.last_reason,
+            "last_error": record.last_error,
+        }
+        self._runtime_log(
+            record,
+            status="execution_snapshot_stale_recovered",
+            reason=report.reason,
+            message="Recovered stale inactive execution record; no active job or worker remained.",
+            payload={"previous": previous, "report": report.to_debug_dict()},
+        )
+        if self._state_sync is not None:
+            self._state_sync.unwatch_slot(record.slot_id)
+        self._risk_guards.pop(record.slot_id, None)
+        self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
+        machine = self._machine(record)
+        machine.transition(
+            SlotState.REBUILDING,
+            reason="execution_snapshot_stale_recovery",
+            metadata={"mt5_liveness": report.to_debug_dict()},
+        )
+        record.clear_binding(keep_sticky=True)
+        record.metadata["execution_snapshot_stale_recovered_at"] = now
+        record.metadata["execution_snapshot_stale_recovered_reason"] = report.reason
+        record.metadata["execution_snapshot_stale_recovered_account_id"] = previous["account_id"]
+        record.metadata["execution_snapshot_stale_recovered_deployment_id"] = previous["deployment_id"]
+        record.metadata["execution_snapshot_stale_recovered_worker_pid"] = previous["worker_pid"]
+        machine = self._machine(record)
+        machine.transition(SlotState.READY, reason="execution_snapshot_stale_recovered")
+        return record.clone()
 
     def _find_active_for_account(self, account_id: str) -> SlotRuntimeRecord | None:
         for record in self._candidate_slots():
@@ -279,14 +410,102 @@ class SlotManager:
                 return record
         return None
 
+    def _find_stop_cleanup_slot(self, command: RunnerCommand) -> SlotRuntimeRecord | None:
+        requested_slot_id = slot_storage_id(command.slot_id) if command.slot_id else ""
+        account_id = str(command.account_id or "").strip()
+        if requested_slot_id:
+            record = self._record_for_slot(requested_slot_id)
+            if record.binding and str(record.binding.account_id or "").strip() != account_id:
+                raise RuntimeError("active_finder_slot_mismatch")
+            sticky_account_id = str(record.sticky_account_id or "").strip()
+            if sticky_account_id and sticky_account_id != account_id and not record.binding:
+                raise RuntimeError("active_finder_slot_mismatch")
+            return record
+        for record in self._candidate_slots():
+            if record.binding and str(record.binding.account_id or "").strip() == account_id:
+                return record
+            if str(record.sticky_account_id or "").strip() == account_id:
+                return record
+        return None
+
+    def _stop_bot_idempotent_cleanup(self, command: RunnerCommand, *, keep_sticky: bool = True) -> SlotCommandResult:
+        with self._lock:
+            record = self._find_stop_cleanup_slot(command)
+            if record is None:
+                raise RuntimeError("account_not_active")
+            if record.binding and str(record.binding.account_id or "").strip() == str(command.account_id or "").strip():
+                if record.state in {SlotState.PREPARING, SlotState.ACTIVE, SlotState.DEGRADED, SlotState.STOPPING}:
+                    raise RuntimeError("account_not_active")
+            cleanup_record = record.clone()
+
+        cleanup_account_slot = getattr(self._runtime_launcher, "cleanup_account_slot", None)
+        if callable(cleanup_account_slot):
+            cleanup_account_slot(
+                account_id=command.account_id,
+                slot_id=cleanup_record.slot_id,
+                deployment_id=command.deployment_id,
+                clear_runtime_snapshot=True,
+            )
+        else:
+            self._runtime_launcher.cleanup_slot(cleanup_record, clear_runtime_snapshot=True)
+
+        if self._state_sync is not None:
+            self._state_sync.unwatch_slot(cleanup_record.slot_id)
+
+        with self._lock:
+            record = self._record_for_slot(cleanup_record.slot_id)
+            if not record.binding:
+                self._risk_guards.pop(record.slot_id, None)
+                record.metadata["stop_bot_idempotent_cleanup_at"] = time.time()
+                record.metadata["stop_bot_idempotent_cleanup_deployment_id"] = command.deployment_id
+                record.metadata["stop_bot_idempotent_cleanup_reason"] = "account_not_active"
+                self._state_store.save(record)
+            result_record = record.clone()
+
+        self._publish_event(
+            RunnerEvent(
+                event_type=EventType.BOT_STOPPED,
+                trace_id=command.trace_id,
+                command_id=command.command_id,
+                account_id=command.account_id,
+                deployment_id=command.deployment_id,
+                runner_id=self._runner_id,
+                slot_id=slot_contract_id(result_record.slot_id),
+                command_type=command.command_type.value,
+                state=slot_control_plane_state(result_record.state),
+                payload={
+                    "stopped": False,
+                    "idempotent": True,
+                    "cleanup": True,
+                    "reason": "account_not_active",
+                    "keep_sticky": keep_sticky,
+                    "storage_slot_id": result_record.slot_id,
+                },
+            )
+        )
+        return SlotCommandResult(record=result_record, message="bot_stop_idempotent_cleanup")
+
     def _available_for_start(self, record: SlotRuntimeRecord, account_id: str) -> bool:
         if record.state in {SlotState.BROKEN, SlotState.REBUILDING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.ACTIVE, SlotState.STOPPING, SlotState.DEGRADED}:
             return False
         if record.binding and record.account_id and record.account_id != account_id:
             return False
+        if record.sticky_account_id and record.sticky_account_id != account_id:
+            return False
         if self._verification_slot_retry_after(record) > time.time():
             return False
         return True
+
+    def _start_unavailable_reason(self, record: SlotRuntimeRecord, account_id: str) -> str:
+        if record.state in {SlotState.BROKEN, SlotState.REBUILDING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.ACTIVE, SlotState.STOPPING, SlotState.DEGRADED}:
+            return f"slot_not_available:{record.state.value}"
+        if record.binding and record.account_id and record.account_id != account_id:
+            return "slot_bound_to_other_account"
+        if record.sticky_account_id and record.sticky_account_id != account_id:
+            return "slot_reserved_for_sticky_account"
+        if self._verification_slot_retry_after(record) > time.time():
+            return "slot_verification_cooldown"
+        return "ok"
 
     def _record_for_slot(self, slot_id: str) -> SlotRuntimeRecord:
         storage_slot_id = slot_storage_id(slot_id)
@@ -379,9 +598,23 @@ class SlotManager:
 
     def _select_slot(self, command: RunnerCommand) -> SlotRuntimeRecord:
         account_id = command.account_id
+        if command.slot_id:
+            requested_slot_id = slot_storage_id(command.slot_id)
+            record = self._record_for_slot(requested_slot_id)
+            reason = self._start_unavailable_reason(record, account_id)
+            if reason != "ok":
+                self._log.warning(
+                    "[SLOT_MANAGER] selected slot rejected account_id=%s deployment_id=%s requested_slot_id=%s reason=%s",
+                    command.account_id,
+                    command.deployment_id,
+                    slot_contract_id(requested_slot_id),
+                    reason,
+                )
+                raise RuntimeError(reason)
+            return record
+
         sticky: SlotRuntimeRecord | None = None
         neutral: SlotRuntimeRecord | None = None
-        reusable: SlotRuntimeRecord | None = None
         for record in self._candidate_slots():
             if not self._available_for_start(record, account_id):
                 continue
@@ -391,14 +624,10 @@ class SlotManager:
             if not record.sticky_account_id and neutral is None:
                 neutral = record
                 continue
-            if reusable is None:
-                reusable = record
         if sticky is not None:
             return sticky
         if neutral is not None:
             return neutral
-        if reusable is not None:
-            return reusable
         raise RuntimeError("no_free_slot")
 
     def _build_binding(self, command: RunnerCommand) -> SlotBinding:
@@ -431,12 +660,165 @@ class SlotManager:
         except Exception:
             return 0.0
 
+    def _interactive_handoff_timeout_sec(self) -> float:
+        try:
+            return max(0.5, float(getattr(self._env, "start_bot_interactive_handoff_timeout_sec", 2.0) or 2.0))
+        except Exception:
+            return 2.0
+
+    def _interactive_handoff_final_timeout_sec(self) -> float:
+        try:
+            configured = float(getattr(self._env, "start_bot_interactive_handoff_final_timeout_sec", 15.0) or 15.0)
+            return max(self._interactive_handoff_timeout_sec(), configured)
+        except Exception:
+            return max(self._interactive_handoff_timeout_sec(), 15.0)
+
     def _interactive_handoff_deadline(self) -> float:
-        return time.time() + max(
-            30.0,
-            float(getattr(self._env, "mt5_boot_timeout_sec", 30.0) or 30.0),
-            float(getattr(self._env, "command_execution_timeout_sec", 30.0) or 30.0),
-        )
+        return time.time() + self._interactive_handoff_final_timeout_sec()
+
+    def _inline_handoff_owned_until(self, record: SlotRuntimeRecord) -> float:
+        try:
+            requested_at = float(record.metadata.get("interactive_handoff_requested_at") or 0.0)
+        except Exception:
+            requested_at = 0.0
+        if requested_at <= 0.0:
+            return 0.0
+        return requested_at + self._interactive_handoff_timeout_sec() + 1.0
+
+    @staticmethod
+    def _interactive_response_text(response: dict[str, Any], key: str) -> str:
+        request = response.get("request") if isinstance(response.get("request"), dict) else {}
+        value = response.get(key)
+        if value is None or value == "":
+            value = request.get(key)
+        return str(value or "").strip()
+
+    @classmethod
+    def _interactive_response_matches(cls, record: SlotRuntimeRecord, response: dict[str, Any]) -> bool:
+        if not response:
+            return False
+        request = response.get("request") if isinstance(response.get("request"), dict) else {}
+        binding = record.binding
+        expected_command_id = str(getattr(binding, "command_id", "") or "").strip() if binding else ""
+        expected_trace_id = str(getattr(binding, "trace_id", "") or "").strip() if binding else ""
+        expected_profile_id = str(record.account_id or "").strip()
+        response_command_id = cls._interactive_response_text(response, "command_id")
+        response_trace_id = cls._interactive_response_text(response, "trace_id")
+        response_profile_id = cls._interactive_response_text(response, "profile_id")
+
+        if expected_command_id and response_command_id != expected_command_id:
+            return False
+        if expected_trace_id and response_trace_id and response_trace_id != expected_trace_id:
+            return False
+        if expected_profile_id and response_profile_id != expected_profile_id:
+            return False
+        try:
+            requested_at = float(record.metadata.get("interactive_handoff_requested_at") or 0.0)
+            processed_at = float(response.get("processed_at") or 0.0)
+        except Exception:
+            requested_at = 0.0
+            processed_at = 0.0
+        if requested_at > 0.0 and processed_at > 0.0 and processed_at + 0.001 < requested_at:
+            return False
+        if request:
+            request_slot = slot_storage_id(request.get("slot_id") or "")
+            if request_slot and request_slot != slot_storage_id(record.slot_id):
+                return False
+        return True
+
+    @staticmethod
+    def _interactive_response_worker_pid(response: dict[str, Any]) -> int:
+        try:
+            return int(response.get("worker_pid") or 0)
+        except Exception:
+            return 0
+
+    def _fail_start_interactive_handoff(self, record: SlotRuntimeRecord, error: str) -> None:
+        error_text = str(error or "interactive_handoff_timeout").strip() or "interactive_handoff_timeout"
+        with self._lock:
+            current = self._record_for_slot(record.slot_id)
+            if current.state != SlotState.PREPARING or not current.binding:
+                if (
+                    not current.binding
+                    and current.state in {SlotState.EMPTY, SlotState.READY, SlotState.BROKEN, SlotState.REBUILDING, SlotState.STOPPED}
+                    and str(current.account_id or "").strip() == str(record.account_id or "").strip()
+                ):
+                    self._runtime_launcher.cleanup_slot(current, clear_runtime_snapshot=True)
+                self._clear_interactive_handoff_metadata(current)
+                self._state_store.save(current)
+                return
+            current.metadata["interactive_handoff_error"] = error_text
+            machine = self._machine(current)
+            machine.transition(
+                SlotState.BROKEN,
+                reason="interactive_handoff_failed",
+                error=error_text,
+                failure_category=SlotFailureCategory.COMMAND,
+            )
+            self._runtime_launcher.cleanup_slot(current, clear_runtime_snapshot=True)
+            current.clear_binding(keep_sticky=True)
+            self._clear_interactive_handoff_metadata(current)
+            machine = self._machine(current)
+            machine.transition(
+                SlotState.REBUILDING,
+                reason="start_bot_interactive_handoff_cleanup",
+                error="",
+                failure_category="",
+            )
+            machine = self._machine(current)
+            machine.transition(
+                SlotState.READY,
+                reason="start_bot_interactive_handoff_failed",
+                error="",
+                failure_category="",
+            )
+
+    def _await_inline_interactive_start(
+        self,
+        *,
+        record: SlotRuntimeRecord,
+        command: RunnerCommand,
+        launch: RuntimeLaunchResult,
+    ) -> SlotCommandResult:
+        deadline_at = time.time() + self._interactive_handoff_timeout_sec()
+        while time.time() < deadline_at:
+            response = load_launch_response(self._env, record.slot_id)
+            if response and not self._interactive_response_matches(record, response):
+                time.sleep(0.05)
+                continue
+            if bool(response.get("accepted")) and bool(response.get("ready")):
+                if self._interactive_response_worker_pid(response) <= 0:
+                    time.sleep(0.05)
+                    continue
+                try:
+                    resumed_launch = self._runtime_launcher.resume_interactive_start(record)
+                except Exception as exc:
+                    error_text = str(exc) or "interactive_handoff_resume_failed"
+                    self._fail_start_interactive_handoff(record, error_text)
+                    raise _StartBotFastFailure(error_text)
+                with self._lock:
+                    current = self._record_for_slot(record.slot_id)
+                    if current.state != SlotState.PREPARING or not current.binding:
+                        self._fail_start_interactive_handoff(current, "interactive_handoff_state_lost")
+                        raise _StartBotFastFailure("interactive_handoff_state_lost")
+                    current.worker_pid = resumed_launch.worker_pid
+                    if resumed_launch.adapter_pid:
+                        current.metadata["adapter_pid"] = resumed_launch.adapter_pid
+                    self._state_store.save(current)
+                return self._activate_started_slot(
+                    record=current,
+                    launch=resumed_launch,
+                    trace_id=command.trace_id,
+                    command_id=command.command_id,
+                    command_type=command.command_type.value,
+                    risk_policy=command.risk_policy,
+                )
+            if response and (response.get("accepted") is False or response.get("error")):
+                error_text = str(response.get("error") or "interactive_handoff_failed").strip()
+                self._fail_start_interactive_handoff(record, error_text)
+                raise _StartBotFastFailure(error_text)
+            time.sleep(0.05)
+        return SlotCommandResult(record=record.clone(), message="interactive_handoff_pending")
 
     @staticmethod
     def _interactive_handoff_metadata(record: SlotRuntimeRecord) -> dict[str, Any]:
@@ -476,16 +858,92 @@ class SlotManager:
         command_type: str,
         risk_policy: RiskPolicy,
     ) -> SlotCommandResult:
-        session = self._execution_adapter.start_or_attach(record, timeout_sec=self._env.mt5_boot_timeout_sec)
+        ready_timeout_sec = getattr(launch, "ready_timeout_sec", None)
+        try:
+            ready_timeout = float(ready_timeout_sec) if ready_timeout_sec is not None else float(self._env.mt5_boot_timeout_sec)
+        except Exception:
+            ready_timeout = float(self._env.mt5_boot_timeout_sec)
         binding = record.binding
         if binding is None:
             raise RuntimeError("slot_binding_missing")
+        account_id = str(binding.account_id or record.account_id or "").strip()
+        deployment_id = str(binding.deployment_id or record.deployment_id or "").strip()
+        storage_slot_id = record.slot_id
+        terminal_path = str(launch.terminal_path or record.terminal_path or "").strip()
+        worker_pid = getattr(launch, "worker_pid", None)
+        adapter_pid = getattr(launch, "adapter_pid", None)
+        profile_class = binding.profile_class
+        session = self._execution_adapter.start_or_attach(record, timeout_sec=ready_timeout)
         with self._lock:
             machine = self._machine(record)
             self._clear_interactive_handoff_metadata(record)
             machine.transition(SlotState.READY, reason="terminal_attached")
             machine.transition(SlotState.ACTIVE, reason="bot_runtime_started")
             self._risk_guards[record.slot_id] = LocalRiskGuard(risk_policy)
+            started_record = record.clone()
+        if worker_pid:
+            try:
+                process_probe = getattr(self._runtime_launcher, "_process_manager", self._process_manager)
+                worker_alive = bool(process_probe.is_process_running(int(worker_pid)))
+            except Exception:
+                worker_alive = True
+            if not worker_alive:
+                reason = "worker_exited_before_bot_started"
+                self._publish_bot_start_failed_event(
+                    trace_id=trace_id,
+                    command_id=command_id,
+                    account_id=account_id,
+                    deployment_id=deployment_id,
+                    command_type=command_type,
+                    record=record,
+                    reason=reason,
+                    message="Bot worker exited before START could be confirmed.",
+                    payload={"terminal_path": terminal_path},
+                )
+                record.metadata["bot_start_failed_published"] = True
+                self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
+                with self._lock:
+                    machine = self._machine(record)
+                    machine.transition(
+                        SlotState.BROKEN,
+                        reason=reason,
+                        error=reason,
+                        failure_category=SlotFailureCategory.COMMAND,
+                    )
+                    record.clear_binding(keep_sticky=True)
+                    machine = self._machine(record)
+                    machine.transition(
+                        SlotState.REBUILDING,
+                        reason="start_bot_failed_cleanup",
+                        error="",
+                        failure_category="",
+                    )
+                    machine = self._machine(record)
+                    machine.transition(SlotState.READY, reason=reason, error="", failure_category="")
+                    self._risk_guards.pop(record.slot_id, None)
+                raise _StartBotFastFailure(reason)
+        self._publish_event(
+            RunnerEvent(
+                event_type=EventType.BOT_STARTED,
+                trace_id=trace_id,
+                command_id=command_id,
+                account_id=account_id,
+                deployment_id=deployment_id,
+                runner_id=self._runner_id,
+                slot_id=slot_contract_id(storage_slot_id),
+                command_type=command_type,
+                state=slot_control_plane_state(SlotState.ACTIVE),
+                payload={
+                    "terminal_path": terminal_path,
+                    "worker_pid": worker_pid,
+                    "adapter_pid": adapter_pid,
+                    "profile_class": profile_class,
+                    "runner_state": SlotState.ACTIVE.value,
+                    "storage_slot_id": storage_slot_id,
+                    "attach_existing_terminal": bool(getattr(launch, "attach_existing_terminal", False)),
+                },
+            )
+        )
         if self._state_sync is not None:
             self._state_sync.watch_slot(session)
             self._state_sync.sync_once(
@@ -495,29 +953,7 @@ class SlotManager:
                 command_type=command_type,
                 force=True,
             )
-        self._publisher.publish(
-            RunnerEvent(
-                event_type=EventType.BOT_STARTED,
-                trace_id=trace_id,
-                command_id=command_id,
-                account_id=record.account_id,
-                deployment_id=record.deployment_id,
-                runner_id=self._runner_id,
-                slot_id=slot_contract_id(record.slot_id),
-                command_type=command_type,
-                state=slot_control_plane_state(record.state),
-                payload={
-                    "terminal_path": launch.terminal_path,
-                    "worker_pid": launch.worker_pid,
-                    "adapter_pid": launch.adapter_pid,
-                    "profile_class": binding.profile_class,
-                    "runner_state": record.state.value,
-                    "storage_slot_id": record.slot_id,
-                    "attach_existing_terminal": bool(getattr(launch, "attach_existing_terminal", False)),
-                },
-            )
-        )
-        return SlotCommandResult(record=record.clone(), message="bot_started")
+        return SlotCommandResult(record=started_record, message="bot_started")
 
     def _activate_recovered_slot(
         self,
@@ -717,6 +1153,25 @@ class SlotManager:
                 )
                 record.last_error = ""
                 record.failure_category = ""
+            elif self._verification_failure_releases_ready(
+                reason=reason,
+                error=error,
+                failure_category=failure_category_value,
+            ):
+                failure_count += 1
+                verification_meta["verification_failure_count"] = failure_count
+                verification_meta["verification_last_failed_at"] = completed_at
+                verification_meta["verification_retry_after"] = 0.0
+                verification_meta["verification_quarantine_reason"] = ""
+                verification_meta["verification_recovered_at"] = completed_at
+                verification_meta["verification_recovered_reason"] = "retryable_verification_failure_released"
+                transition(
+                    SlotState.READY,
+                    transition_reason=reason or "verification_retryable_failed",
+                    metadata=verification_meta,
+                )
+                record.last_error = ""
+                record.failure_category = ""
             else:
                 failure_count += 1
                 verification_meta["verification_failure_count"] = failure_count
@@ -753,6 +1208,11 @@ class SlotManager:
         if publish_record is not None and publish_previous is not None:
             self._publish_state_change(publish_record, publish_previous, publish_reason)
         return result
+
+    @staticmethod
+    def _verification_failure_releases_ready(*, reason: str, error: str, failure_category: str = "") -> bool:
+        lowered = " ".join([str(reason or ""), str(error or ""), str(failure_category or "")]).lower()
+        return "terminal_log_verification_timeout" in lowered
 
     def recover_verification(
         self,
@@ -881,6 +1341,14 @@ class SlotManager:
     def start_bot(self, command: RunnerCommand) -> SlotCommandResult:
         if command.command_type != CommandType.START_BOT:
             raise ValueError("start_bot only accepts START_BOT")
+        bot_identifiers = [
+            command.bot.bot_name if command.bot else "",
+            dict(command.payload or {}).get("bot_code"),
+            dict(command.payload or {}).get("bot_id"),
+            dict(command.payload or {}).get("selected_bot_code"),
+        ]
+        if bot_identifier_excluded(bot_identifiers, getattr(self._env, "runner_bot_catalog_excluded_bots", [])):
+            raise RuntimeError("bot_disabled")
         if not runner_profile_supports(command.bot.profile_class.value if command.bot else "", self._runner_profile):
             raise RuntimeError("runner_profile_capacity_exceeded")
 
@@ -923,8 +1391,23 @@ class SlotManager:
                     self._runner_profile,
                     self._env.max_slots,
                 ).to_dict()
+                handoff_required = False
+                handoff_target_session_id: int | None = None
+                decision = getattr(self._runtime_launcher, "interactive_handoff_decision", None)
+                if callable(decision):
+                    handoff_required, handoff_target_session_id = decision()
+                transition_metadata = None
+                if handoff_required:
+                    transition_metadata = self._interactive_handoff_metadata(record)
+                    transition_metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline()
+                    transition_metadata["interactive_handoff_target_session_id"] = handoff_target_session_id
+                    transition_metadata["interactive_handoff_error"] = ""
                 machine = self._machine(record)
-                machine.transition(SlotState.PREPARING, reason="start_bot_requested")
+                machine.transition(
+                    SlotState.PREPARING,
+                    reason="start_bot_requested",
+                    metadata=transition_metadata,
+                )
             except Exception:
                 self._records[record.slot_id] = previous_record
                 self._state_store.save(previous_record)
@@ -950,8 +1433,11 @@ class SlotManager:
                 if launch.adapter_pid:
                     record.metadata["adapter_pid"] = launch.adapter_pid
                 if launch.handoff_pending:
-                    record.metadata.update(self._interactive_handoff_metadata(record))
-                    record.metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline()
+                    record.metadata.setdefault("interactive_handoff_requested_at", time.time())
+                    current_deadline = float(record.metadata.get("interactive_handoff_deadline_at") or 0.0)
+                    if current_deadline <= time.time():
+                        record.metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline()
+                    record.metadata["interactive_handoff_pending"] = True
                     record.metadata["interactive_handoff_target_session_id"] = launch.target_session_id
                     record.metadata["interactive_handoff_error"] = ""
                 self._state_store.save(record)
@@ -967,6 +1453,8 @@ class SlotManager:
                         "storage_slot_id": record.slot_id,
                     },
                 )
+                if bool(getattr(self._runtime_launcher, "inline_interactive_handoff_wait_enabled", False)):
+                    return self._await_inline_interactive_start(record=record, command=command, launch=launch)
                 return SlotCommandResult(record=record.clone(), message="interactive_handoff_pending")
             return self._activate_started_slot(
                 record=record,
@@ -976,15 +1464,43 @@ class SlotManager:
                 command_type=command.command_type.value,
                 risk_policy=command.risk_policy,
             )
+        except _StartBotFastFailure as exc:
+            if not bool(record.metadata.get("bot_start_failed_published")):
+                self._publish_bot_start_failed(
+                    command,
+                    record,
+                    reason=str(exc) or "bot_start_failed",
+                    message="Bot START failed before runtime activation completed.",
+                )
+                record.metadata["bot_start_failed_published"] = True
+            self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
+            raise
         except Exception as exc:
+            self._publish_bot_start_failed(
+                command,
+                record,
+                reason=str(exc) or "bot_start_failed",
+                message="Bot START failed before runtime activation completed.",
+            )
+            try:
+                self._runtime_launcher.stop(record, keep_sticky=True)
+            except Exception:
+                self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
+            else:
+                self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
             with self._lock:
                 machine = self._machine(record)
-                machine.transition(
-                    SlotState.BROKEN,
-                    reason="start_bot_failed",
-                    error=str(exc),
-                    failure_category=SlotFailureCategory.COMMAND,
-                )
+                record.clear_binding(keep_sticky=True)
+                self._clear_interactive_handoff_metadata(record)
+                self._risk_guards.pop(record.slot_id, None)
+                if record.state != SlotState.READY:
+                    machine.transition(
+                        SlotState.READY,
+                        reason="start_bot_command_failed",
+                        error="",
+                        failure_category="",
+                    )
+                self._state_store.save(record)
             raise
 
     def resume_pending_starts(self) -> list[SlotRuntimeRecord]:
@@ -1046,6 +1562,17 @@ class SlotManager:
                     continue
                 if not bool(record.metadata.get("interactive_handoff_pending")):
                     continue
+                now = time.time()
+                try:
+                    deadline_at = float(record.metadata.get("interactive_handoff_deadline_at") or 0.0)
+                except Exception:
+                    deadline_at = 0.0
+                if (
+                    expected_state == SlotState.PREPARING
+                    and now < self._inline_handoff_owned_until(record)
+                    and not (deadline_at > 0.0 and now >= deadline_at)
+                ):
+                    continue
                 pending_slot_ids.append(record.slot_id)
 
         for slot_id in pending_slot_ids:
@@ -1056,7 +1583,15 @@ class SlotManager:
                         continue
                     response = load_launch_response(self._env, slot_id)
                     deadline_at = float(record.metadata.get("interactive_handoff_deadline_at") or 0.0)
-                    if not (bool(response.get("accepted")) and bool(response.get("ready"))):
+                    if response and not self._interactive_response_matches(record, response):
+                        response = {}
+                    response_ready = bool(response.get("accepted")) and bool(response.get("ready"))
+                    if response_ready and self._interactive_response_worker_pid(response) <= 0:
+                        if deadline_at > 0.0 and time.time() < deadline_at:
+                            continue
+                        response = {**response, "error": "interactive_start_worker_missing"}
+                        response_ready = False
+                    if not response_ready:
                         if deadline_at > 0.0 and time.time() < deadline_at:
                             continue
                         error = str(response.get("error") or "").strip() or timeout_error
@@ -1070,7 +1605,38 @@ class SlotManager:
                             error=error,
                             failure_category=failure_category,
                         )
-                        self._runtime_launcher.cleanup_slot(record)
+                        if failure_category == SlotFailureCategory.COMMAND:
+                            self._publish_bot_start_failed_event(
+                                trace_id=record.binding.trace_id if record.binding else "",
+                                command_id=record.binding.command_id if record.binding else "",
+                                account_id=record.account_id,
+                                deployment_id=record.deployment_id,
+                                command_type=CommandType.START_BOT.value,
+                                record=record,
+                                reason=error,
+                                message="Interactive START handoff did not produce a runnable worker.",
+                            )
+                        self._runtime_launcher.cleanup_slot(
+                            record,
+                            clear_runtime_snapshot=failure_category == SlotFailureCategory.COMMAND,
+                        )
+                        if failure_category == SlotFailureCategory.COMMAND:
+                            record.clear_binding(keep_sticky=True)
+                            self._clear_interactive_handoff_metadata(record)
+                            machine = self._machine(record)
+                            machine.transition(
+                                SlotState.REBUILDING,
+                                reason="start_bot_interactive_handoff_cleanup",
+                                error="",
+                                failure_category="",
+                            )
+                            machine = self._machine(record)
+                            machine.transition(
+                                SlotState.READY,
+                                reason="start_bot_interactive_handoff_failed",
+                                error="",
+                                failure_category="",
+                            )
                         continue
 
                 launch = self._runtime_launcher.resume_interactive_start(record)
@@ -1123,7 +1689,17 @@ class SlotManager:
                         and error_text.startswith("slot_bootstrap_failed:fatal_")
                     )
                     if command_bootstrap_failure:
-                        self._runtime_launcher.cleanup_slot(record)
+                        self._publish_bot_start_failed_event(
+                            trace_id=record.binding.trace_id if record.binding else "",
+                            command_id=record.binding.command_id if record.binding else "",
+                            account_id=record.account_id,
+                            deployment_id=record.deployment_id,
+                            command_type=CommandType.START_BOT.value,
+                            record=record,
+                            reason=error_text,
+                            message="Interactive START worker reported a fatal bootstrap failure.",
+                        )
+                        self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
                         record.clear_binding(keep_sticky=True)
                         self._clear_interactive_handoff_metadata(record)
                         machine = self._machine(record)
@@ -1143,16 +1719,33 @@ class SlotManager:
                         error=error_text,
                         failure_category=failure_category,
                     )
-                    self._runtime_launcher.cleanup_slot(record)
+                    if failure_category == SlotFailureCategory.COMMAND:
+                        self._publish_bot_start_failed_event(
+                            trace_id=record.binding.trace_id if record.binding else "",
+                            command_id=record.binding.command_id if record.binding else "",
+                            account_id=record.account_id,
+                            deployment_id=record.deployment_id,
+                            command_type=CommandType.START_BOT.value,
+                            record=record,
+                            reason=error_text,
+                            message="Interactive START resume failed before runtime activation completed.",
+                        )
+                    self._runtime_launcher.cleanup_slot(
+                        record,
+                        clear_runtime_snapshot=failure_category == SlotFailureCategory.COMMAND,
+                    )
         return resumed
 
     def stop_bot(self, command: RunnerCommand, *, keep_sticky: bool = True) -> SlotCommandResult:
         with self._lock:
             record = self._find_active_for_account(command.account_id)
-            if record is None:
-                raise RuntimeError("account_not_active")
-            machine = self._machine(record)
-            machine.transition(SlotState.STOPPING, reason="stop_bot_requested")
+            if record is not None:
+                if command.slot_id and slot_storage_id(command.slot_id) != slot_storage_id(record.slot_id):
+                    raise RuntimeError("active_finder_slot_mismatch")
+                machine = self._machine(record)
+                machine.transition(SlotState.STOPPING, reason="stop_bot_requested")
+        if record is None:
+            return self._stop_bot_idempotent_cleanup(command, keep_sticky=keep_sticky)
         stopped = self._runtime_launcher.stop(record, keep_sticky=keep_sticky)
         if self._state_sync is not None:
             self._state_sync.unwatch_slot(record.slot_id)
@@ -1162,7 +1755,7 @@ class SlotManager:
             machine = self._machine(record)
             machine.transition(SlotState.READY, reason="stop_bot_completed" if stopped else "stop_bot_noop")
             self._risk_guards.pop(record.slot_id, None)
-        self._publisher.publish(
+        self._publish_event(
             RunnerEvent(
                 event_type=EventType.BOT_STOPPED,
                 trace_id=command.trace_id,
@@ -1309,9 +1902,28 @@ class SlotManager:
                     continue
                 if record.state not in {SlotState.PREPARING, SlotState.READY, SlotState.ACTIVE, SlotState.DEGRADED, SlotState.BROKEN}:
                     continue
+                if record.failure_category == SlotFailureCategory.COMMAND and record.state in {
+                    SlotState.PREPARING,
+                    SlotState.BROKEN,
+                }:
+                    continue
+                if record.state in {SlotState.PREPARING, SlotState.REBUILDING} and bool(
+                    record.metadata.get("interactive_handoff_pending")
+                ):
+                    try:
+                        deadline_at = float(record.metadata.get("interactive_handoff_deadline_at") or 0.0)
+                    except Exception:
+                        deadline_at = 0.0
+                    if deadline_at <= 0.0 or now < deadline_at:
+                        continue
                 report = self._mt5_liveness.inspect_record(record)
                 record.metadata["mt5_liveness"] = report.to_debug_dict()
                 self._state_store.save(record)
+
+                stale_recovered = self._recover_stale_inactive_execution_record(record, report, now=now)
+                if stale_recovered is not None:
+                    recovered.append(stale_recovered)
+                    continue
 
                 if report.state == MT5LivenessState.HEALTHY:
                     record.metadata["mt5_recovery_status"] = "healthy"

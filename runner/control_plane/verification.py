@@ -66,6 +66,32 @@ def _process_exists(pid: int) -> bool:
     return True
 
 
+def _slot_terminal_process_ids(slot_dir: str | Path, terminal_path: str | Path) -> list[int]:
+    if psutil is None:
+        return []
+    try:
+        slot_root = Path(slot_dir).resolve()
+        terminal = Path(terminal_path).resolve()
+    except Exception:
+        return []
+    if not slot_root:
+        return []
+    pids: list[int] = []
+    for proc in psutil.process_iter(attrs=["pid", "exe"]):
+        try:
+            exe = proc.info.get("exe")
+            if not exe:
+                continue
+            if Path(str(exe)).resolve() != terminal:
+                continue
+            pids.append(int(proc.info.get("pid") or proc.pid))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        except Exception:
+            continue
+    return sorted(pid for pid in pids if pid > 0)
+
+
 def _verification_lock_owner_pid(lock_path: Path) -> int:
     try:
         payload = json.loads(lock_path.read_text(encoding="utf-8"))
@@ -663,14 +689,16 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                     self._set_phase(payload, "mt5_init_lock_acquired", mt5_init_lock_path=lock_path)
                     terminal_was_running = _terminal_running(terminal_path)
                     log_fast_path = self._log_fast_path_enabled() and bool(login and password and server)
-                    warm_attach = terminal_was_running and self._warm_attach_enabled() and not log_fast_path
+                    warm_attach = terminal_was_running and self._warm_attach_enabled()
                     initialized = False
                     warm_attach_timeout_sec = min(
                         init_timeout_sec,
                         max(1.0, float(getattr(self._env, "verification_warm_attach_timeout_sec", 5.0) or 5.0)),
                     )
-                    if terminal_was_running and log_fast_path:
-                        self._set_phase(payload, "warm_attach_skipped_for_terminal_log_fast_path", terminal_running=True)
+                    if terminal_was_running and log_fast_path and warm_attach:
+                        self._set_phase(payload, "warm_attach_preferred_over_terminal_log_fast_path", terminal_running=True)
+                    elif terminal_was_running and log_fast_path:
+                        self._set_phase(payload, "warm_attach_disabled_for_terminal_log_fast_path", terminal_running=True)
                     elif terminal_was_running and not warm_attach:
                         self._set_phase(payload, "warm_attach_skipped", terminal_running=True)
                     if warm_attach and login and password and server:
@@ -735,9 +763,31 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                             payload["reason"] = template_error
                             self._set_phase(payload, "terminal_template_invalid", terminal_template_error=template_error)
                             return payload
+                        cold_boot_reason = "terminal_missing"
+                        if terminal_was_running:
+                            if warm_attach:
+                                cold_boot_reason = "warm_attach_failed"
+                            else:
+                                cold_boot_reason = "warm_attach_disabled"
                         if log_fast_path:
-                            self._set_phase(payload, "slot_cleanup_start", cleanup_mode="terminal_log_fast_path")
-                            with self._trace_step(payload, "slot_cleanup_runtime_fast"):
+                            old_terminal_pids = _slot_terminal_process_ids(slot_dir, terminal_path)
+                            self._set_phase(
+                                payload,
+                                "slot_cleanup_start",
+                                cleanup_mode="terminal_log_fast_path",
+                                terminal_running=terminal_was_running,
+                                old_terminal_pids=old_terminal_pids,
+                                recycle_reason=cold_boot_reason,
+                                recycle_component="AccountVerifier.verify",
+                            )
+                            with self._trace_step(
+                                payload,
+                                "slot_cleanup_runtime_fast",
+                                terminal_running=terminal_was_running,
+                                old_terminal_pids=old_terminal_pids,
+                                recycle_reason=cold_boot_reason,
+                                recycle_component="AccountVerifier.verify",
+                            ):
                                 try:
                                     kill_existing_terminal(slot_dir)
                                 except Exception:
@@ -824,6 +874,7 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                                 password="",
                                 server="",
                             )
+                            payload["new_terminal_pids"] = _slot_terminal_process_ids(slot_dir, terminal_path)
                             if spawned:
                                 self._set_phase(payload, "terminal_log_fast_path_wait")
                                 status, line, elapsed_ms = _wait_for_terminal_login_log(
@@ -834,6 +885,7 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                                     timeout_sec=log_timeout_value,
                                 )
                                 payload["terminal_log_elapsed_ms"] = elapsed_ms
+                                payload["terminal_process_ids"] = _slot_terminal_process_ids(slot_dir, terminal_path)
                                 if status == "authorized":
                                     payload["verified"] = True
                                     payload["reason"] = "ok"

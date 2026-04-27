@@ -11,7 +11,11 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from runner.app.interactive_verification_handoff import load_verification_request, write_verification_response
+from runner.app.interactive_verification_handoff import (
+    list_pending_verification_requests,
+    load_verification_request,
+    write_verification_response,
+)
 from runner.app.shared.config import ensure_required_env, load_env
 from runner.control_plane.client import LinuxBackendClient, hydrate_start_command, resolve_runner_command
 from runner.control_plane.idempotency import FileBackedIdempotencyStore
@@ -257,6 +261,34 @@ class TimeoutVerifier:
         }
 
 
+class TerminalLogTimeoutVerifier:
+    def verify(self, bundle: dict) -> dict:
+        return {
+            "verified": False,
+            "reason": "terminal_log_verification_timeout",
+            "slot_id": str(bundle.get("slot_id") or "slot-01"),
+            "runner_id": str(bundle.get("runner_id") or "test-node"),
+            "phase": "terminal_log_verification_timeout",
+            "terminal_running": True,
+            "terminal_log_elapsed_ms": 20094,
+            "terminal_info": {"terminal_build": 5800},
+        }
+
+
+class TerminalInitializeFailedVerifier:
+    def verify(self, bundle: dict) -> dict:
+        return {
+            "verified": False,
+            "reason": "terminal_initialize_failed:-10001:IPC send failed",
+            "slot_id": str(bundle.get("slot_id") or "slot-01"),
+            "runner_id": str(bundle.get("runner_id") or "test-node"),
+            "phase": "mt5_initialize_failed",
+            "mt5_last_error": "-10001:IPC send failed",
+            "terminal_running": False,
+            "terminal_info": {"terminal_build": 5800},
+        }
+
+
 class SlowVerificationSlotManager(FakeVerificationSlotManager):
     def __init__(self) -> None:
         super().__init__()
@@ -422,6 +454,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
                     runner_profile="normal",
                     state=SlotState.READY,
                     sticky_account_id="1",
+                    updated_at=1234.5,
                 ),
                 SlotRuntimeRecord(
                     slot_id="slot_02",
@@ -443,6 +476,8 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertEqual(len(payload["slots"]), 2)
             self.assertEqual(payload["slots"][0]["slot_id"], "slot-01")
             self.assertEqual(payload["slots"][0]["status"], "ready")
+            self.assertIn("observed_at", payload["slots"][0]["metadata"])
+            self.assertEqual(payload["slots"][0]["metadata"]["updated_at"], 1234.5)
             self.assertEqual(payload["slots"][0]["metadata"]["sticky_account_id"], "1")
             self.assertFalse(payload["slots"][0]["metadata"]["available_for_new_account"])
             self.assertNotIn("account_id", payload["slots"][0]["metadata"])
@@ -536,15 +571,15 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             },
         ) as (env, root):
             backend = CaptureBackendClient(env)
+            record = SlotRuntimeRecord(
+                slot_id="slot_01",
+                runner_id=env.node_id,
+                runner_profile="normal",
+                state=SlotState.READY,
+                updated_at=1234.5,
+            )
             slot_manager = SimpleNamespace(
-                list_records=lambda: [
-                    SlotRuntimeRecord(
-                        slot_id="slot_01",
-                        runner_id=env.node_id,
-                        runner_profile="normal",
-                        state=SlotState.READY,
-                    )
-                ],
+                list_records=lambda: [record],
                 metrics_snapshot=lambda: {"scale_vps": {"accepting_new_accounts": True}},
             )
             agent = RunnerRegistrationAgent(
@@ -584,6 +619,27 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertEqual(hydrated.account.server, "Exness-MT5Real8")
         self.assertEqual(hydrated.bot.config_path, "config/default.json")
         self.assertEqual(hydrated.broker_metadata["binding_state"], "active")
+
+    def test_hydrate_start_command_rejects_package_slot_conflict_with_queue_slot(self) -> None:
+        row = linux_command_row()
+        row["slot_id"] = "slot-06"
+        base = resolve_runner_command(row)
+        package = linux_package_response()
+        package["binding"] = dict(package["binding"], slot_id="slot-02")
+        package["deployment"] = dict(package["deployment"], slot_id="slot-02")
+
+        with self.assertRaisesRegex(RuntimeError, "command_slot_mismatch"):
+            hydrate_start_command(base, package)
+
+    def test_hydrate_start_command_preserves_command_resource_hints_when_package_empty(self) -> None:
+        base = resolve_runner_command(linux_command_row())
+        package = linux_package_response()
+        package["bot"] = dict(package["bot"])
+        package["bot"]["resource_hints"] = {}
+
+        hydrated = hydrate_start_command(base, package)
+
+        self.assertEqual(hydrated.bot.resource_hints, {"cpu": "light"})
 
     def test_start_bot_hydrates_package_and_updates_delivery(self) -> None:
         with runner_test_env(
@@ -885,6 +941,116 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertEqual(payload["failure_kind"], "mt5_temporary_unavailable")
             self.assertEqual(payload["user_message_key"], "mt5_temporary_unavailable")
             self.assertIn(("slot-01", "506", "verification_subprocess_timeout"), manager.slot_manager.recover_calls)
+
+    def test_terminal_log_verification_timeout_callbacks_retryable_without_slot_recovery(self) -> None:
+        with runner_test_env() as (env, root):
+            slot_manager = FakeVerificationSlotManager()
+            manager = FakeManager(slot_manager=slot_manager)
+            backend = FakeBackendClient(
+                account_bundle={
+                    "account_id": 101,
+                    "broker": "exness",
+                    "server": "Exness-MT5Real8",
+                    "login": "50123456",
+                    "password": "DummyPass!2026",
+                    "sticky_binding": {"runner_id": env.node_id, "slot_id": "slot-03"},
+                }
+            )
+            service = RunnerControlPlaneService(env, manager, backend_client=backend, verifier=TerminalLogTimeoutVerifier())
+
+            result = service.handle_verification_message(
+                {"account_id": "101", "job_id": 507, "runner_id": env.node_id, "slot_id": "slot-03"}
+            )
+            service._join_verification_cleanup_for_tests()
+
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error_text"], "terminal_log_verification_timeout")
+            payload = backend.verification_results[-1]["payload"]
+            self.assertEqual(payload["error_code"], "TERMINAL_LOG_TIMEOUT")
+            self.assertEqual(payload["failure_kind"], "terminal_log_timeout")
+            self.assertTrue(payload["retryable"])
+            self.assertEqual(slot_manager.finish_calls[-1], ("slot-03", False, "terminal_log_verification_timeout", "terminal_log_verification_timeout", "mt5_failure"))
+            self.assertEqual(slot_manager.recover_calls, [])
+
+    def test_interactive_terminal_log_timeout_clears_pending_verification_requests(self) -> None:
+        with runner_test_env(extra_env={"RUNNER_INTERACTIVE_VERIFICATION_HANDOFF_ENABLED": "1"}) as (env, root):
+            manager = FakeManager()
+            backend = FakeBackendClient(
+                account_bundle={
+                    "account_id": 101,
+                    "broker": "exness",
+                    "server": "Exness-MT5Real8",
+                    "login": "50123456",
+                    "password": "DummyPass!2026",
+                    "sticky_binding": {"runner_id": env.node_id, "slot_id": "slot-03"},
+                }
+            )
+            service = RunnerControlPlaneService(env, manager, backend_client=backend, verifier=FakeVerifier())
+            result_holder: dict[str, dict] = {}
+
+            def _run() -> None:
+                result_holder["result"] = service.handle_verification_message(
+                    {"account_id": "101", "job_id": 508, "runner_id": env.node_id, "slot_id": "slot-03"}
+                )
+
+            thread = threading.Thread(target=_run)
+            thread.start()
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not load_verification_request(env, "508"):
+                time.sleep(0.02)
+            self.assertTrue(load_verification_request(env, "508"))
+            write_verification_response(
+                env,
+                "508",
+                accepted=True,
+                result={
+                    "verified": False,
+                    "reason": "terminal_log_verification_timeout",
+                    "slot_id": "slot-03",
+                    "runner_id": env.node_id,
+                    "phase": "terminal_log_verification_timeout",
+                    "terminal_running": True,
+                    "terminal_log_elapsed_ms": 20094,
+                },
+                current_session_id=2,
+                target_session_id=2,
+            )
+            thread.join(timeout=5.0)
+            service._join_verification_cleanup_for_tests()
+
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(result_holder["result"]["ok"])
+            self.assertEqual(result_holder["result"]["error_text"], "terminal_log_verification_timeout")
+            self.assertEqual(list_pending_verification_requests(env), {})
+            self.assertFalse(load_verification_request(env, "508"))
+            self.assertFalse(any(env.interactive_verification_requests_dir().glob("*.json")))
+
+    def test_terminal_unhealthy_verification_failure_requests_recovery_for_only_that_slot(self) -> None:
+        with runner_test_env() as (env, root):
+            slot_manager = FakeVerificationSlotManager()
+            manager = FakeManager(slot_manager=slot_manager)
+            backend = FakeBackendClient(
+                account_bundle={
+                    "account_id": 101,
+                    "broker": "exness",
+                    "server": "Exness-MT5Real8",
+                    "login": "50123456",
+                    "password": "DummyPass!2026",
+                    "sticky_binding": {"runner_id": env.node_id, "slot_id": "slot-03"},
+                }
+            )
+            service = RunnerControlPlaneService(env, manager, backend_client=backend, verifier=TerminalInitializeFailedVerifier())
+
+            result = service.handle_verification_message(
+                {"account_id": "101", "job_id": 509, "runner_id": env.node_id, "slot_id": "slot-03"}
+            )
+            service._join_verification_cleanup_for_tests()
+
+            self.assertFalse(result["ok"])
+            self.assertEqual([call[0] for call in slot_manager.recover_calls], ["slot-03"])
+            self.assertEqual(slot_manager.finish_calls[-1][0], "slot-03")
+            self.assertNotIn("slot-01", [call[0] for call in slot_manager.recover_calls])
+            self.assertNotIn("slot-02", [call[0] for call in slot_manager.recover_calls])
 
     def test_verification_can_wait_for_interactive_handoff_result_without_calling_local_verifier(self) -> None:
         with runner_test_env(extra_env={"RUNNER_INTERACTIVE_VERIFICATION_HANDOFF_ENABLED": "1"}) as (env, root):
@@ -1369,6 +1535,60 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertFalse(backend.verification_results[0]["ok"])
             self.assertEqual(backend.verification_results[0]["payload"]["phase"], "verification_dispatch_rejected")
 
+    def test_verification_dispatch_rejects_foreign_sticky_slot_without_redirect(self) -> None:
+        with runner_test_env() as (env, root):
+            backend = FakeBackendClient(
+                account_bundle={
+                    "login": "463346219",
+                    "server": "Exness-MT5Trial17",
+                    "password": "DummyPass!2026",
+                }
+            )
+            manager = FakeManager()
+
+            def reject_only_selected_sticky_slot(slot_id: str, account_id: str = ""):
+                if slot_storage_id(slot_id) == "slot_01":
+                    return False, "slot_reserved_for_sticky_account"
+                return True, "ok"
+
+            manager.slot_manager.can_run_verification = reject_only_selected_sticky_slot
+
+            class EchoSlotVerifier(FakeVerifier):
+                def verify(self, bundle: dict) -> dict:
+                    self.received.append(dict(bundle))
+                    return {
+                        "verified": True,
+                        "reason": "ok",
+                        "slot_id": str(bundle.get("slot_id") or ""),
+                    }
+
+            verifier = EchoSlotVerifier()
+            service = RunnerControlPlaneService(env, manager, backend_client=backend, verifier=verifier)
+            payload = {
+                "job_id": 502,
+                "account_id": "98",
+                "runner_id": env.node_id,
+                "slot_id": "slot-01",
+                "trace_id": "trace-502",
+            }
+            service._queue_verification_message(payload)
+
+            launched = service._dispatch_pending_verifications()
+
+            self.assertEqual(launched, 0)
+            service._join_verification_log_threads_for_tests(timeout=2.0)
+            service._join_verification_cleanup_for_tests(timeout=2.0)
+
+            self.assertEqual(manager.slot_manager.begin_calls, [])
+            self.assertEqual(verifier.received, [])
+            record = service._verification_store.get("502")
+            self.assertEqual(record["status"], "completed")
+            self.assertEqual(record["slot_id"], "slot-01")
+            self.assertEqual(record["dispatch_reject_reason"], "slot_reserved_for_sticky_account")
+            self.assertNotIn("dispatch_redirect_reason", record)
+            self.assertEqual(backend.verification_results[0]["slot_id"], "slot-01")
+            self.assertFalse(backend.verification_results[0]["ok"])
+
     def test_verification_dispatch_rejects_cooldown_slot_without_waiting_for_hard_cap(self) -> None:
         with runner_test_env() as (env, root):
             backend = FakeBackendClient()
@@ -1770,6 +1990,29 @@ class VerificationBootstrapTests(unittest.TestCase):
 
         self.assertIn("'433511326': authorized on Exness-MT5Trial7", text)
 
+    def test_terminal_log_read_uses_byte_offset_for_utf16_logs(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir)
+            log_dir = slot_dir / "logs"
+            log_dir.mkdir(parents=True)
+            stamp = time.strftime("%Y%m%d", time.localtime())
+            log_path = log_dir / f"{stamp}.log"
+            before = "AA\t0\t20:38:12.451\tStartup\tinitialized\n"
+            log_path.write_bytes(before.encode("utf-16le"))
+            offset = log_path.stat().st_size
+            with log_path.open("ab") as handle:
+                handle.write(
+                    "IJ\t0\t20:38:17.507\tNetwork\t'433511326': authorized on Exness-MT5Trial7 through Access Point 1\n".encode(
+                        "utf-16le"
+                    )
+                )
+
+            text = _read_terminal_log_since(slot_dir, offset=offset)
+            status, line = _classify_terminal_login_log(text, login="433511326", server="Exness-MT5Trial7")
+
+        self.assertEqual(status, "authorized")
+        self.assertIn("'433511326': authorized on Exness-MT5Trial7", line)
+
     def test_mt5_init_lock_clears_dead_owner_without_waiting_for_stale_age(self) -> None:
         with runner_test_env(extra_env={"NODE_ID": "runner-win-01"}) as (env, _root):
             lock_path = _verification_mt5_init_lock_path(env)
@@ -1919,6 +2162,49 @@ class VerificationBootstrapTests(unittest.TestCase):
             self.assertEqual(result["phase"], "terminal_log_verification_timeout")
             self.assertEqual(result["reason"], "terminal_log_verification_timeout")
             init_mock.assert_not_called()
+
+    def test_account_verifier_prefers_warm_attach_over_log_fast_path_when_terminal_running(self) -> None:
+        with runner_test_env(extra_env={"NODE_ID": "runner-win-01", "RUNNER_VERIFICATION_SUBPROCESS_ENABLED": "0"}) as (env, _root):
+            verifier = AccountVerifier(
+                env,
+                execution_adapter=SimpleNamespace(resolve_terminal_path=lambda slot_id: "C:/mock/slot-02/terminal64.exe"),
+                slot_manager=None,
+            )
+            bundle = {
+                "account_id": 102,
+                "broker": "exness",
+                "server": "Exness-MT5Real8",
+                "login": "50123457",
+                "password": "DummyPass!2026",
+                "sticky_binding": {"runner_id": "runner-win-01", "slot_id": "slot-02"},
+            }
+            dummy_mt5 = SimpleNamespace(
+                account_info=lambda: self._info(login=50123457, server="Exness-MT5Real8"),
+                terminal_info=lambda: self._info(connected=True, build=4150),
+                shutdown=lambda: None,
+                last_error=lambda: (0, ""),
+            )
+            with (
+                patch("runner.control_plane.verification._verification_mt5_init_lock", return_value=nullcontext("lock-path")),
+                patch("runner.control_plane.verification._terminal_running", return_value=True),
+                patch("runner.control_plane.verification.kill_existing_terminal") as kill_mock,
+                patch("runner.control_plane.verification.prepare_terminal_log_verification_slot") as log_prepare_mock,
+                patch("runner.control_plane.verification._spawn_mt5_subprocess") as spawn_mock,
+                patch("runner.control_plane.verification._safe_mt5_init_with_retry", return_value=True) as init_mock,
+                patch("runner.control_plane.verification.mt5_login_with_timeout", return_value=(True, "")),
+                patch("runner.control_plane.verification.verify_login_session", return_value=(True, "ok")),
+                patch("runner.control_plane.verification._wait_for_broker_connection", return_value=True),
+                patch("runner.control_plane.verification.mt5", dummy_mt5),
+            ):
+                result = verifier.verify(bundle)
+
+            self.assertTrue(result["verified"])
+            self.assertEqual(result["phase"], "verified")
+            kill_mock.assert_not_called()
+            log_prepare_mock.assert_not_called()
+            spawn_mock.assert_not_called()
+            self.assertFalse(init_mock.call_args.kwargs["spawn_terminal"])
+            self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
 
     def test_account_verifier_subprocess_timeout_does_not_cleanup_slot_runtime(self) -> None:
         with runner_test_env(
