@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import unittest
+from unittest.mock import patch
 
 import runner.runtime_launcher.launcher as launcher_module
 from runner.models.slot_runtime import SlotBinding, SlotRuntimeRecord
@@ -95,13 +96,15 @@ class RuntimeLauncherTests(unittest.TestCase):
                 artifact.write_text("{}", encoding="utf-8")
 
             self.assertEqual(result.worker_pid, 4101)
-            self.assertEqual(result.adapter_pid, 6101)
+            self.assertIsNone(result.adapter_pid)
             self.assertEqual(payload["profile_id"], command.account_id)
             self.assertEqual(payload["runner_resource_policy"]["profile_class"], "normal")
             self.assertEqual(payload["runtime_state"], "bootstrapping")
-            self.assertEqual(payload["adapter_pid"], 6101)
+            self.assertNotIn("adapter_pid", payload)
+            self.assertTrue(payload["worker_owns_mt5"])
+            self.assertEqual(payload["execution_bridge_owner"], "worker_inline")
             self.assertEqual(process_manager.spawn_calls, [("slot_01", command.account_id)])
-            self.assertEqual(process_manager.sidecar_calls[0][0:2], ("slot_01", "slot_adapter_worker"))
+            self.assertEqual(process_manager.sidecar_calls, [])
 
             stopped = launcher.stop(record, keep_sticky=True)
             self.assertTrue(stopped)
@@ -120,13 +123,76 @@ class RuntimeLauncherTests(unittest.TestCase):
             result = launcher.launch_start(command, record)
 
             self.assertEqual(result.worker_pid, 5101)
-            self.assertEqual(result.adapter_pid, 6101)
+            self.assertIsNone(result.adapter_pid)
             self.assertEqual(process_manager.spawn_calls, [])
+            self.assertEqual(process_manager.sidecar_calls, [])
             self.assertEqual(process_manager.spawn_external_calls[0][0:2], ("slot_01", command.account_id))
             self.assertEqual(
                 process_manager.spawn_external_calls[0][3]["RUNNER_DEPLOYMENT_ID"],
                 command.deployment_id,
             )
+
+    def test_slot_adapter_sidecar_is_explicit_compatibility_mode(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "INTERACTIVE_MT5_HANDOFF_ENABLED": "0",
+                "RUNNER_SLOT_WORKER_OWNS_MT5": "0",
+                "RUNNER_SLOT_ADAPTER_SIDECAR_ENABLED": "1",
+            }
+        ) as (env, _root):
+            process_manager = FakeProcessManager()
+            launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
+            command = build_command()
+            record = self._record_for(command)
+
+            result = launcher.launch_start(command, record)
+            payload = json.loads(result.active_job_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(result.worker_pid, 4101)
+            self.assertEqual(result.adapter_pid, 6101)
+            self.assertFalse(payload["worker_owns_mt5"])
+            self.assertEqual(payload["adapter_pid"], 6101)
+            self.assertEqual(payload["execution_bridge_owner"], "slot_adapter_worker")
+            self.assertEqual(process_manager.sidecar_calls[0][0:2], ("slot_01", "slot_adapter_worker"))
+
+    def test_stop_kills_only_configured_slot_terminal_when_enabled(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "INTERACTIVE_MT5_HANDOFF_ENABLED": "0",
+                "KILL_TERMINAL_ON_STOP": "1",
+                "MT5_INSTANCES_DIR": "C:/runner/slots",
+            }
+        ) as (env, _root):
+            process_manager = FakeProcessManager()
+            launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
+            command = build_command()
+            record = self._record_for(command)
+            record.terminal_path = "C:/runner/slots/slot_01/terminal64.exe"
+
+            with patch("runner.app.worker.mt5_surgeon.kill_existing_terminal") as kill_mock:
+                launcher.stop(record, keep_sticky=True)
+
+            kill_mock.assert_called_once()
+            self.assertEqual(str(kill_mock.call_args.args[0]).replace("\\", "/"), "C:/runner/slots/slot_01")
+
+    def test_stop_does_not_kill_terminal_outside_slots_root(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "INTERACTIVE_MT5_HANDOFF_ENABLED": "0",
+                "KILL_TERMINAL_ON_STOP": "1",
+                "MT5_INSTANCES_DIR": "C:/runner/slots",
+            }
+        ) as (env, _root):
+            process_manager = FakeProcessManager()
+            launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
+            command = build_command()
+            record = self._record_for(command)
+            record.terminal_path = "C:/hatang/engineer/templates/exness/terminal64.exe"
+
+            with patch("runner.app.worker.mt5_surgeon.kill_existing_terminal") as kill_mock:
+                launcher.stop(record, keep_sticky=True)
+
+            kill_mock.assert_not_called()
 
     def test_build_job_payload_promotes_symbol_and_runner_metadata(self) -> None:
         with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "0"}) as (env, _root):

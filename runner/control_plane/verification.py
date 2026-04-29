@@ -88,6 +88,67 @@ def _clear_dead_verification_init_lock(env: RunnerEnv) -> bool:
         return False
 
 
+def _template_terminal_lock_path(env: RunnerEnv, terminal_path: str | Path) -> Path:
+    try:
+        key = uuid.uuid5(uuid.NAMESPACE_URL, str(Path(terminal_path).resolve()).lower()).hex
+    except Exception:
+        key = uuid.uuid4().hex
+    return (env.storage_dir / "control_plane" / "template_terminal_locks" / f"{key}.lock").resolve()
+
+
+@contextmanager
+def _template_terminal_lock(
+    env: RunnerEnv,
+    terminal_path: str | Path,
+    *,
+    timeout_sec: float,
+    stale_sec: float = 120.0,
+    poll_sec: float = 0.05,
+):
+    lock_path = _template_terminal_lock_path(env, terminal_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    lock_payload = json.dumps(
+        {
+            "pid": os.getpid(),
+            "terminal_path": str(terminal_path),
+            "acquired_at": time.time(),
+        },
+        ensure_ascii=False,
+    )
+    acquired = False
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(lock_payload)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                stat = lock_path.stat()
+                owner_pid = _verification_lock_owner_pid(lock_path)
+                owner_dead = owner_pid > 0 and not _process_exists(owner_pid)
+                stale = (time.time() - float(stat.st_mtime)) > max(15.0, float(stale_sec))
+                if owner_dead or stale:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError("template_terminal_lock_timeout")
+            time.sleep(max(0.02, float(poll_sec)))
+
+    try:
+        yield str(lock_path)
+    finally:
+        if acquired:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _decode_terminal_log(raw: bytes) -> str:
     if not raw:
         return ""
@@ -214,16 +275,25 @@ def _wait_for_terminal_login_log(
     started = time.monotonic()
     deadline = started + max(0.5, float(timeout_sec))
     last_text = ""
+    auth_failed_line = ""
     while time.monotonic() < deadline:
         last_text = _read_terminal_log_since(slot_dir, offset)
         status, line = _classify_terminal_login_log(last_text, login=login, server=server)
-        if status:
+        if status == "authorized":
             return status, line, int((time.monotonic() - started) * 1000)
+        if status == "auth_failed":
+            auth_failed_line = line or auth_failed_line
         time.sleep(max(0.05, float(poll_sec)))
     # MT5 can flush terminal logs right at the edge of the wait window. Read
     # once more at the deadline instead of classifying a stale previous poll.
     final_text = _read_terminal_log_since(slot_dir, offset) or last_text
     status, line = _classify_terminal_login_log(final_text, login=login, server=server)
+    if status == "authorized":
+        return status, line, int((time.monotonic() - started) * 1000)
+    if status == "auth_failed":
+        auth_failed_line = line or auth_failed_line
+    if auth_failed_line:
+        return "auth_failed", auth_failed_line, int((time.monotonic() - started) * 1000)
     return status, line, int((time.monotonic() - started) * 1000)
 
 
@@ -286,6 +356,9 @@ class AccountVerifier:
         self._interactive_consumer = bool(interactive_consumer)
 
     def _select_slot_id(self, bundle: dict[str, Any]) -> str:
+        if bool(getattr(self._env, "verification_use_template", False)):
+            template_slot = str(getattr(self._env, "verification_template_slot_id", "template") or "template").strip()
+            return template_slot
         sticky = dict(bundle.get("sticky_binding") or {})
         slot_id = str(bundle.get("slot_id") or bundle.get("preferred_slot_id") or sticky.get("slot_id") or "").strip()
         if slot_id:
@@ -303,6 +376,13 @@ class AccountVerifier:
         return "slot-01"
 
     def _resolve_terminal_path(self, slot_id: str) -> str:
+        if bool(getattr(self._env, "verification_use_template", False)):
+            template_slot = str(getattr(self._env, "verification_template_slot_id", "template") or "template").strip()
+            if str(slot_id or "").strip() == template_slot:
+                configured = str(getattr(self._env, "template_terminal_path", "") or "").strip()
+                if configured:
+                    return str(Path(configured).expanduser().resolve())
+                return str((Path(self._env.templates_root).resolve() / "terminal64.exe").resolve())
         if self._execution_adapter is not None:
             try:
                 return str(self._execution_adapter.resolve_terminal_path(slot_id) or "")
@@ -595,6 +675,209 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
             pass
         return str(raw)
 
+    def _template_verification_enabled(self, slot_id: str = "") -> bool:
+        if not bool(getattr(self._env, "verification_use_template", False)):
+            return False
+        if not str(slot_id or "").strip():
+            return True
+        template_slot = str(getattr(self._env, "verification_template_slot_id", "template") or "template").strip().lower()
+        return str(slot_id or "").strip().lower() == template_slot
+
+    def _template_no_kill_enabled(self) -> bool:
+        raw = str(os.getenv("RUNNER_TEMPLATE_VERIFICATION_NO_KILL") or "").strip().lower()
+        if raw:
+            return raw in {"1", "true", "yes", "on"}
+        return bool(getattr(self._env, "template_verification_no_kill", True))
+
+    def _verify_template_no_kill(
+        self,
+        *,
+        account_id: str,
+        login: str,
+        password: str,
+        server: str,
+        broker: str,
+        slot_id: str,
+        terminal_path: str,
+        deadline_at: float = 0.0,
+    ) -> dict[str, Any]:
+        profile_id = account_id or login or "template-verification"
+        storage_slot_id = slot_storage_id(slot_id)
+        slot_dir = str(Path(terminal_path).resolve().parent)
+        payload = {
+            "account_id": account_id,
+            "slot_id": slot_contract_id(slot_id),
+            "runner_id": self._env.node_id,
+            "broker": broker,
+            "server": server,
+            "login": login,
+            "verified": False,
+            "reason": "",
+            "terminal_path": terminal_path,
+            "phase": "template_no_kill_pending",
+            "verification_method": "template_mt5_api_no_kill",
+            "template_no_kill": True,
+        }
+        self._set_phase(payload, "template_no_kill_pending")
+        if mt5 is None:
+            payload["reason"] = "mt5_library_unavailable"
+            self._set_phase(payload, "mt5_library_unavailable")
+            return payload
+
+        template_error = self._template_terminal_error(Path(terminal_path).resolve().parent)
+        if template_error:
+            payload["reason"] = template_error
+            self._set_phase(payload, "terminal_template_invalid", terminal_template_error=template_error)
+            return payload
+
+        def remaining(default_sec: float, *, min_required_sec: float = 0.5, phase: str = "verification_hard_timeout") -> float | None:
+            value = self._deadline_remaining_sec(deadline_at, default_sec=default_sec)
+            if deadline_at > 0.0 and value < min_required_sec:
+                payload["reason"] = "verification_hard_timeout"
+                self._set_phase(payload, phase, verification_deadline_at=deadline_at, verification_remaining_sec=value)
+                return None
+            return max(min_required_sec, min(float(default_sec), value))
+
+        lock_context = None
+        try:
+            lock_timeout_default = max(0.2, float(getattr(self._env, "template_terminal_lock_timeout_sec", 7.0) or 7.0))
+            lock_timeout_value = remaining(
+                lock_timeout_default,
+                min_required_sec=0.2,
+                phase="verification_hard_timeout_before_template_lock",
+            )
+            if lock_timeout_value is None:
+                return payload
+            self._set_phase(payload, "template_terminal_lock_wait", template_terminal_lock_timeout_sec=lock_timeout_value)
+            lock_context = _template_terminal_lock(
+                self._env,
+                terminal_path,
+                timeout_sec=lock_timeout_value,
+                stale_sec=float(getattr(self._env, "template_terminal_lock_stale_sec", 120.0) or 120.0),
+            )
+            lock_path = lock_context.__enter__()
+            self._set_phase(payload, "template_terminal_lock_acquired", template_terminal_lock_path=lock_path)
+            config_path = str((Path(slot_dir) / "config" / "config.ini").resolve())
+            terminal_was_running = _terminal_running(terminal_path)
+            payload["terminal_running_before"] = terminal_was_running
+            init_default_sec = (
+                float(getattr(self._env, "verification_warm_attach_timeout_sec", 3.0) or 3.0)
+                if terminal_was_running
+                else float(getattr(self._env, "verification_mt5_init_timeout_sec", self._env.mt5_boot_timeout_sec) or self._env.mt5_boot_timeout_sec)
+            )
+            init_timeout_value = remaining(init_default_sec, min_required_sec=0.5, phase="verification_hard_timeout_before_template_init")
+            if init_timeout_value is None:
+                return payload
+            self._set_phase(
+                payload,
+                "template_mt5_initialize",
+                config_path=config_path,
+                terminal_running=terminal_was_running,
+                mt5_init_timeout_sec=init_timeout_value,
+            )
+            with self._trace_step(
+                payload,
+                "template_mt5_initialize_no_kill",
+                terminal_running=terminal_was_running,
+                timeout_sec=init_timeout_value,
+            ):
+                initialized = _safe_mt5_init_with_retry(
+                    terminal_path=terminal_path,
+                    slot_dir=slot_dir,
+                    timeout_sec=init_timeout_value,
+                    config_path=config_path,
+                    log=log,
+                    boot_wait_sec=0.0 if terminal_was_running else self._env.mt5_init_boot_wait_sec,
+                    max_retries=0,
+                    kill_terminal_on_retry=False,
+                    cleanup_on_ipc_retry=False,
+                    spawn_terminal=not terminal_was_running,
+                    login=None,
+                    password="",
+                    server="",
+                )
+            if not initialized:
+                last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
+                payload["reason"] = f"terminal_initialize_failed:{last_error}" if last_error else "terminal_initialize_failed"
+                self._set_phase(payload, "mt5_initialize_failed", mt5_last_error=last_error)
+                return payload
+
+            configured_login_timeout_sec = max(1.0, float(getattr(self._env, "mt5_login_timeout_sec", self._env.mt5_boot_timeout_sec)))
+            login_timeout_value = remaining(configured_login_timeout_sec, min_required_sec=1.0, phase="verification_hard_timeout_before_template_login")
+            if login_timeout_value is None:
+                return payload
+            self._set_phase(payload, "mt5_login", login_timeout_sec=login_timeout_value)
+            with self._trace_step(payload, "template_mt5_login_no_kill", login_timeout_sec=login_timeout_value):
+                ok_login, why_login = mt5_login_with_timeout(
+                    mt5,
+                    int(login),
+                    password,
+                    server,
+                    login_timeout_value,
+                    log,
+                    storage_slot_id,
+                    profile_id,
+                )
+            if not ok_login:
+                payload["reason"] = why_login or "mt5_login_failed"
+                last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
+                self._set_phase(payload, "mt5_login_failed", mt5_last_error=last_error)
+                return payload
+
+            self._set_phase(payload, "verify_login_session")
+            with self._trace_step(payload, "template_verify_login_session_no_kill"):
+                ok_verify, why_verify = verify_login_session(
+                    mt5,
+                    int(login),
+                    server,
+                    log,
+                    storage_slot_id,
+                    profile_id,
+                )
+            if not ok_verify:
+                payload["reason"] = why_verify or "mt5_verify_failed"
+                self._set_phase(payload, "verify_login_failed")
+                return payload
+
+            payload["verified"] = True
+            payload["reason"] = "ok"
+            with self._trace_step(payload, "account_info"):
+                account_info = mt5.account_info()
+            with self._trace_step(payload, "terminal_info"):
+                terminal_info = mt5.terminal_info()
+            if account_info is not None:
+                try:
+                    payload["account_info"] = account_info._asdict()
+                except Exception:
+                    payload["account_info"] = {}
+            if terminal_info is not None:
+                try:
+                    payload["terminal_info"] = terminal_info._asdict()
+                except Exception:
+                    payload["terminal_info"] = {}
+            self._set_phase(payload, "verified")
+            return payload
+        except Exception as exc:
+            payload["reason"] = str(exc) or "template_verification_failed"
+            if str(exc) == "template_terminal_lock_timeout":
+                payload["reason"] = "template_terminal_lock_timeout"
+                self._set_phase(payload, "template_terminal_lock_timeout")
+            else:
+                self._set_phase(payload, "exception")
+            return payload
+        finally:
+            self._write_trace(payload)
+            try:
+                if mt5 is not None:
+                    mt5.shutdown()
+            except Exception:
+                pass
+            if lock_context is not None:
+                try:
+                    lock_context.__exit__(None, None, None)
+                except Exception:
+                    pass
+
     def _verify_with_runtime_bootstrap(
         self,
         *,
@@ -627,6 +910,17 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
             payload["reason"] = "mt5_library_unavailable"
             self._set_phase(payload, "mt5_library_unavailable")
             return payload
+        if self._template_verification_enabled(slot_id) and self._template_no_kill_enabled():
+            return self._verify_template_no_kill(
+                account_id=account_id,
+                login=login,
+                password=password,
+                server=server,
+                broker=broker,
+                slot_id=slot_id,
+                terminal_path=terminal_path,
+                deadline_at=deadline_at,
+            )
 
         def remaining(default_sec: float, *, min_required_sec: float = 0.5, phase: str = "verification_hard_timeout") -> float | None:
             value = self._deadline_remaining_sec(deadline_at, default_sec=default_sec)

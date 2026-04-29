@@ -27,6 +27,7 @@ try:
         detach_named_logger_handlers,
         get_slot_logger,
     )
+    from shared.terminal_ipc_lock import slot_terminal_ipc_lock
     from worker.bot_runner import _make_error_event, _push_event, run_bot, run_warm_loop
 except Exception:
     from runner.app.shared.config import load_env, ensure_required_env, RunnerEnv
@@ -38,6 +39,7 @@ except Exception:
         detach_named_logger_handlers,
         get_slot_logger,
     )
+    from runner.app.shared.terminal_ipc_lock import slot_terminal_ipc_lock
     from runner.app.worker.bot_runner import _make_error_event, _push_event, run_bot, run_warm_loop
 
 try:
@@ -235,7 +237,19 @@ def main() -> None:
         log.info("[Slot-%s] WARM worker starting", slot_id)
 
         try:
-            run_warm_loop(slot_id, env, log)
+            base_mt5 = (env.mt5_instances_dir or "").strip()
+            if not base_mt5:
+                base_mt5 = str(Path(__file__).resolve().parents[2] / "engineer" / "slots")
+            terminal_path = str((Path(base_mt5).resolve() / slot_id / "terminal64.exe").resolve())
+            with slot_terminal_ipc_lock(
+                env,
+                slot_id,
+                terminal_path=terminal_path,
+                timeout_sec=float(getattr(env, "slot_terminal_lock_timeout_sec", 15.0) or 15.0),
+                stale_sec=float(getattr(env, "slot_terminal_lock_stale_sec", 300.0) or 300.0),
+            ) as lock_path:
+                log.info("[RUNTIME] phase=slot_terminal_lock_acquired slot_id=%s lock_path=%s", slot_id, lock_path)
+                run_warm_loop(slot_id, env, log)
         except Exception as e:
             log.exception("WARM worker exit: %s", e)
             sys.exit(1)
@@ -258,6 +272,7 @@ def main() -> None:
 
     job_snapshot: dict = {}
     job_path = env.active_jobs_dir().resolve() / f"{profile_id}.json"
+    slot_lock_context = None
     if not job_path.exists():
         sys.stderr.write("Job file not found: %s\n" % job_path)
         sys.exit(2)
@@ -401,6 +416,35 @@ def main() -> None:
 
             threading.Thread(target=_startup_watchdog, daemon=True).start()
 
+        terminal_path_for_lock = str(job_snapshot.get("terminal_path") or "").strip()
+        try:
+            slot_lock_context = slot_terminal_ipc_lock(
+                env,
+                slot_id,
+                terminal_path=terminal_path_for_lock,
+                timeout_sec=float(getattr(env, "slot_terminal_lock_timeout_sec", 15.0) or 15.0),
+                stale_sec=float(getattr(env, "slot_terminal_lock_stale_sec", 300.0) or 300.0),
+            )
+            slot_lock_path = slot_lock_context.__enter__()
+            log.info(
+                "[RUNTIME] phase=slot_terminal_lock_acquired profile_id=%s slot_id=%s pid=%s lock_path=%s",
+                profile_id,
+                slot_id,
+                os.getpid(),
+                slot_lock_path,
+            )
+        except TimeoutError as exc:
+            reason = str(exc) or "slot_terminal_lock_timeout"
+            log.error(
+                "[RUNTIME] phase=slot_terminal_lock_timeout result=fail profile_id=%s slot_id=%s pid=%s reason=%s",
+                profile_id,
+                slot_id,
+                os.getpid(),
+                reason,
+            )
+            _push_event(_make_error_event(job_snapshot, "slot_terminal_lock_timeout", reason))
+            raise SystemExit(75)
+
         rb = run_bot(
             job_snapshot,
             log,
@@ -477,6 +521,17 @@ def main() -> None:
         sys.exit(1)
     finally:
         _release_active_job_if_our_pid(profile_id, slot_id, env, log)
+        if slot_lock_context is not None:
+            try:
+                slot_lock_context.__exit__(None, None, None)
+                log.info(
+                    "[RUNTIME] phase=slot_terminal_lock_released profile_id=%s slot_id=%s pid=%s",
+                    profile_id,
+                    slot_id,
+                    os.getpid(),
+                )
+            except Exception:
+                pass
         try:
             detach_named_logger_handlers(attached_loggers)
         except Exception:

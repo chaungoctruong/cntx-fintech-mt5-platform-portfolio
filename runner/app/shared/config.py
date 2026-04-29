@@ -238,9 +238,22 @@ class RunnerEnv:
         self.verification_dispatch_poll_sec = max(0.1, _env_float("RUNNER_VERIFICATION_DISPATCH_POLL_SEC", 0.2))
         self.verification_callback_retry_sec = max(1.0, _env_float("RUNNER_VERIFICATION_CALLBACK_RETRY_SEC", 5.0))
         self.verification_callback_max_attempts = max(1, _env_int("RUNNER_VERIFICATION_CALLBACK_MAX_ATTEMPTS", 30))
+        self.verification_use_template = _env_bool("RUNNER_VERIFICATION_USE_TEMPLATE", False)
+        self.verification_template_slot_id = _env("RUNNER_VERIFICATION_TEMPLATE_SLOT_ID", "template") or "template"
         self.verification_subprocess_enabled = _env_bool("RUNNER_VERIFICATION_SUBPROCESS_ENABLED", True)
         self.verification_warm_attach_enabled = _env_bool("RUNNER_VERIFICATION_WARM_ATTACH_ENABLED", True)
         self.verification_warm_attach_timeout_sec = max(1.0, _env_float("RUNNER_VERIFICATION_WARM_ATTACH_TIMEOUT_SEC", 3.0))
+        self.template_verification_worker_enabled = _env_bool(
+            "RUNNER_TEMPLATE_VERIFICATION_WORKER_ENABLED",
+            self.verification_use_template,
+        )
+        self.template_verification_no_kill = _env_bool("RUNNER_TEMPLATE_VERIFICATION_NO_KILL", True)
+        self.template_terminal_lock_timeout_sec = max(0.2, _env_float("RUNNER_TEMPLATE_TERMINAL_LOCK_TIMEOUT_SEC", 7.0))
+        self.template_terminal_lock_stale_sec = max(15.0, _env_float("RUNNER_TEMPLATE_TERMINAL_LOCK_STALE_SEC", 120.0))
+        self.slot_worker_owns_mt5 = _env_bool("RUNNER_SLOT_WORKER_OWNS_MT5", True)
+        self.slot_adapter_sidecar_enabled = _env_bool("RUNNER_SLOT_ADAPTER_SIDECAR_ENABLED", not self.slot_worker_owns_mt5)
+        self.slot_terminal_lock_timeout_sec = max(0.2, _env_float("RUNNER_SLOT_TERMINAL_LOCK_TIMEOUT_SEC", 15.0))
+        self.slot_terminal_lock_stale_sec = max(15.0, _env_float("RUNNER_SLOT_TERMINAL_LOCK_STALE_SEC", 300.0))
         self.verification_terminal_log_timeout_sec = max(
             1.0,
             _env_float("RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC", 20.0),
@@ -328,6 +341,10 @@ class RunnerEnv:
             self.templates_root = str(templates_root_path)
         except Exception:
             self.templates_root = templates_root
+        self.template_terminal_path = _env(
+            "RUNNER_TEMPLATE_TERMINAL_PATH",
+            str((Path(self.templates_root).resolve() / "terminal64.exe").resolve()),
+        )
         self.session_shard_id = current_shard_name(_env("SESSION_SHARD_ID") or _env("HETHONGSPIDER_MT5_SHARD_NAME"))
         self.session_shard_manifest_path = str(default_manifest_path()) if self.session_shard_id else _env("SESSION_SHARD_MANIFEST_PATH")
         self.session_shard_target_session_id = shard_target_session_id(
@@ -364,6 +381,14 @@ class RunnerEnv:
         self.kill_terminal_on_stop = _env_bool("KILL_TERMINAL_ON_STOP", False)
         self.kill_terminal_on_detach = _env_bool("KILL_TERMINAL_ON_DETACH", False)
         self.kill_terminal_on_profile_purge = _env_bool("KILL_TERMINAL_ON_PROFILE_PURGE", True)
+        self.no_parking_mode = _env_bool("NO_PARKING_MODE", False)
+        self.parking_enabled = _env_bool("PARKING_ENABLED", True)
+        self.parking_on_soft_detach = _env_bool("PARKING_ON_SOFT_DETACH", True)
+        self.parking_disable_algo = _env_bool("PARKING_DISABLE_ALGO", True)
+        self.parking_allow_trading = _env_bool("PARKING_ALLOW_TRADING", False)
+        self.parking_login = _env_int("PARKING_LOGIN", 0)
+        self.parking_password = _env("PARKING_PASSWORD")
+        self.parking_server = _env("PARKING_SERVER")
 
         # SaaS: prepare_account does not open MT5 by default; set PREPARE_ACCOUNT_LEGACY_MT5=1 to restore old spawn.
         self.prepare_account_legacy_mt5 = _env_bool("PREPARE_ACCOUNT_LEGACY_MT5", False)

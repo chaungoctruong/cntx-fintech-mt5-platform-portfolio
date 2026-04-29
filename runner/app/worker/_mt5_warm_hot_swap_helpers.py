@@ -83,10 +83,15 @@ def hot_swap_precheck(mt5_mod, job: dict[str, Any], target_server: str, log, slo
 
 def mt5_login_with_timeout(mt5_mod, login, password, server, timeout_sec: float, log, slot_id: str, profile_id: str) -> tuple[bool, str]:
     err = [None]
+    timeout_ms = max(1000, int(max(1.0, float(timeout_sec or 1.0)) * 1000))
 
     def _run() -> None:
         try:
-            err[0] = "ok" if mt5_mod.login(int(login), password=password, server=server) else "login_false"
+            try:
+                logged_in = mt5_mod.login(int(login), password=password, server=server, timeout=timeout_ms)
+            except TypeError:
+                logged_in = mt5_mod.login(int(login), password=password, server=server)
+            err[0] = "ok" if logged_in else "login_false"
         except Exception as e:
             err[0] = "exc:%s" % e
 

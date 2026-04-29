@@ -19,6 +19,7 @@ __pycache__/
 venv/
 ENV/
 env/
+.runtime/
 node_modules/
 
 # Secrets / env
@@ -44,6 +45,7 @@ interactive_verification_requests/
 runtime/
 state/
 cache/
+downloads/
 system_monitor.log
 user_login.log
 logs/*.json
@@ -53,7 +55,15 @@ frontend-v2/out/
 
 # Large binaries / temp
 engineer/templates/exness/terminal64.exe
+engineer/templates/exness/MetaEditor64.exe
+engineer/templates/exness/metatester64.exe
+engineer/templates/exness/uninstall.exe
+engineer/templates/exness/Bases/
+engineer/templates/exness/Config/
+engineer/templates/exness/Profiles/
+engineer/templates/exness/MQL5/Profiles/Tester/
 engineer/templates/exness/temp/
+engineer/templates/verify-worker-*/
 
 # Archived runner/logs evidence (operator history, not for git tracking)
 archive/runner_logs_evidence_*/*

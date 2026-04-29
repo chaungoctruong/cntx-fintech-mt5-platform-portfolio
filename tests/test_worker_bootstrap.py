@@ -13,6 +13,7 @@ from unittest.mock import patch
 from runner.app.worker import bootstrap
 from runner.app.worker.bot_runner.context import _StreamToLogger
 from runner.app.worker.bot_runner import strategy
+from runner.app.shared.terminal_ipc_lock import slot_terminal_ipc_lock, slot_terminal_lock_path
 from tests.test_support import runner_test_env
 
 
@@ -96,6 +97,15 @@ class WorkerBootstrapTests(unittest.TestCase):
         self.assertIn("--- Logging error ---", fallback_text)
         self.assertNotIn("[STRATEGY] --- Logging error ---", fallback_text)
         self.assertLess(fallback_text.count("--- Logging error ---"), 3)
+
+    def test_slot_terminal_ipc_lock_is_reentrant_for_same_worker_pid(self) -> None:
+        with runner_test_env() as (env, _root):
+            with slot_terminal_ipc_lock(env, "slot_02", terminal_path="C:/slot_02/terminal64.exe") as outer:
+                with slot_terminal_ipc_lock(env, "slot_02", terminal_path="C:/slot_02/terminal64.exe") as inner:
+                    self.assertEqual(outer, inner)
+                    self.assertTrue(slot_terminal_lock_path(env, "slot_02").is_file())
+
+            self.assertFalse(slot_terminal_lock_path(env, "slot_02").exists())
 
 
 if __name__ == "__main__":

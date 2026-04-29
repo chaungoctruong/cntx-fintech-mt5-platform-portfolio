@@ -628,6 +628,17 @@ def _start_verification_worker(env: RunnerEnv, job_id: str, request: dict[str, A
     return int(proc.pid)
 
 
+def _dedicated_template_verification_worker_enabled(env: RunnerEnv, request: dict[str, Any]) -> bool:
+    if not bool(getattr(env, "template_verification_worker_enabled", False)):
+        return False
+    if not bool(getattr(env, "verification_use_template", False)):
+        return False
+    template_slot = str(getattr(env, "verification_template_slot_id", "template") or "template").strip().lower()
+    bundle = dict((request or {}).get("bundle") or {})
+    slot_id = str((request or {}).get("slot_id") or bundle.get("slot_id") or "").strip().lower()
+    return bool(template_slot and slot_id == template_slot)
+
+
 def _process_verification_requests(
     env: RunnerEnv,
     *,
@@ -691,6 +702,19 @@ def _process_verification_requests(
             continue
         if _process_running(worker_pid):
             processed.append(f"{job_id}:running")
+            continue
+
+        if _dedicated_template_verification_worker_enabled(env, request):
+            update_verification_request(
+                env,
+                job_id,
+                {
+                    "template_worker_expected": True,
+                    "template_worker_waiting_at": time.time(),
+                    "worker_status": "waiting_for_template_worker",
+                },
+            )
+            processed.append(f"{job_id}:template-worker")
             continue
 
         bundle = dict(request.get("bundle") or {})

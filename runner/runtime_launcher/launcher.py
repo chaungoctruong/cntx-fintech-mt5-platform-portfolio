@@ -309,13 +309,18 @@ class RuntimeLauncher:
         payload["runtime_state"] = "bootstrapping_attached_terminal" if attached_terminal else "bootstrapping"
         payload["attach_existing_terminal"] = bool(attached_terminal)
         payload["already_initialized"] = bool(attached_terminal)
-        adapter_pid = None if attached_terminal else self._spawn_adapter_worker_from_payload(payload, record)
+        worker_owns_mt5 = bool(getattr(self._env, "slot_worker_owns_mt5", True))
+        sidecar_enabled = bool(getattr(self._env, "slot_adapter_sidecar_enabled", False))
+        payload["worker_owns_mt5"] = worker_owns_mt5
+        adapter_pid = None
+        if sidecar_enabled and not attached_terminal and not worker_owns_mt5:
+            adapter_pid = self._spawn_adapter_worker_from_payload(payload, record)
         if adapter_pid:
             payload["adapter_pid"] = adapter_pid
             payload["execution_bridge_owner"] = "slot_adapter_worker"
         else:
             payload.pop("adapter_pid", None)
-            payload["execution_bridge_owner"] = "worker_inline" if attached_terminal else "none"
+            payload["execution_bridge_owner"] = "worker_inline" if worker_owns_mt5 or attached_terminal else "none"
         self._write_json(path, payload)
         if self._log is not None:
             self._log.info(
@@ -390,6 +395,7 @@ class RuntimeLauncher:
             "broker_metadata": command.broker_metadata,
             "spawn_pending": True,
             "runtime_state": "queued_by_runner_manager",
+            "worker_owns_mt5": bool(getattr(self._env, "slot_worker_owns_mt5", True)),
         }
         if attach_existing_terminal:
             payload["attach_existing_terminal"] = True
@@ -471,8 +477,49 @@ class RuntimeLauncher:
                 self._process_manager.stop_pid(adapter_pid)
             except Exception:
                 pass
+        self._stop_slot_terminal_if_configured(record)
         self.cleanup_slot(record)
         return stopped
+
+    def _stop_slot_terminal_if_configured(self, record: SlotRuntimeRecord) -> None:
+        if not bool(getattr(self._env, "kill_terminal_on_stop", False)):
+            return
+        terminal_path = str(record.terminal_path or "").strip()
+        if not terminal_path:
+            return
+        try:
+            slot_root = Path(terminal_path).resolve().parent
+            instances_root = Path(str(self._env.mt5_instances_dir or "")).resolve()
+        except Exception:
+            return
+        slot_root_text = str(slot_root).lower()
+        instances_text = str(instances_root).lower()
+        if not (slot_root_text == instances_text or slot_root_text.startswith(instances_text + "\\")):
+            if self._log is not None:
+                self._log.warning(
+                    "[RUNTIME_LAUNCH] skip terminal stop outside MT5_INSTANCES_DIR slot_id=%s terminal_path=%s",
+                    record.slot_id,
+                    terminal_path,
+                )
+            return
+        try:
+            from runner.app.worker.mt5_surgeon import kill_existing_terminal
+
+            kill_existing_terminal(slot_root)
+            if self._log is not None:
+                self._log.info(
+                    "[RUNTIME_LAUNCH] killed slot terminal on stop slot_id=%s terminal_path=%s",
+                    record.slot_id,
+                    terminal_path,
+                )
+        except Exception as exc:
+            if self._log is not None:
+                self._log.warning(
+                    "[RUNTIME_LAUNCH] kill slot terminal on stop failed slot_id=%s terminal_path=%s err=%s",
+                    record.slot_id,
+                    terminal_path,
+                    exc,
+                )
 
     def cleanup_slot(self, record: SlotRuntimeRecord) -> None:
         clear_launch_request(self._env, record.slot_id)

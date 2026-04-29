@@ -108,6 +108,20 @@ def _failed_result(request: dict[str, Any], env: RunnerEnv, reason: str) -> dict
     }
 
 
+def _template_verification_request(env: RunnerEnv, request: dict[str, Any], result: dict[str, Any] | None = None) -> bool:
+    if not bool(getattr(env, "verification_use_template", False)):
+        return False
+    template_slot = str(getattr(env, "verification_template_slot_id", "template") or "template").strip().lower()
+    bundle = dict(request.get("bundle") or {})
+    slot_id = str(
+        (result or {}).get("slot_id")
+        or request.get("slot_id")
+        or bundle.get("slot_id")
+        or ""
+    ).strip().lower()
+    return bool(template_slot and slot_id == template_slot)
+
+
 def _restore_parking_after_response(
     env: RunnerEnv,
     job_id: str,
@@ -346,7 +360,7 @@ def main() -> int:
             env,
             execution_adapter=WorkerManagedMT5Adapter(env),
             slot_manager=None,
-            interactive_consumer=False,
+            interactive_consumer=True,
         )
         result = dict(verifier.verify(bundle))
         _write_status(
@@ -402,15 +416,27 @@ def main() -> int:
         result_reason=str(result.get("reason") or ""),
         terminal_path=str(result.get("terminal_path") or ""),
     )
-    _restore_parking_after_response(
-        env,
-        args.job_id,
-        request,
-        result,
-        started_at=started_at,
-        current_session_id=current_session_id,
-        target_session_id=target_session_id,
-    )
+    if _template_verification_request(env, request, result):
+        _write_status(
+            env,
+            args.job_id,
+            "parking_restore_skipped",
+            started_at=started_at,
+            current_session_id=current_session_id,
+            target_session_id=target_session_id,
+            request=request,
+            reason="template_verification_no_parking",
+        )
+    else:
+        _restore_parking_after_response(
+            env,
+            args.job_id,
+            request,
+            result,
+            started_at=started_at,
+            current_session_id=current_session_id,
+            target_session_id=target_session_id,
+        )
     clear_verification_request(env, args.job_id)
     _write_status(
         env,
