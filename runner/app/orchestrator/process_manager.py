@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -28,14 +29,111 @@ if str(_app) not in sys.path:
     sys.path.insert(0, str(_app))
 
 
-def terminate_worker(pid: int) -> None:
+def _path_key(value: str | os.PathLike[str] | None) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        return str(Path(raw).expanduser().resolve()).casefold()
+    except Exception:
+        return raw.replace("/", "\\").casefold()
+
+
+def _is_under_path(path_key: str, root_key: str) -> bool:
+    if not path_key or not root_key:
+        return False
+    root = root_key.rstrip("\\/")
+    return path_key == root or path_key.startswith(root + "\\") or path_key.startswith(root + "/")
+
+
+def _normalize_preserve_paths(paths: Iterable[str | os.PathLike[str]] | None) -> set[str]:
+    return {key for key in (_path_key(path) for path in (paths or ())) if key}
+
+
+def _process_matches_preserved_exe(proc: Any, preserve_exe_paths: set[str]) -> bool:
+    if not preserve_exe_paths:
+        return False
+    try:
+        exe_key = _path_key(proc.exe())
+        if exe_key in preserve_exe_paths:
+            return True
+    except Exception:
+        pass
+
+    # If exe() is blocked, preserve terminal64.exe only when its cwd is the configured slot root.
+    try:
+        name = str(proc.name() or "").strip().lower()
+    except Exception:
+        name = ""
+    if name != "terminal64.exe":
+        return False
+    preserve_roots = {_path_key(Path(path).parent) for path in preserve_exe_paths}
+    try:
+        cwd_key = _path_key(proc.cwd())
+    except Exception:
+        cwd_key = ""
+    return any(_is_under_path(cwd_key, root_key) for root_key in preserve_roots)
+
+
+def _terminate_worker_with_psutil(
+    pid: int,
+    *,
+    kill_tree: bool,
+    preserve_exe_paths: set[str],
+) -> bool:
+    if not psutil:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        children = proc.children(recursive=True) if kill_tree else []
+        victims = [
+            child for child in children
+            if not _process_matches_preserved_exe(child, preserve_exe_paths)
+        ]
+        for child in reversed(victims):
+            try:
+                child.terminate()
+            except Exception:
+                pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        _, alive = psutil.wait_procs([*victims, proc], timeout=2.0)
+        for p in alive:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return True
+    except Exception:
+        return False
+
+
+def terminate_worker(
+    pid: int,
+    *,
+    kill_tree: bool = True,
+    preserve_exe_paths: Iterable[str | os.PathLike[str]] | None = None,
+) -> None:
     if not pid:
+        return
+
+    preserved = _normalize_preserve_paths(preserve_exe_paths)
+
+    if preserved and _terminate_worker_with_psutil(pid, kill_tree=kill_tree, preserve_exe_paths=preserved):
         return
 
     if os.name == "nt":
         try:
+            cmd = ["taskkill", "/F"]
+            if kill_tree and not preserved:
+                cmd.append("/T")
+            cmd.extend(["/PID", str(pid)])
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                cmd,
                 capture_output=True,
                 timeout=5,
             )
@@ -43,27 +141,7 @@ def terminate_worker(pid: int) -> None:
             pass
         return
 
-    if psutil:
-        try:
-            proc = psutil.Process(pid)
-            children = proc.children(recursive=True)
-            for child in children:
-                try:
-                    child.terminate()
-                except Exception:
-                    pass
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            gone, alive = psutil.wait_procs([*children, proc], timeout=2.0)
-            for p in alive:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
+    _terminate_worker_with_psutil(pid, kill_tree=kill_tree, preserve_exe_paths=preserved)
 
 
 class ProcessManager:
@@ -78,6 +156,27 @@ class ProcessManager:
 
     def _normalize_slot_id(self, slot_id: str | None) -> str:
         return _shared_normalize_slot_id(slot_id)
+
+    def _slot_is_always_on(self, slot_id: str | None) -> bool:
+        checker = getattr(self._env, "slot_is_always_on", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(self._normalize_slot_id(slot_id)))
+        except Exception:
+            return False
+
+    def _slot_terminal_path(self, slot_id: str | None) -> str:
+        norm = self._normalize_slot_id(slot_id)
+        if not norm:
+            return ""
+        root = str(getattr(self._env, "mt5_instances_dir", "") or "").strip()
+        if not root:
+            return ""
+        try:
+            return str((Path(root).expanduser().resolve() / norm / "terminal64.exe").resolve())
+        except Exception:
+            return ""
 
     def get_slot_for_account(self, profile_id: str) -> str | None:
         with self._lock:
@@ -300,10 +399,61 @@ class ProcessManager:
             self.log.exception("spawn_process failed slot=%s profile_id=%s: %s", norm, profile_id, e)
             return None
 
-    def spawn_worker(self, slot_id: str, profile_id: str) -> int | None:
+    def spawn_worker(
+        self,
+        slot_id: str,
+        profile_id: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> int | None:
         python = sys.executable
         cmd = [python, "-m", "worker.bootstrap", self._normalize_slot_id(slot_id), profile_id]
-        return self._spawn_process(slot_id, profile_id, cmd)
+        return self._spawn_process(slot_id, profile_id, cmd, extra_env=extra_env)
+
+    def adopt_worker(self, slot_id: str, profile_id: str, pid: int) -> bool:
+        norm = self._normalize_slot_id(slot_id)
+        try:
+            pid_int = int(pid or 0)
+        except (TypeError, ValueError):
+            pid_int = 0
+        if not profile_id or not norm or pid_int <= 0:
+            return False
+        if not self._is_process_running(pid_int):
+            self.log.warning("adopt_worker refused dead pid slot=%s profile_id=%s pid=%s", norm, profile_id, pid_int)
+            return False
+        with self._lock:
+            existing = self._profile_to_slot_pid.get(profile_id)
+            if existing:
+                existing_slot, existing_pid = existing
+                if existing_pid != pid_int and self._is_process_running(existing_pid):
+                    self.log.warning(
+                        "adopt_worker refused profile already running profile_id=%s existing_slot=%s existing_pid=%s new_slot=%s new_pid=%s",
+                        profile_id,
+                        existing_slot,
+                        existing_pid,
+                        norm,
+                        pid_int,
+                    )
+                    return False
+            existing_profile = self._slot_to_profile.get(norm)
+            if existing_profile and existing_profile != profile_id:
+                existing_pid = self._profile_to_slot_pid.get(existing_profile, ("", 0))[1]
+                if existing_pid and self._is_process_running(existing_pid):
+                    self.log.warning(
+                        "adopt_worker refused slot already owned slot=%s existing_profile=%s existing_pid=%s new_profile=%s new_pid=%s",
+                        norm,
+                        existing_profile,
+                        existing_pid,
+                        profile_id,
+                        pid_int,
+                    )
+                    return False
+            self._profile_to_slot_pid[profile_id] = (norm, pid_int)
+            self._slot_to_profile[norm] = profile_id
+            self._account_slot_map[profile_id] = norm
+            self._warm_slot_to_pid.pop(norm, None)
+        self.log.info("Adopted interactive worker slot=%s profile_id=%s pid=%s", norm, profile_id, pid_int)
+        return True
 
     def spawn_external_worker(
         self,
@@ -505,13 +655,25 @@ class ProcessManager:
 
         if not pid_to_kill:
             return False
-        terminate_worker(pid_to_kill)
+        preserve_slot_terminal = self._slot_is_always_on(slot_id_log or slot_id_override)
+        preserve_paths = []
+        if preserve_slot_terminal:
+            terminal_path = self._slot_terminal_path(slot_id_log or slot_id_override)
+            if terminal_path:
+                preserve_paths.append(terminal_path)
+        terminate_worker(
+            pid_to_kill,
+            kill_tree=True,
+            preserve_exe_paths=preserve_paths or None,
+        )
         self.log.info(
-            "Stopped worker profile_id=%s slot=%s pid=%s (recovered=%s)",
+            "Stopped worker profile_id=%s slot=%s pid=%s (recovered=%s preserve_slot_terminal=%s preserve_paths=%s)",
             profile_id,
             slot_id_log or slot_id_override,
             pid_to_kill,
             bool(pid_override),
+            preserve_slot_terminal,
+            preserve_paths,
         )
         return True
 

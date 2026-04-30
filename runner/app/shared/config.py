@@ -189,6 +189,31 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _slot_ids_from_count(count: int, max_slots: int) -> list[str]:
+    limit = max(0, min(int(count or 0), int(max_slots or 0)))
+    return [f"slot_{idx:02d}" for idx in range(1, limit + 1)]
+
+
+def _slot_ids_from_csv(raw: str, max_slots: int) -> list[str]:
+    selected: list[str] = []
+    seen: set[str] = set()
+    for item in str(raw or "").replace(";", ",").split(","):
+        slot_id = slot_storage_id(item)
+        if not slot_id:
+            continue
+        try:
+            slot_no = int(slot_id.rsplit("_", 1)[-1])
+        except Exception:
+            continue
+        if slot_no < 1 or slot_no > int(max_slots or 0):
+            continue
+        if slot_id in seen:
+            continue
+        seen.add(slot_id)
+        selected.append(slot_id)
+    return selected
+
+
 class RunnerEnv:
     def __init__(self) -> None:
         self.node_id = _env("NODE_ID") or f"node-{os.getpid()}"
@@ -315,6 +340,25 @@ class RunnerEnv:
             min(self.max_slots, _env_int("RUNNER_SCALE_HARD_LIMIT", self.max_slots)),
         )
         self.scale_vps_enforce_redirect = _env_bool("RUNNER_SCALE_ENFORCE_REDIRECT", True)
+        explicit_always_on_slots = _slot_ids_from_csv(_env("RUNNER_ALWAYS_ON_SLOT_IDS"), self.max_slots)
+        self.always_on_slot_count = max(
+            0,
+            min(self.max_slots, _env_int("RUNNER_ALWAYS_ON_SLOT_COUNT", 0)),
+        )
+        self.always_on_slots_enabled = _env_bool(
+            "RUNNER_ALWAYS_ON_SLOTS_ENABLED",
+            bool(explicit_always_on_slots or self.always_on_slot_count),
+        )
+        self.always_on_slot_ids = tuple(
+            explicit_always_on_slots
+            if self.always_on_slots_enabled and explicit_always_on_slots
+            else (
+                _slot_ids_from_count(self.always_on_slot_count, self.max_slots)
+                if self.always_on_slots_enabled
+                else []
+            )
+        )
+        self._always_on_slot_id_set = frozenset(self.always_on_slot_ids)
         self.warm_pool_size = max(0, _env_int("WARM_POOL_SIZE", 3))
         self.warm_pool_refill_sec = max(1, _env_int("WARM_POOL_REFILL_SEC", 5))
         self.warm_pool_initial_delay_sec = max(0, _env_int("WARM_POOL_INITIAL_DELAY_SEC", 2))
@@ -371,6 +415,10 @@ class RunnerEnv:
         self.mt5_auto_recovery_poll_sec = max(1.0, _env_float("RUNNER_MT5_AUTO_RECOVERY_POLL_SEC", 5.0))
         self.mt5_recovery_cooldown_sec = max(5.0, _env_float("RUNNER_MT5_RECOVERY_COOLDOWN_SEC", 15.0))
         self.mt5_recovery_max_attempts = max(1, _env_int("RUNNER_MT5_RECOVERY_MAX_ATTEMPTS", 3))
+        self.mt5_recovery_boot_timeout_sec = max(
+            self.mt5_boot_timeout_sec,
+            _env_float("RUNNER_MT5_RECOVERY_BOOT_TIMEOUT_SEC", max(240.0, self.mt5_boot_timeout_sec * 4.0)),
+        )
         self.bot_snapshot_sec = max(0.0, _env_float("RUNNER_BOT_SNAPSHOT_SEC", 30.0))
         self.prepared_session_ttl_sec = max(0.0, _env_float("PREPARED_SESSION_TTL_SEC", _env_float("MT5_PREPARED_HOLD_SEC", 300.0)))
         self.mt5_warm_server = _env("MT5_WARM_SERVER")
@@ -394,7 +442,7 @@ class RunnerEnv:
         self.prepare_account_legacy_mt5 = _env_bool("PREPARE_ACCOUNT_LEGACY_MT5", False)
 
         self.spider_root = Path(_env("SPIDER_ROOT", str(find_project_root()))).resolve()
-        default_bot_trading_root = (find_project_root().parent / "bot-trading").resolve()
+        default_bot_trading_root = (find_project_root() / "bot-trading").resolve()
         self.bot_trading_root = str(Path(_env("BOT_TRADING_ROOT", str(default_bot_trading_root))).expanduser().resolve())
         self.runner_bot_catalog_enabled = _env_bool("RUNNER_BOT_CATALOG_ENABLED", True)
 
@@ -436,6 +484,11 @@ class RunnerEnv:
     @property
     def logs_dir(self) -> Path:
         return self._logs_dir
+
+    def slot_is_always_on(self, slot_id: Any) -> bool:
+        if not bool(getattr(self, "always_on_slots_enabled", False)):
+            return False
+        return slot_storage_id(slot_id) in getattr(self, "_always_on_slot_id_set", frozenset())
 
     def pending_jobs_dir(self) -> Path:
         return (self.storage_dir / "pending_jobs").resolve()

@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from runner.app.interactive_mt5_handoff import clear_launch_request, clear_launch_response, write_launch_request
 from runner.app.runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
@@ -60,9 +65,39 @@ class RuntimeLauncher:
         return dict(payload) if isinstance(payload, dict) else {}
 
     @staticmethod
+    def _runtime_generation(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except Exception:
+            return 0
+
+    def _ensure_runtime_owner(self, payload: dict[str, Any], *, refresh: bool = False) -> None:
+        token = str(payload.get("runtime_owner_token") or "").strip()
+        generation = self._runtime_generation(payload.get("runtime_generation"))
+        if refresh or not token:
+            payload["runtime_owner_token"] = uuid.uuid4().hex
+            payload["runtime_generation"] = max(1, generation + 1)
+            payload["runtime_owner_issued_at"] = time.time()
+        elif generation <= 0:
+            payload["runtime_generation"] = 1
+
+    @staticmethod
+    def _runtime_owner_env(payload: dict[str, Any]) -> dict[str, str]:
+        env: dict[str, str] = {}
+        token = str(payload.get("runtime_owner_token") or "").strip()
+        generation = str(payload.get("runtime_generation") or "").strip()
+        if token:
+            env["RUNNER_RUNTIME_OWNER_TOKEN"] = token
+        if generation:
+            env["RUNNER_RUNTIME_GENERATION"] = generation
+        return env
+
+    @staticmethod
     def _coerce_symbols(value: Any) -> list[str]:
         if isinstance(value, (list, tuple, set)):
             raw_items = list(value)
+        elif isinstance(value, str):
+            raw_items = re.split(r"[,;]", value)
         else:
             raw_items = [value]
 
@@ -90,6 +125,430 @@ class RuntimeLauncher:
             if symbols:
                 return symbols
         return []
+
+    def _gsalgo_source_root(self, command: RunnerCommand) -> Path:
+        bot = command.bot
+        assert bot is not None
+        command_payload = dict(command.payload or {})
+        strategy_params = dict(command.strategy_params or {})
+        broker_metadata = dict(command.broker_metadata or {})
+        configured_source = str(
+            self._first_value(
+                command_payload,
+                strategy_params,
+                broker_metadata,
+                bot.resource_hints,
+                keys=(
+                    "source_root",
+                    "source_path",
+                    "runner_uri",
+                    "package_uri",
+                    "package_path",
+                    "gsalgo_source_root",
+                    "bot_source_root",
+                ),
+            )
+            or os.getenv("RUNNER_GSALGO_SOURCE_ROOT")
+            or ""
+        ).strip()
+        return (
+            self._resolve_runner_resource_uri(configured_source)
+            if configured_source
+            else (self._bot_trading_root() / "GsAlgo").resolve()
+        )
+
+    def _resolve_gsalgo_default_symbols(self, command: RunnerCommand) -> list[str]:
+        bot = command.bot
+        if bot is None:
+            return []
+        command_payload = dict(command.payload or {})
+        strategy_params = dict(command.strategy_params or {})
+        broker_metadata = dict(command.broker_metadata or {})
+
+        configured_default = self._first_value(
+            command_payload,
+            strategy_params,
+            broker_metadata,
+            bot.resource_hints,
+            keys=(
+                "default_symbols",
+                "default_symbol",
+                "gsalgo_symbols",
+                "gsalgo_symbol",
+                "trade_symbols",
+                "trade_symbol",
+            ),
+        )
+        for source in (
+            configured_default,
+            os.getenv("RUNNER_GSALGO_DEFAULT_SYMBOLS"),
+            os.getenv("RUNNER_GSALGO_DEFAULT_SYMBOL"),
+            os.getenv("GSALGO_SYMBOLS"),
+            os.getenv("GSALGO_SYMBOL"),
+        ):
+            symbols = self._coerce_symbols(source)
+            if symbols:
+                return symbols
+
+        broker_text = " ".join(
+            str(value or "")
+            for value in (
+                command.server,
+                getattr(command.account, "broker", ""),
+                broker_metadata.get("broker"),
+                broker_metadata.get("broker_name"),
+            )
+        ).lower()
+        if "exness" in broker_text:
+            return ["XAUUSDm"]
+
+        template_path = self._gsalgo_source_root(command) / "deploy" / "worker.config.template.json"
+        try:
+            config = json.loads(template_path.read_text(encoding="utf-8"))
+            if isinstance(config, dict):
+                for source in (config.get("symbols"), config.get("symbol")):
+                    symbols = self._coerce_symbols(source)
+                    if symbols:
+                        return symbols
+        except Exception:
+            pass
+        return ["XAUUSD"]
+
+    @staticmethod
+    def _safe_runtime_id(value: Any, fallback: str = "runtime") -> str:
+        text = str(value or "").strip()
+        text = re.sub(r"[^A-Za-z0-9_]+", "_", text).strip("_")
+        if not text:
+            text = fallback
+        if text[0].isdigit():
+            text = f"r_{text}"
+        return text[:48]
+
+    @staticmethod
+    def _safe_postgres_schema(*parts: Any) -> str:
+        raw = "_".join(str(part or "").strip() for part in parts if str(part or "").strip())
+        digest = hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:10]
+        base = RuntimeLauncher._safe_runtime_id(raw, "account")[:42]
+        schema = f"gs_{base}_{digest}"
+        if schema[0].isdigit():
+            schema = f"gs_{schema}"
+        return schema[:63]
+
+    @staticmethod
+    def _stable_magic(*parts: Any) -> int:
+        raw = "|".join(str(part or "").strip() for part in parts if str(part or "").strip())
+        digest = hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()
+        return 880000 + (int(digest[:8], 16) % 900000)
+
+    @staticmethod
+    def _first_value(*sources: dict[str, Any], keys: tuple[str, ...]) -> Any:
+        for source in sources:
+            for key in keys:
+                if key in source and source.get(key) not in (None, ""):
+                    return source.get(key)
+        return None
+
+    @staticmethod
+    def _first_trading_config_value(*sources: dict[str, Any], keys: tuple[str, ...]) -> Any:
+        for source in sources:
+            candidates: list[dict[str, Any]] = []
+            overrides = source.get("bot_config_overrides")
+            if isinstance(overrides, dict) and isinstance(overrides.get("trading"), dict):
+                candidates.append(dict(overrides["trading"]))
+            nested_config = source.get("config")
+            if isinstance(nested_config, dict) and isinstance(nested_config.get("trading"), dict):
+                candidates.append(dict(nested_config["trading"]))
+            if isinstance(source.get("trading"), dict):
+                candidates.append(dict(source["trading"]))
+            candidates.append(source)
+            for candidate in candidates:
+                for key in keys:
+                    if key in candidate and candidate.get(key) not in (None, ""):
+                        return candidate.get(key)
+        return None
+
+    @staticmethod
+    def _positive_float(value: Any, field_name: str) -> float:
+        try:
+            parsed = float(value)
+        except Exception as exc:
+            raise ValueError(f"{field_name} must be a positive number.") from exc
+        if parsed <= 0:
+            raise ValueError(f"{field_name} must be a positive number.")
+        return parsed
+
+    @staticmethod
+    def _bool_value(value: Any, field_name: str) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value in {0, 1}:
+            return bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"1", "true", "yes", "y", "on"}:
+                return True
+            if normalized in {"0", "false", "no", "n", "off"}:
+                return False
+        raise ValueError(f"{field_name} must be a boolean.")
+
+    def _project_root(self) -> Path:
+        return Path(__file__).resolve().parents[2]
+
+    def _bot_trading_root(self) -> Path:
+        configured = str(getattr(self._env, "bot_trading_root", "") or "").strip()
+        if configured:
+            return Path(configured).expanduser().resolve()
+        return (self._project_root() / "bot-trading").resolve()
+
+    def _resolve_runner_resource_uri(self, value: str) -> Path:
+        raw = str(value or "").strip()
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() != "runner":
+            return Path(raw).expanduser().resolve()
+
+        runner_id = str(parsed.netloc or "").strip()
+        local_runner_id = str(getattr(self._env, "node_id", "") or "").strip()
+        if runner_id and local_runner_id and runner_id != local_runner_id:
+            raise RuntimeError(f"runner_uri_node_mismatch:{runner_id}!={local_runner_id}")
+
+        parts = [unquote(part) for part in parsed.path.strip("/").split("/") if part]
+        if not parts:
+            return self._bot_trading_root()
+
+        first = parts[0].strip()
+        tail = parts[1:]
+        first_key = first.lower().replace("-", "_")
+        if first_key in {"bot_trading", "bots", "packages"}:
+            return (self._bot_trading_root().joinpath(*tail)).resolve()
+        if first_key in {"mt5", "mt5_slots", "slots"}:
+            mt5_root = Path(str(getattr(self._env, "mt5_instances_dir", "") or "")).expanduser().resolve()
+            return mt5_root.joinpath(*tail).resolve()
+        if first_key in {"workers", "bot_runtimes", "runtime"}:
+            return (self._env.storage_dir / "bot_runtimes").joinpath(*tail).resolve()
+
+        return (self._bot_trading_root().joinpath(*parts)).resolve()
+
+    def _is_gsalgo_external_runtime(self, command: RunnerCommand) -> bool:
+        bot = command.bot
+        if bot is None:
+            return False
+        payload = dict(command.payload or {})
+        strategy_params = dict(command.strategy_params or {})
+        broker_metadata = dict(command.broker_metadata or {})
+        runtime_adapter = self._first_value(
+            payload,
+            strategy_params,
+            broker_metadata,
+            bot.resource_hints,
+            keys=("runtime_adapter", "external_runtime", "bot_runtime"),
+        )
+        if str(runtime_adapter or "").strip().lower() in ("gsalgo", "gsalgo_mt5", "gsalgo_mt5_bot"):
+            return True
+        bot_name = str(bot.bot_name or "").strip().lower()
+        if bot_name in {"gsalgo", "gsalgo_mt5", "gsalgo_mt5_bot"}:
+            return True
+        entrypoint = str(bot.entrypoint or "").strip().replace("\\", "/").lower()
+        return "gsalgo" in entrypoint and entrypoint.endswith("bot.py")
+
+    def _build_gsalgo_runtime_config(
+        self,
+        command: RunnerCommand,
+        record: SlotRuntimeRecord,
+        payload: dict[str, Any],
+        *,
+        symbols: list[str],
+    ) -> dict[str, Any]:
+        bot = command.bot
+        assert bot is not None
+        strategy_params = dict(command.strategy_params or {})
+        command_payload = dict(command.payload or {})
+        broker_metadata = dict(command.broker_metadata or {})
+
+        source_root = self._gsalgo_source_root(command)
+        template_path = source_root / "deploy" / "worker.config.template.json"
+        try:
+            config = json.loads(template_path.read_text(encoding="utf-8"))
+            if not isinstance(config, dict):
+                config = {}
+        except Exception:
+            config = {}
+
+        config.setdefault("mode", "live_mt5")
+        config.setdefault("data_source", "mt5")
+        config["mode"] = "live_mt5"
+        config["data_source"] = "mt5"
+        if symbols:
+            config["symbol"] = symbols[0]
+        config["warmup_bars"] = int(
+            self._first_value(
+                command_payload,
+                strategy_params,
+                broker_metadata,
+                keys=("warmup_bars", "gsalgo_warmup_bars"),
+            )
+            or os.getenv("RUNNER_GSALGO_DEFAULT_WARMUP_BARS", "500")
+            or 500
+        )
+
+        for key in ("trade_qty", "sl_points", "tp_points", "poll_seconds", "higher_timeframe_minutes", "mss_offset"):
+            value = self._first_value(command_payload, strategy_params, broker_metadata, keys=(key,))
+            if value not in (None, ""):
+                config[key] = value
+
+        trading_unit = self._first_trading_config_value(
+            command_payload,
+            strategy_params,
+            broker_metadata,
+            keys=("trading_unit", "unit"),
+        )
+        if trading_unit not in (None, ""):
+            unit = str(trading_unit).strip().lower()
+            if unit not in {"price_distance", "points"}:
+                raise ValueError(f"unsupported_gsalgo_trading_unit:{trading_unit}")
+
+        trading_overrides = (
+            ("trade_qty", "config.trading.lot_size", ("lot_size",)),
+            ("sl_points", "config.trading.stop_loss", ("stop_loss", "stop_loss_price_distance")),
+            ("tp_points", "config.trading.take_profit", ("take_profit", "take_profit_price_distance")),
+        )
+        for config_key, field_name, keys in trading_overrides:
+            value = self._first_trading_config_value(
+                command_payload,
+                strategy_params,
+                broker_metadata,
+                keys=keys,
+            )
+            if value not in (None, ""):
+                config[config_key] = self._positive_float(value, field_name)
+
+        dca_enabled = self._first_trading_config_value(
+            command_payload,
+            strategy_params,
+            broker_metadata,
+            keys=("dca_enabled", "enable_dca"),
+        )
+        if dca_enabled not in (None, ""):
+            dca_raw = config.get("dca")
+            if isinstance(dca_raw, bool):
+                dca_config = {"enabled": dca_raw}
+            elif isinstance(dca_raw, dict):
+                dca_config = dict(dca_raw)
+            else:
+                dca_config = {}
+            dca_config["enabled"] = self._bool_value(dca_enabled, "config.trading.dca_enabled")
+            config["dca"] = dca_config
+
+        risk = dict(config.get("risk") or {})
+        spread_value = self._first_value(
+            command_payload,
+            strategy_params,
+            broker_metadata,
+            keys=("max_spread_points", "gsalgo_max_spread_points"),
+        )
+        explicit_spread_value = spread_value not in (None, "")
+        if not explicit_spread_value:
+            env_spread_value = os.getenv("RUNNER_GSALGO_MAX_SPREAD_POINTS") or os.getenv("GSALGO_MAX_SPREAD_POINTS")
+            if env_spread_value not in (None, ""):
+                spread_value = env_spread_value
+                explicit_spread_value = True
+            else:
+                spread_value = risk.get("max_spread_points") or 500
+        try:
+            parsed_spread = float(spread_value)
+        except Exception:
+            parsed_spread = 500.0
+        if not explicit_spread_value and parsed_spread < 500.0:
+            parsed_spread = 500.0
+        risk["max_spread_points"] = parsed_spread
+        config["risk"] = risk
+
+        runtime_key = self._safe_runtime_id(
+            command.deployment_id or command.account_id or record.slot_id,
+            "gsalgo",
+        )
+        runtime_root = (self._env.storage_dir / "bot_runtimes" / runtime_key).resolve()
+        logs_dir = runtime_root / "logs"
+        runtime_dir = runtime_root / "runtime"
+        config_dir = runtime_root / "config"
+        for folder in (logs_dir, runtime_dir, config_dir):
+            folder.mkdir(parents=True, exist_ok=True)
+
+        state = dict(config.get("state") or {})
+        state["dsn"] = str(
+            self._first_value(
+                command_payload,
+                strategy_params,
+                broker_metadata,
+                keys=("state_dsn", "postgres_dsn", "gsalgo_postgres_dsn"),
+            )
+            or os.getenv("RUNNER_GSALGO_POSTGRES_DSN")
+            or os.getenv("GSALGO_POSTGRES_DSN")
+            or state.get("dsn")
+            or "postgresql://postgres:postgres@localhost:5432/gsalgo"
+        )
+        state["schema"] = str(
+            self._first_value(
+                command_payload,
+                strategy_params,
+                broker_metadata,
+                keys=("state_schema", "postgres_schema", "gsalgo_schema"),
+            )
+            or self._safe_postgres_schema(command.account_id, command.login, command.server, command.deployment_id)
+        )
+        config["state"] = state
+
+        mt5 = dict(config.get("mt5") or {})
+        mt5["terminal_path"] = str(record.terminal_path or payload.get("terminal_path") or "").strip()
+        try:
+            mt5["login"] = int(command.login)
+        except Exception:
+            mt5["login"] = command.login
+        mt5["password"] = command.account.password
+        mt5["server"] = command.server
+        magic_value = self._first_value(command_payload, strategy_params, broker_metadata, keys=("magic", "mt5_magic"))
+        try:
+            mt5["magic"] = int(magic_value) if magic_value not in (None, "") else self._stable_magic(command.account_id, command.login, command.server, command.deployment_id)
+        except Exception:
+            mt5["magic"] = self._stable_magic(command.account_id, command.login, command.server, command.deployment_id)
+        mt5["comment"] = str(mt5.get("comment") or f"GsAlgo {record.slot_id}").strip()[:31]
+        config["mt5"] = mt5
+
+        config["log_file"] = str((logs_dir / "trades.csv").resolve())
+        logging_config = dict(config.get("logging") or {})
+        logging_config.setdefault("level", "INFO")
+        logging_config["directory"] = str(logs_dir)
+        logging_config["json_file"] = str(logging_config.get("json_file") or "bot.jsonl")
+        config["logging"] = logging_config
+
+        config_path = config_dir / "config.json"
+        self._write_json(config_path, config)
+
+        configured_python = str(
+            self._first_value(
+                command_payload,
+                strategy_params,
+                broker_metadata,
+                bot.resource_hints,
+                keys=("python", "python_exe", "venv_python", "gsalgo_python"),
+            )
+            or os.getenv("RUNNER_GSALGO_PYTHON")
+            or ""
+        ).strip()
+        default_venv_python = (self._bot_trading_root() / ".venv" / "Scripts" / "python.exe").resolve()
+        python_exe = Path(configured_python).resolve() if configured_python else (default_venv_python if default_venv_python.exists() else Path(sys.executable).resolve())
+
+        return {
+            "adapter": "external_python_process",
+            "bot_name": "gsalgo_mt5_bot",
+            "source_root": str(source_root),
+            "python": str(python_exe),
+            "bot_py": str((source_root / "bot.py").resolve()),
+            "config_path": str(config_path.resolve()),
+            "logs_dir": str(logs_dir),
+            "runtime_dir": str(runtime_dir),
+            "state_schema": state["schema"],
+            "magic": mt5["magic"],
+        }
 
     def _spawn_adapter_worker_from_payload(self, payload: dict[str, Any], record: SlotRuntimeRecord) -> int | None:
         spawn = getattr(self._process_manager, "spawn_sidecar_worker", None)
@@ -148,9 +607,14 @@ class RuntimeLauncher:
                     "RUNNER_ACCOUNT_ID": str(payload.get("account_id") or record.account_id or "").strip(),
                     "RUNNER_DEPLOYMENT_ID": str(payload.get("deployment_id") or record.deployment_id or "").strip(),
                     "RUNNER_TRACE_ID": str(payload.get("trace_id") or "").strip(),
+                    **self._runtime_owner_env(payload),
                 },
             )
-        return self._process_manager.spawn_worker(record.slot_id, profile_id)
+        return self._process_manager.spawn_worker(
+            record.slot_id,
+            profile_id,
+            extra_env=self._runtime_owner_env(payload),
+        )
 
     def _mt5_slot_roots(self) -> list[Path]:
         roots: list[Path] = []
@@ -188,12 +652,18 @@ class RuntimeLauncher:
     def interactive_handoff_decision(self) -> tuple[bool, int | None]:
         return self._interactive_handoff_decision()
 
-    def _interactive_request_expiry(self) -> float:
+    def _interactive_request_expiry(self, *, request_type: str = "") -> float:
+        is_recovery = str(request_type or "").strip().lower() == "recover_mt5_slot"
         timeout_sec = max(
             30.0,
             float(getattr(self._env, "mt5_boot_timeout_sec", 30.0) or 30.0),
             float(getattr(self._env, "command_execution_timeout_sec", 30.0) or 30.0),
         )
+        if is_recovery:
+            timeout_sec = max(
+                timeout_sec,
+                float(getattr(self._env, "mt5_recovery_boot_timeout_sec", timeout_sec) or timeout_sec),
+            )
         return time.time() + timeout_sec
 
     def _pending_handoff_result(
@@ -211,6 +681,7 @@ class RuntimeLauncher:
         target_session_id: int | None,
     ) -> RuntimeLaunchResult:
         now = time.time()
+        self._ensure_runtime_owner(payload, refresh=True)
         payload.pop("pid", None)
         payload.pop("adapter_pid", None)
         payload.update(
@@ -222,6 +693,7 @@ class RuntimeLauncher:
                 "interactive_mt5_requested_at": now,
                 "interactive_mt5_target_session_id": target_session_id,
                 "execution_bridge_owner": "pending",
+                "updated_at": now,
             }
         )
         self._write_json(path, payload)
@@ -235,7 +707,7 @@ class RuntimeLauncher:
             reason=reason,
             source=source,
             target_session_id=target_session_id,
-            expires_at=self._interactive_request_expiry(),
+            expires_at=self._interactive_request_expiry(request_type=request_type),
         )
         if self._log is not None:
             self._log.info(
@@ -291,6 +763,8 @@ class RuntimeLauncher:
         path: Path,
         attached_terminal: bool,
     ) -> RuntimeLaunchResult:
+        self._ensure_runtime_owner(payload)
+        self._write_json(path, payload)
         worker_pid = self._spawn_worker_from_payload(payload, record)
         if not worker_pid:
             payload["spawn_pending"] = False
@@ -309,6 +783,7 @@ class RuntimeLauncher:
         payload["runtime_state"] = "bootstrapping_attached_terminal" if attached_terminal else "bootstrapping"
         payload["attach_existing_terminal"] = bool(attached_terminal)
         payload["already_initialized"] = bool(attached_terminal)
+        payload["updated_at"] = time.time()
         worker_owns_mt5 = bool(getattr(self._env, "slot_worker_owns_mt5", True))
         sidecar_enabled = bool(getattr(self._env, "slot_adapter_sidecar_enabled", False))
         payload["worker_owns_mt5"] = worker_owns_mt5
@@ -355,6 +830,9 @@ class RuntimeLauncher:
         resource_policy = resolve_runner_resource_policy(record.runner_profile, self._env.max_slots)
         symbols = self._resolve_job_symbols(command)
         bot_name = str(bot.bot_name or "").strip()
+        is_gsalgo_runtime = self._is_gsalgo_external_runtime(command)
+        if not symbols and is_gsalgo_runtime:
+            symbols = self._resolve_gsalgo_default_symbols(command)
         if not symbols and bot_name in {"mt5_runner_canary", "mt5_canary_noop_bot"}:
             symbols = ["XAUUSD"]
         payload = {
@@ -397,6 +875,19 @@ class RuntimeLauncher:
             "runtime_state": "queued_by_runner_manager",
             "worker_owns_mt5": bool(getattr(self._env, "slot_worker_owns_mt5", True)),
         }
+        self._ensure_runtime_owner(payload)
+        if is_gsalgo_runtime:
+            external_runtime = self._build_gsalgo_runtime_config(
+                command,
+                record,
+                payload,
+                symbols=symbols,
+            )
+            payload["strategy_id"] = "gsalgo_mt5_bot"
+            payload["bot_code"] = "gsalgo_mt5_bot"
+            payload["external_bot_runtime"] = external_runtime
+            payload["external_runtime_owns_mt5"] = True
+            payload["config_path"] = external_runtime["config_path"]
         if attach_existing_terminal:
             payload["attach_existing_terminal"] = True
             payload["already_initialized"] = True
@@ -452,6 +943,7 @@ class RuntimeLauncher:
             raise RuntimeError(f"slot_bootstrap_failed:{runtime_state}")
         if payload_updates:
             payload.update(dict(payload_updates))
+        self._ensure_runtime_owner(payload, refresh=True)
         payload["attach_existing_terminal"] = bool(attached_terminal)
         payload["already_initialized"] = bool(attached_terminal)
         return self._spawn_runtime_from_payload(
@@ -462,7 +954,60 @@ class RuntimeLauncher:
         )
 
     def resume_interactive_start(self, record: SlotRuntimeRecord) -> RuntimeLaunchResult:
-        return self.restart_from_active_job(record, attached_terminal=True)
+        path = self._active_job_path(record.account_id)
+        payload = self._read_json(path)
+        if not payload:
+            raise RuntimeError("interactive_handoff_missing_active_job")
+        runtime_state = str(payload.get("runtime_state") or "").strip().lower()
+        if runtime_state.startswith("fatal_"):
+            raise RuntimeError(f"slot_bootstrap_failed:{runtime_state}")
+        try:
+            worker_pid = int(payload.get("pid") or payload.get("worker_pid") or 0)
+        except (TypeError, ValueError):
+            worker_pid = 0
+        if worker_pid <= 0:
+            raise RuntimeError("interactive_worker_not_started")
+        is_running = getattr(self._process_manager, "is_process_running", None)
+        if callable(is_running) and not bool(is_running(worker_pid)):
+            raise RuntimeError("interactive_worker_not_running")
+        adopt = getattr(self._process_manager, "adopt_worker", None)
+        if callable(adopt) and not bool(adopt(record.slot_id, record.account_id, worker_pid)):
+            raise RuntimeError("interactive_worker_adopt_failed")
+        attached_terminal = bool(payload.get("attach_existing_terminal"))
+        already_initialized = bool(payload.get("already_initialized"))
+        now = time.time()
+        payload.update(
+            {
+                "pid": worker_pid,
+                "spawn_pending": False,
+                "runtime_state": runtime_state or (
+                    "bootstrapping_attached_terminal" if attached_terminal else "bootstrapping"
+                ),
+                "attach_existing_terminal": attached_terminal,
+                "already_initialized": already_initialized,
+                "worker_owns_mt5": bool(getattr(self._env, "slot_worker_owns_mt5", True)),
+                "execution_bridge_owner": "worker_inline",
+                "updated_at": now,
+            }
+        )
+        self._write_json(path, payload)
+        if self._log is not None:
+            self._log.info(
+                "[RUNTIME_LAUNCH] adopted interactive worker account_id=%s deployment_id=%s slot_id=%s pid=%s",
+                record.account_id,
+                record.deployment_id,
+                record.slot_id,
+                worker_pid,
+            )
+        return RuntimeLaunchResult(
+            slot_id=record.slot_id,
+            worker_pid=worker_pid,
+            adapter_pid=None,
+            terminal_path=record.terminal_path,
+            active_job_path=path,
+            handoff_pending=False,
+            attach_existing_terminal=attached_terminal,
+        )
 
     def stop(self, record: SlotRuntimeRecord, *, keep_sticky: bool = True) -> bool:
         stopped = self._process_manager.stop_by_profile(
@@ -483,6 +1028,15 @@ class RuntimeLauncher:
 
     def _stop_slot_terminal_if_configured(self, record: SlotRuntimeRecord) -> None:
         if not bool(getattr(self._env, "kill_terminal_on_stop", False)):
+            return
+        slot_is_always_on = getattr(self._env, "slot_is_always_on", None)
+        if callable(slot_is_always_on) and slot_is_always_on(record.slot_id):
+            if self._log is not None:
+                self._log.info(
+                    "[RUNTIME_LAUNCH] preserve always-on slot terminal on stop slot_id=%s terminal_path=%s",
+                    record.slot_id,
+                    record.terminal_path,
+                )
             return
         terminal_path = str(record.terminal_path or "").strip()
         if not terminal_path:
@@ -521,11 +1075,39 @@ class RuntimeLauncher:
                     exc,
                 )
 
+    def _cleanup_external_runtime_secrets(self, payload: dict[str, Any]) -> None:
+        external = payload.get("external_bot_runtime")
+        if not isinstance(external, dict):
+            return
+        config_path = str(external.get("config_path") or "").strip()
+        if not config_path:
+            return
+        try:
+            path = Path(config_path).resolve()
+            storage_root = Path(self._env.storage_dir).resolve()
+        except Exception:
+            return
+        try:
+            path.relative_to(storage_root)
+        except ValueError:
+            if self._log is not None:
+                self._log.warning("[RUNTIME_LAUNCH] skip external runtime config cleanup outside storage path=%s", path)
+            return
+        try:
+            path.unlink(missing_ok=True)
+            if self._log is not None:
+                self._log.info("[RUNTIME_LAUNCH] external runtime config removed path=%s", path)
+        except Exception as exc:
+            if self._log is not None:
+                self._log.warning("[RUNTIME_LAUNCH] external runtime config cleanup failed path=%s err=%s", path, exc)
+
     def cleanup_slot(self, record: SlotRuntimeRecord) -> None:
         clear_launch_request(self._env, record.slot_id)
         clear_launch_response(self._env, record.slot_id)
+        active_job_path = self._active_job_path(record.account_id)
+        self._cleanup_external_runtime_secrets(self._read_json(active_job_path))
         try:
-            self._active_job_path(record.account_id).unlink(missing_ok=True)
+            active_job_path.unlink(missing_ok=True)
         except Exception:
             pass
         clear_slot_execution_artifacts(self._env, record.slot_id)
