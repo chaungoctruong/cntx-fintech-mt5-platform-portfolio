@@ -248,6 +248,27 @@ class SlotManagerTests(unittest.TestCase):
             3,
         )
 
+    def test_same_account_id_with_changed_mt5_login_uses_new_slot(self) -> None:
+        manager, _publisher, _proc = self._build_manager()
+        cmd_a = build_command(account_id="acc-01", deployment_id="dep-01")
+        started_a = manager.start_bot(cmd_a)
+        self.assertEqual(started_a.record.slot_id, "slot_01")
+
+        stopped_a = manager.stop_bot(
+            build_command(command_type=CommandType.STOP_BOT, account_id="acc-01", deployment_id="dep-01")
+        )
+        self.assertEqual(stopped_a.record.sticky_account_id, "acc-01")
+        self.assertEqual(stopped_a.record.metadata.get("sticky_account_login"), cmd_a.login)
+        self.assertNotIn("password", json.dumps(stopped_a.record.metadata).lower())
+
+        cmd_changed = build_command(account_id="acc-01", deployment_id="dep-02")
+        cmd_changed.account.login = "999001"
+        cmd_changed.account.server = "Exness-MT5Trial17"
+        started_changed = manager.start_bot(cmd_changed)
+
+        self.assertEqual(started_changed.record.slot_id, "slot_02")
+        self.assertEqual(started_changed.record.metadata.get("sticky_account_login"), "999001")
+
     def test_rejects_double_bind_same_account(self) -> None:
         manager, _publisher, _proc = self._build_manager()
         manager.start_bot(build_command(account_id="acc-01", deployment_id="dep-01"))

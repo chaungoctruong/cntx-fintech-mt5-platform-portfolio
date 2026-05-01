@@ -15,9 +15,45 @@ try:
 except Exception:
     from runner.app.worker.parking_policy import record_parking_state, slot_user_reservation_reason
 
+try:
+    from runner.models.slot_contract import slot_storage_id
+except Exception:
+    def slot_storage_id(slot_id: Any) -> str:
+        raw = str(slot_id or "").strip().lower().replace("-", "_")
+        if not raw:
+            return ""
+        digits = ""
+        if raw.startswith("slot_"):
+            digits = raw[5:]
+        elif raw.startswith("slot"):
+            digits = raw[4:]
+        elif raw.isdigit():
+            digits = raw
+        digits = "".join(ch for ch in digits if ch.isdigit())
+        if not digits:
+            return raw
+        try:
+            return f"slot_{int(digits):02d}"
+        except Exception:
+            return raw
+
 
 def _no_parking_runtime(cfg: Any) -> bool:
     return bool(getattr(cfg, "no_parking_mode", False))
+
+
+def _slot_is_always_on(cfg: Any, slot_id: str) -> bool:
+    checker = getattr(cfg, "slot_is_always_on", None)
+    if callable(checker):
+        try:
+            return bool(checker(slot_id))
+        except Exception:
+            pass
+    if not bool(getattr(cfg, "always_on_slots_enabled", False)):
+        return False
+    target = slot_storage_id(slot_id)
+    configured = {slot_storage_id(item) for item in (getattr(cfg, "always_on_slot_ids", ()) or ())}
+    return bool(target and target in configured)
 
 
 def no_parking_session_end_cleanup(
@@ -50,15 +86,25 @@ def no_parking_session_end_cleanup(
             log.info("[TERMINAL_KILL_CLEANUP] mt5.shutdown ok slot_id=%s", slot_id)
         except Exception as e:
             log.debug("[TERMINAL_KILL_CLEANUP] mt5.shutdown err=%s", e)
-    try:
-        from worker.mt5_surgeon import kill_existing_terminal
-    except ImportError:
-        from runner.app.worker.mt5_surgeon import kill_existing_terminal
-    try:
-        kill_existing_terminal(slot_dir)
-        log.info("[TERMINAL_KILL_CLEANUP] kill_existing_terminal done slot_dir=%s", slot_dir)
-    except Exception as e:
-        log.warning("[TERMINAL_KILL_CLEANUP] kill_existing_terminal err=%s", e)
+    terminal_killed = False
+    if _slot_is_always_on(cfg, slot_id):
+        log.info(
+            "[ALWAYS_ON_SLOT] preserve terminal process during cleanup profile_id=%s slot_id=%s slot_dir=%s",
+            profile_id,
+            slot_id,
+            slot_dir,
+        )
+    else:
+        try:
+            from worker.mt5_surgeon import kill_existing_terminal
+        except ImportError:
+            from runner.app.worker.mt5_surgeon import kill_existing_terminal
+        try:
+            kill_existing_terminal(slot_dir)
+            terminal_killed = True
+            log.info("[TERMINAL_KILL_CLEANUP] kill_existing_terminal done slot_dir=%s", slot_dir)
+        except Exception as e:
+            log.warning("[TERMINAL_KILL_CLEANUP] kill_existing_terminal err=%s", e)
     try:
         from worker.mt5_surgeon import sanitize_slot_for_warm_prewarm
     except ImportError:
@@ -76,9 +122,10 @@ def no_parking_session_end_cleanup(
     except Exception as e:
         log.warning("[TERMINAL_KILL_CLEANUP] warm sanitize err=%s", e)
     log.info(
-        "[TERMINAL_KILL_CLEANUP] complete profile_id=%s slot_id=%s terminal_killed=1",
+        "[TERMINAL_KILL_CLEANUP] complete profile_id=%s slot_id=%s terminal_killed=%s",
         profile_id,
         slot_id,
+        1 if terminal_killed else 0,
     )
     return True
 
@@ -260,9 +307,10 @@ def transition_terminal_to_parking_standby(
     """
     if _no_parking_runtime(cfg):
         log.info(
-            "[NO_PARKING_MODE] transition_terminal_to_parking_standby -> kill cleanup profile_id=%s slot_id=%s",
+            "[NO_PARKING_MODE] transition_terminal_to_parking_standby -> cleanup profile_id=%s slot_id=%s always_on=%s",
             profile_id,
             slot_id,
+            _slot_is_always_on(cfg, slot_id),
         )
         return no_parking_session_end_cleanup(
             log, cfg, terminal_path, slot_dir, profile_id, slot_id, reason="no_parking_transition"
@@ -287,11 +335,12 @@ def transition_terminal_to_parking_standby(
     )
     if not use_parking:
         log.info(
-            "[PARKING_STANDBY] unavailable -> fallback kill cleanup profile_id=%s slot_id=%s parking_enabled=%s parking_login=%s",
+            "[PARKING_STANDBY] unavailable -> fallback cleanup profile_id=%s slot_id=%s parking_enabled=%s parking_login=%s always_on=%s",
             profile_id,
             slot_id,
             getattr(cfg, "parking_enabled", True),
             int(getattr(cfg, "parking_login", 0) or 0),
+            _slot_is_always_on(cfg, slot_id),
         )
         return no_parking_session_end_cleanup(
             log,

@@ -27,7 +27,7 @@ class FakeProcessManager:
     def stop_pid(self, pid: int) -> None:
         self.stopped_pids.append(int(pid))
 
-    def spawn_worker(self, slot_id: str, profile_id: str) -> int | None:
+    def spawn_worker(self, slot_id: str, profile_id: str, *, extra_env=None) -> int | None:
         return self.worker_pid
 
     def spawn_external_worker(self, slot_id: str, profile_id: str, command, *, extra_env=None) -> int | None:

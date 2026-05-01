@@ -67,11 +67,11 @@ function Resolve-SpiderPython {
     )
     $candidatePaths = @(
         $env:SPIDER_PYTHON,
-        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python312\\python.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python311\\python.exe"),
         (Join-Path $RepoRoot ".venv\\Scripts\\python.exe"),
         (Join-Path $RepoRoot "venv\\Scripts\\python.exe"),
-        (Join-Path (Split-Path $RepoRoot -Parent) "venv\\Scripts\\python.exe")
+        (Join-Path (Split-Path $RepoRoot -Parent) "venv\\Scripts\\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python312\\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python311\\python.exe")
     )
     foreach ($candidate in $candidatePaths) {
         $resolved = Resolve-SpiderPath @($candidate)

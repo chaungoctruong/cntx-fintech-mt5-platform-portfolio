@@ -466,7 +466,16 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
     elif status == "auth_failed":
         result.update(reason="authorization_failed", phase="mt5_login_failed")
     else:
-        result.update(reason="terminal_log_verification_timeout", phase="terminal_log_verification_timeout")
+        # MT5 build 5833 stays silent on bad credentials: it neither writes
+        # "authorization failed" to the daily log nor pops a top-level dialog
+        # within the verify deadline. A successful auto-login always emits
+        # "'<login>' authorized on <server>" within ~3s, so an empty log at
+        # the deadline is a reliable negative result on a healthy VPS.
+        result.update(
+            reason="authorization_failed",
+            phase="mt5_login_failed",
+            failure_inferred_from_silence=True,
+        )
     _write_status(
         env,
         str(result.get("phase") or "template_terminal_log_done"),

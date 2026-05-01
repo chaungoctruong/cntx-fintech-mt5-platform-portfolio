@@ -16,6 +16,12 @@ class InteractivePrewarmTests(unittest.TestCase):
             mt5_instances_dir=str(Path("C:/hethongspider/spider-windows/engineer/slots")),
             templates_root=str(Path("C:/hethongspider/spider-windows/engineer/templates")),
             session_shard_slot_ids=[],
+            no_parking_mode=False,
+            parking_enabled=False,
+            parking_login=0,
+            parking_password="",
+            parking_server="",
+            storage_dir="",
         )
 
     def test_main_rejects_session_zero_before_any_launch(self) -> None:
@@ -96,6 +102,80 @@ class InteractivePrewarmTests(unittest.TestCase):
         self.assertEqual(len(sanitize_calls), 2)
         self.assertIsNone(sanitize_calls[0].get("templates_root"))
         self.assertEqual(sanitize_calls[1].get("templates_root"), str(templates_root))
+
+    def test_prepare_and_launch_refuses_empty_warm_credentials(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+
+            with (
+                patch.object(interactive_prewarm, "kill_existing_terminal") as kill_mock,
+                patch.object(interactive_prewarm, "prepare_files") as prepare_mock,
+                patch.object(interactive_prewarm, "_launch_terminal") as launch_mock,
+            ):
+                result = interactive_prewarm._prepare_and_launch_slot(
+                    slot_dir,
+                    templates_root=None,
+                    env=self._fake_env(),
+                    stagger_sec=0.0,
+                    settle_sec=0.0,
+                    stable_sec=0.0,
+                    max_attempts=1,
+                )
+
+        self.assertEqual(result.error, "warm_credentials_missing")
+        self.assertEqual(result.parking_state, "blocked_missing_credentials")
+        self.assertEqual(result.attempt_count, 0)
+        kill_mock.assert_not_called()
+        prepare_mock.assert_not_called()
+        launch_mock.assert_not_called()
+
+    def test_prepare_and_launch_preserves_existing_slot_credentials_without_parking(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_02"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True, exist_ok=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+            (config_dir / "config.ini").write_text(
+                "[Common]\r\nLogin=415572012\r\nPassword=test-secret\r\nServer=Exness-MT5Trial14\r\n",
+                encoding="utf-16le",
+            )
+
+            prepare_calls: list[dict[str, object]] = []
+
+            def _capture_prepare(*args, **kwargs):
+                prepare_calls.append(dict(kwargs))
+
+            with (
+                patch.object(interactive_prewarm, "kill_existing_terminal"),
+                patch.object(interactive_prewarm, "_slot_has_core_runtime", return_value=True),
+                patch.object(interactive_prewarm, "sanitize_slot_for_warm_prewarm"),
+                patch.object(interactive_prewarm, "prepare_files", side_effect=_capture_prepare),
+                patch.object(interactive_prewarm, "_launch_terminal"),
+                patch.object(interactive_prewarm, "_find_running_pid", return_value=4321),
+                patch.object(interactive_prewarm.time, "sleep"),
+            ):
+                result = interactive_prewarm._prepare_and_launch_slot(
+                    slot_dir,
+                    templates_root=None,
+                    env=self._fake_env(),
+                    stagger_sec=0.0,
+                    settle_sec=0.0,
+                    stable_sec=0.0,
+                    max_attempts=1,
+                )
+
+        self.assertTrue(result.running)
+        self.assertEqual(result.pid, 4321)
+        self.assertEqual(result.parking_state, "preserved_slot_login")
+        self.assertEqual(result.parking_login, "415572012")
+        self.assertEqual(result.parking_server, "Exness-MT5Trial14")
+        self.assertEqual(len(prepare_calls), 1)
+        self.assertEqual(prepare_calls[0]["login"], 415572012)
+        self.assertEqual(prepare_calls[0]["password"], "test-secret")
+        self.assertEqual(prepare_calls[0]["server"], "Exness-MT5Trial14")
+        self.assertIs(prepare_calls[0]["warm_parking_mode"], False)
 
 
 if __name__ == "__main__":

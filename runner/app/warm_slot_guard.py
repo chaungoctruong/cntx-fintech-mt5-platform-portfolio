@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -265,6 +266,77 @@ def _mark_running_recovered_slots(
     return recovered_slots
 
 
+def _env_slot_is_always_on(env: RunnerEnv, slot_id: str) -> bool:
+    checker = getattr(env, "slot_is_always_on", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker(slot_id))
+    except Exception:
+        return False
+
+
+def _clear_stale_always_on_idle_bindings(
+    env: RunnerEnv,
+    rows: list[dict[str, Any]],
+    selected_slots: list[str],
+    *,
+    observed_at: float,
+) -> list[str]:
+    store = _slot_state_store(env)
+    cleared: list[str] = []
+    selected = {str(slot_id).strip().lower() for slot_id in selected_slots}
+    eligible_states = {
+        SlotState.EMPTY,
+        SlotState.READY,
+        SlotState.STOPPED,
+        SlotState.DEGRADED,
+        SlotState.BROKEN,
+    }
+    for row in rows:
+        slot_id = str(row.get("slot_id") or "").strip()
+        if slot_id.lower() not in selected:
+            continue
+        if not _env_slot_is_always_on(env, slot_id):
+            continue
+        if not bool(row.get("running")):
+            continue
+        if bool(row.get("active_job")):
+            continue
+        if not bool(row.get("has_binding")):
+            continue
+        record = store.load(slot_id)
+        if record is None or record.binding is None:
+            continue
+        if record.state not in eligible_states:
+            continue
+        previous_account_id = record.binding.account_id
+        previous_deployment_id = record.binding.deployment_id
+        terminal_path = str(row.get("path") or record.terminal_path or "").strip()
+        record.clear_binding(keep_sticky=True)
+        if terminal_path:
+            record.terminal_path = terminal_path
+        record.metadata.update(
+            {
+                "always_on_stale_binding_cleared_at": observed_at,
+                "always_on_previous_account_id": previous_account_id,
+                "always_on_previous_deployment_id": previous_deployment_id,
+            }
+        )
+        _transition_slot_record(
+            store,
+            record,
+            SlotState.READY,
+            reason="always_on_stale_binding_cleared",
+            metadata={
+                "always_on_terminal_running": True,
+                "warm_guard_recovery_status": "READY",
+            },
+        )
+        cleared.append(slot_id)
+    return cleared
+
+
 def _publish_repair_health(env: RunnerEnv, slot_ids: list[str], *, reason: str) -> None:
     if not slot_ids or not str(getattr(env, "backend_url", "") or "").strip():
         return
@@ -347,6 +419,14 @@ def _publish_repair_health(env: RunnerEnv, slot_ids: list[str], *, reason: str) 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return dict(payload) if isinstance(payload, dict) else {}
 
 
 def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
@@ -545,6 +625,39 @@ def _process_running(pid: object) -> bool:
             return False
 
 
+def _terminal_running_for_path(terminal_path: object) -> bool:
+    raw = str(terminal_path or "").strip()
+    if not raw:
+        return False
+    try:
+        expected = str(Path(raw).resolve()).lower()
+    except Exception:
+        expected = raw.lower()
+    try:
+        import psutil
+
+        for proc in psutil.process_iter(["name", "exe", "cmdline"]):
+            try:
+                if str(proc.info.get("name") or "").lower() != "terminal64.exe":
+                    continue
+                exe = str(proc.info.get("exe") or "").strip()
+                if exe:
+                    try:
+                        if str(Path(exe).resolve()).lower() == expected:
+                            return True
+                    except Exception:
+                        if exe.lower() == expected:
+                            return True
+                cmdline = " ".join(str(part) for part in (proc.info.get("cmdline") or []))
+                if expected in cmdline.lower():
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
+
+
 def _session_allows_mt5(current_session_id: int | None, target_session_id: int | None) -> tuple[bool, str]:
     try:
         current = int(current_session_id or 0)
@@ -559,6 +672,203 @@ def _session_allows_mt5(current_session_id: int | None, target_session_id: int |
     if target > 0 and current != target:
         return False, f"interactive_session_mismatch:{current}!={target}"
     return True, ""
+
+
+def _request_needs_runtime_worker(request: dict[str, Any]) -> bool:
+    request_type = str((request or {}).get("request_type") or "").strip().lower()
+    reason = str((request or {}).get("reason") or "").strip().lower()
+    return request_type in {"start_bot", "prepare_account", "recover_mt5_slot"} or reason in {
+        "start_bot",
+        "prepare_account",
+        "recover_mt5_slot",
+    }
+
+
+def _active_job_path(env: RunnerEnv, profile_id: str) -> Path:
+    return env.active_jobs_dir().resolve() / f"{profile_id}.json"
+
+
+def _runtime_worker_log_path(env: RunnerEnv, slot_id: str, profile_id: str) -> Path:
+    safe_slot = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in str(slot_id or "slot"))
+    safe_profile = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in str(profile_id or "profile"))
+    return (env.logs_dir / "interactive_runtime_workers" / f"{safe_slot}_{safe_profile}.log").resolve()
+
+
+def _spawn_runtime_worker_in_current_session(
+    env: RunnerEnv,
+    *,
+    slot_id: str,
+    profile_id: str,
+    target_session_id: int | None,
+    runtime_owner_token: str = "",
+    runtime_generation: object = None,
+) -> int:
+    cmd = [sys.executable, "-m", "worker.bootstrap", str(slot_id), str(profile_id)]
+    child_env = os.environ.copy()
+    child_env["RUNNER_SLOT_ID"] = str(slot_id)
+    child_env["RUNNER_PROFILE_ID"] = str(profile_id)
+    child_env["RUNNER_INTERACTIVE_WORKER"] = "1"
+    if str(runtime_owner_token or "").strip():
+        child_env["RUNNER_RUNTIME_OWNER_TOKEN"] = str(runtime_owner_token).strip()
+    if str(runtime_generation or "").strip():
+        child_env["RUNNER_RUNTIME_GENERATION"] = str(runtime_generation).strip()
+    if target_session_id is not None:
+        child_env["RUNNER_MT5_TARGET_SESSION_ID"] = str(target_session_id)
+    log_path = _runtime_worker_log_path(env, slot_id, profile_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    with log_path.open("ab") as stream:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(APP),
+            env=child_env,
+            stdout=stream,
+            stderr=stream,
+            **popen_kwargs,
+        )
+    return int(proc.pid)
+
+
+def _ensure_interactive_runtime_worker(
+    env: RunnerEnv,
+    *,
+    slot_id: str,
+    request: dict[str, Any],
+    current_session_id: int | None,
+    target_session_id: int | None,
+) -> dict[str, Any]:
+    if not _request_needs_runtime_worker(request):
+        return {}
+
+    session_allowed, session_error = _session_allows_mt5(current_session_id, target_session_id)
+    if not session_allowed:
+        return {"error": session_error, "runtime_state": "interactive_worker_session_blocked"}
+
+    profile_id = str((request or {}).get("profile_id") or "").strip()
+    if not profile_id:
+        return {"error": "interactive_worker_missing_profile_id", "runtime_state": "interactive_worker_spawn_failed"}
+
+    request_type = str((request or {}).get("request_type") or "").strip().lower()
+    is_recovery_request = request_type == "recover_mt5_slot"
+    active_path = _active_job_path(env, profile_id)
+    payload = _read_json(active_path)
+    if not payload:
+        return {
+            "error": "interactive_worker_missing_active_job",
+            "active_job_path": str(active_path),
+            "runtime_state": "interactive_worker_spawn_failed",
+        }
+
+    try:
+        existing_pid = int(payload.get("pid") or payload.get("worker_pid") or 0)
+    except (TypeError, ValueError):
+        existing_pid = 0
+    terminal_running = _terminal_running_for_path(payload.get("terminal_path"))
+    attach_existing_terminal = True
+    already_initialized = True
+    if is_recovery_request and not terminal_running:
+        attach_existing_terminal = False
+        already_initialized = False
+        payload["force_spawn_terminal"] = True
+        payload["force_cleanup_on_ipc_retry"] = True
+        payload["mt5_recovery_mode"] = "terminal_missing"
+        golden_template = APP.parents[1] / "engineer" / "templates" / "exness_ipc_golden_5833"
+        if golden_template.is_dir():
+            payload["force_templates_root"] = str(golden_template)
+    now = time.time()
+    if existing_pid > 0 and _process_running(existing_pid) and not (is_recovery_request and not terminal_running):
+        payload.update(
+            {
+                "spawn_pending": False,
+                "attach_existing_terminal": attach_existing_terminal,
+                "already_initialized": already_initialized,
+                "interactive_worker_session_id": current_session_id,
+                "interactive_mt5_target_session_id": target_session_id,
+                "updated_at": now,
+                "runtime_state": str(payload.get("runtime_state") or "bootstrapping_attached_terminal"),
+            }
+        )
+        _write_json(active_path, payload)
+        return {
+            "worker_pid": existing_pid,
+            "active_job_path": str(active_path),
+            "runtime_state": str(payload.get("runtime_state") or "bootstrapping_attached_terminal"),
+        }
+
+    if not str(payload.get("runtime_owner_token") or "").strip():
+        payload["runtime_owner_token"] = uuid.uuid4().hex
+        try:
+            payload["runtime_generation"] = int(payload.get("runtime_generation") or 0) + 1
+        except Exception:
+            payload["runtime_generation"] = 1
+        payload["runtime_owner_issued_at"] = now
+
+    payload.update(
+        {
+            "slot_id": str(slot_id),
+            "profile_id": profile_id,
+            "spawn_pending": True,
+            "attach_existing_terminal": attach_existing_terminal,
+            "already_initialized": already_initialized,
+            "interactive_worker_requested_at": now,
+            "interactive_worker_session_id": current_session_id,
+            "interactive_mt5_target_session_id": target_session_id,
+            "runtime_state": "interactive_worker_spawning",
+            "updated_at": now,
+        }
+    )
+    _write_json(active_path, payload)
+    try:
+        worker_pid = _spawn_runtime_worker_in_current_session(
+            env,
+            slot_id=slot_id,
+            profile_id=profile_id,
+            target_session_id=target_session_id,
+            runtime_owner_token=str(payload.get("runtime_owner_token") or "").strip(),
+            runtime_generation=payload.get("runtime_generation"),
+        )
+    except Exception as exc:
+        payload.update(
+            {
+                "spawn_pending": False,
+                "runtime_state": "fatal_interactive_worker_spawn_failed",
+                "interactive_worker_error": str(exc),
+            }
+        )
+        _write_json(active_path, payload)
+        return {
+            "error": f"interactive_worker_spawn_failed:{exc}",
+            "active_job_path": str(active_path),
+            "runtime_state": "fatal_interactive_worker_spawn_failed",
+        }
+
+    started_at = time.time()
+    payload.update(
+        {
+            "pid": worker_pid,
+            "worker_pid": worker_pid,
+            "spawn_pending": False,
+            "runtime_state": "bootstrapping_attached_terminal" if attach_existing_terminal else "bootstrapping",
+            "attach_existing_terminal": attach_existing_terminal,
+            "already_initialized": already_initialized,
+            "force_spawn_terminal": bool(payload.get("force_spawn_terminal")),
+            "force_cleanup_on_ipc_retry": bool(payload.get("force_cleanup_on_ipc_retry")),
+            "force_templates_root": str(payload.get("force_templates_root") or ""),
+            "mt5_recovery_mode": str(payload.get("mt5_recovery_mode") or ""),
+            "interactive_worker_started_at": started_at,
+            "started_at": started_at,
+            "updated_at": started_at,
+            "execution_bridge_owner": "worker_inline",
+        }
+    )
+    _write_json(active_path, payload)
+    return {
+        "worker_pid": worker_pid,
+        "active_job_path": str(active_path),
+        "runtime_state": "bootstrapping_attached_terminal" if attach_existing_terminal else "bootstrapping",
+    }
 
 
 def _terminate_process(pid: object) -> None:
@@ -793,6 +1103,21 @@ def _guard_cycle(
         report_suffix=report_suffix,
     )
     initial_rows = list(initial_report.get("slots") or [])
+    stale_bindings_cleared = _clear_stale_always_on_idle_bindings(
+        env,
+        initial_rows,
+        selected_slots,
+        observed_at=observed_at,
+    )
+    if stale_bindings_cleared:
+        initial_report = build_report(
+            env,
+            slots=len(selected_slots),
+            slot_ids=",".join(selected_slots),
+            shard_name=shard_name,
+            report_suffix=report_suffix,
+        )
+        initial_rows = list(initial_report.get("slots") or [])
     initial_row_map = {str(row.get("slot_id") or "").strip().lower(): dict(row) for row in initial_rows}
     initially_running = int(initial_report.get("running_slots") or 0)
     for slot_id in list(selected_slots):
@@ -908,13 +1233,33 @@ def _guard_cycle(
             report_suffix,
         )
     )
+    processed_runtime_requests: list[str] = []
     for slot_id, request in pending_requests.items():
         ready = slot_id not in missing_after
         error = ""
+        request_type = str((request or {}).get("request_type") or "").strip().lower()
+        can_spawn_runtime_worker = ready or request_type == "recover_mt5_slot"
         if paused:
             error = pause_reason or "warm_guard_paused"
         elif not ready and repair_slots and slot_id in repair_slots and repair_exit_code:
             error = f"repair_exit_code_{repair_exit_code}"
+        runtime_result: dict[str, Any] = {}
+        if can_spawn_runtime_worker and not error:
+            runtime_result = _ensure_interactive_runtime_worker(
+                env,
+                slot_id=slot_id,
+                request=request,
+                current_session_id=current_session_id,
+                target_session_id=target_session_id,
+            )
+            runtime_error = str(runtime_result.get("error") or "").strip()
+            if runtime_error:
+                ready = False
+                error = runtime_error
+                processed_runtime_requests.append(f"{slot_id}:error:{runtime_error}")
+            elif runtime_result.get("worker_pid"):
+                ready = True
+                processed_runtime_requests.append(f"{slot_id}:worker:{runtime_result.get('worker_pid')}")
         write_launch_response(
             env,
             slot_id,
@@ -927,6 +1272,9 @@ def _guard_cycle(
             current_session_id=current_session_id,
             target_session_id=target_session_id,
             request=request,
+            worker_pid=runtime_result.get("worker_pid"),
+            active_job_path=str(runtime_result.get("active_job_path") or ""),
+            runtime_state=str(runtime_result.get("runtime_state") or ""),
         )
         if ready:
             clear_launch_request(env, slot_id)
@@ -941,6 +1289,7 @@ def _guard_cycle(
         "cycle_finished_at": time.time(),
         "requested_slots": requested_slots,
         "processed_verification_jobs": processed_verification_jobs,
+        "processed_runtime_requests": processed_runtime_requests,
         "paused": paused,
         "pause_reason": pause_reason,
         "initial_running_slots": initially_running,
@@ -948,6 +1297,7 @@ def _guard_cycle(
         "effective_repair_batch": _effective_repair_batch(len(candidates), repair_batch),
         "repair_slots": repair_slots,
         "repair_exit_code": repair_exit_code,
+        "stale_bindings_cleared": stale_bindings_cleared,
         "running_recovered_slots": running_recovered_slots,
         "skipped": skipped,
         "running_slots": final_running,

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
 from pathlib import Path
 
 from runner.models.slot_contract import slot_storage_id
@@ -19,9 +22,25 @@ class SlotStateStore:
 
     def save(self, record: SlotRuntimeRecord) -> None:
         path = self._slot_path(record.slot_id)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(record.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        payload = json.dumps(record.to_dict(), ensure_ascii=False, indent=2)
+        last_error: Exception | None = None
+        for attempt in range(5):
+            tmp = path.with_name(
+                f"{path.stem}.{os.getpid()}.{threading.get_ident()}.{attempt}.tmp"
+            )
+            try:
+                tmp.write_text(payload, encoding="utf-8")
+                tmp.replace(path)
+                return
+            except PermissionError as exc:
+                last_error = exc
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                time.sleep(0.05 * (attempt + 1))
+        if last_error:
+            raise last_error
 
     def load(self, slot_id: str) -> SlotRuntimeRecord | None:
         path = self._slot_path(slot_id)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -56,6 +57,14 @@ class SlotLaunchResult:
     parking_reason: str = ""
     parking_login: str = ""
     parking_server: str = ""
+
+
+@dataclass(frozen=True)
+class WarmSlotCredentials:
+    login: int
+    password: str
+    server: str
+    source_path: str
 
 
 def _default_slots_root(env: RunnerEnv) -> Path:
@@ -143,6 +152,48 @@ def _launch_terminal(slot_dir: Path) -> None:
     )
 
 
+def _read_ini_text(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    for encoding in ("utf-16le", "utf-8-sig", "utf-8"):
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if "[Common]" in text or re.search(r"(?im)^\s*(Login|Password|Server)\s*=", text):
+            return text
+    return ""
+
+
+def _ini_value(text: str, key: str) -> str:
+    match = re.search(rf"(?im)^\s*{re.escape(key)}\s*=\s*(.*?)\s*$", text)
+    return str(match.group(1)).strip() if match else ""
+
+
+def _existing_warm_credentials(slot_dir: Path) -> WarmSlotCredentials | None:
+    for config_dir_name in ("config", "Config"):
+        config_path = slot_dir / config_dir_name / "config.ini"
+        text = _read_ini_text(config_path)
+        if not text:
+            continue
+        try:
+            login = int(_ini_value(text, "Login") or 0)
+        except ValueError:
+            login = 0
+        password = _ini_value(text, "Password")
+        server = _ini_value(text, "Server")
+        if login > 0 and password and server:
+            return WarmSlotCredentials(
+                login=login,
+                password=password,
+                server=server,
+                source_path=str(config_path),
+            )
+    return None
+
+
 _TEMPLATE_RUNTIME_SENTINELS = (
     Path("MQL5") / "Experts" / "Examples" / "Moving Average.ex5",
     Path("MQL5") / "Indicators" / "Examples" / "MACD.ex5",
@@ -209,13 +260,29 @@ def _prepare_and_launch_slot(
         result.error = "missing_terminal"
         return result
 
+    preserved_credentials = None if parking_allowed else _existing_warm_credentials(slot_dir)
+    if env is not None and not parking_allowed and preserved_credentials is None:
+        result.error = "warm_credentials_missing"
+        result.parking_state = "blocked_missing_credentials"
+        return result
+    if preserved_credentials is not None:
+        result.parking_state = "preserved_slot_login"
+        result.parking_login = str(preserved_credentials.login)
+        result.parking_server = preserved_credentials.server
+
     for attempt in range(1, max_attempts + 1):
         result.attempt_count = attempt
         try:
             result.launch_started_at = time.time()
             kill_existing_terminal(slot_dir)
             full_template_sync = force_template_sync or not _slot_has_core_runtime(slot_dir, templates_root)
+            login = int(getattr(env, "parking_login", 0) or 0) if parking_allowed and env is not None else None
+            password = str(getattr(env, "parking_password", "") or "") if parking_allowed and env is not None else None
             server_hint = parking_server if parking_allowed else str(os.getenv("MT5_WARM_SERVER") or "").strip()
+            if preserved_credentials is not None:
+                login = preserved_credentials.login
+                password = preserved_credentials.password
+                server_hint = preserved_credentials.server
             sanitize_slot_for_warm_prewarm(
                 str(terminal.resolve()),
                 server=server_hint,
@@ -223,8 +290,8 @@ def _prepare_and_launch_slot(
             )
             prepare_files(
                 slot_dir=str(slot_dir),
-                login=int(getattr(env, "parking_login", 0) or 0) if parking_allowed and env is not None else None,
-                password=str(getattr(env, "parking_password", "") or "") if parking_allowed and env is not None else None,
+                login=login,
+                password=password,
                 server=server_hint,
                 templates_root=None,
                 warm_mode=True,

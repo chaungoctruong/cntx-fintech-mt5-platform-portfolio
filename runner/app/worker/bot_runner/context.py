@@ -89,6 +89,7 @@ class StrategyContext:
         mt5_gateway: Any = None,
         mt5_cfg: Any = None,
         mt5_client: Any = None,
+        log: Any = None,
     ):
         self._job = dict(job) if job else {}
         self._stop_event = stop_event if stop_event is not None else threading.Event()
@@ -99,10 +100,19 @@ class StrategyContext:
         self._mt5_cfg = mt5_cfg
         self._mt5_client = mt5_client
         self._mt5 = mt5_client if mt5_client is not None else mt5
+        self._log = log
 
     @property
     def stop_event(self) -> threading.Event:
         return self._stop_event
+
+    @property
+    def job(self) -> dict:
+        return dict(self._job)
+
+    @property
+    def log(self) -> Any:
+        return self._log
 
     @property
     def symbol(self) -> str:

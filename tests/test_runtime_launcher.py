@@ -3,24 +3,28 @@ from __future__ import annotations
 import json
 import logging
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import runner.runtime_launcher.launcher as launcher_module
+import runner.app.orchestrator.process_manager as process_manager_module
+from runner.app.orchestrator.process_manager import ProcessManager
 from runner.models.slot_runtime import SlotBinding, SlotRuntimeRecord
 from runner.runtime_launcher.launcher import RuntimeLauncher
-from runner.schemas.commands import RuntimeLanguage
+from runner.schemas.commands import BotPackageSpec, RuntimeLanguage
 from tests.test_support import build_command, runner_test_env
 
 
 class FakeProcessManager:
     def __init__(self) -> None:
-        self.spawn_calls: list[tuple[str, str]] = []
+        self.spawn_calls: list[tuple[str, str, dict[str, str]]] = []
         self.spawn_external_calls: list[tuple[str, str, list[str], dict[str, str]]] = []
         self.sidecar_calls: list[tuple[str, str, list[str], str | None, dict[str, str]]] = []
         self.stop_calls: list[tuple[str, str | None, int | None, bool]] = []
+        self.adopt_calls: list[tuple[str, str, int]] = []
 
-    def spawn_worker(self, slot_id: str, profile_id: str) -> int:
-        self.spawn_calls.append((slot_id, profile_id))
+    def spawn_worker(self, slot_id: str, profile_id: str, *, extra_env=None) -> int:
+        self.spawn_calls.append((slot_id, profile_id, dict(extra_env or {})))
         return 4101
 
     def spawn_external_worker(self, slot_id: str, profile_id: str, command: list[str], *, extra_env=None) -> int:
@@ -48,6 +52,13 @@ class FakeProcessManager:
         clear_sticky: bool = True,
     ) -> bool:
         self.stop_calls.append((profile_id, slot_id_override, pid_override, clear_sticky))
+        return True
+
+    def is_process_running(self, pid: int) -> bool:
+        return int(pid or 0) > 0
+
+    def adopt_worker(self, slot_id: str, profile_id: str, pid: int) -> bool:
+        self.adopt_calls.append((slot_id, profile_id, int(pid)))
         return True
 
 
@@ -103,7 +114,10 @@ class RuntimeLauncherTests(unittest.TestCase):
             self.assertNotIn("adapter_pid", payload)
             self.assertTrue(payload["worker_owns_mt5"])
             self.assertEqual(payload["execution_bridge_owner"], "worker_inline")
-            self.assertEqual(process_manager.spawn_calls, [("slot_01", command.account_id)])
+            self.assertEqual(len(process_manager.spawn_calls), 1)
+            self.assertEqual(process_manager.spawn_calls[0][0:2], ("slot_01", command.account_id))
+            self.assertEqual(process_manager.spawn_calls[0][2]["RUNNER_RUNTIME_OWNER_TOKEN"], payload["runtime_owner_token"])
+            self.assertEqual(process_manager.spawn_calls[0][2]["RUNNER_RUNTIME_GENERATION"], str(payload["runtime_generation"]))
             self.assertEqual(process_manager.sidecar_calls, [])
 
             stopped = launcher.stop(record, keep_sticky=True)
@@ -194,6 +208,101 @@ class RuntimeLauncherTests(unittest.TestCase):
 
             kill_mock.assert_not_called()
 
+    def test_env_parses_always_on_slots(self) -> None:
+        with runner_test_env(
+            max_slots=5,
+            extra_env={
+                "RUNNER_ALWAYS_ON_SLOTS_ENABLED": "1",
+                "RUNNER_ALWAYS_ON_SLOT_IDS": "slot_01,2,slot-03,9",
+            },
+        ) as (env, _root):
+            self.assertEqual(env.always_on_slot_ids, ("slot_01", "slot_02", "slot_03"))
+            self.assertTrue(env.slot_is_always_on("slot-02"))
+            self.assertFalse(env.slot_is_always_on("slot_04"))
+
+    def test_stop_preserves_always_on_slot_terminal_even_when_global_kill_enabled(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "INTERACTIVE_MT5_HANDOFF_ENABLED": "0",
+                "KILL_TERMINAL_ON_STOP": "1",
+                "MT5_INSTANCES_DIR": "C:/runner/slots",
+                "RUNNER_ALWAYS_ON_SLOTS_ENABLED": "1",
+                "RUNNER_ALWAYS_ON_SLOT_IDS": "slot_01",
+            }
+        ) as (env, _root):
+            process_manager = FakeProcessManager()
+            launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
+            command = build_command()
+            record = self._record_for(command)
+            record.terminal_path = "C:/runner/slots/slot_01/terminal64.exe"
+
+            with patch("runner.app.worker.mt5_surgeon.kill_existing_terminal") as kill_mock:
+                launcher.stop(record, keep_sticky=True)
+
+            kill_mock.assert_not_called()
+
+    def test_process_manager_stops_worker_tree_but_preserves_always_on_terminal(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "MT5_INSTANCES_DIR": "C:/runner/slots",
+                "RUNNER_ALWAYS_ON_SLOTS_ENABLED": "1",
+                "RUNNER_ALWAYS_ON_SLOT_IDS": "slot_01",
+            }
+        ) as (env, _root):
+            process_manager = ProcessManager(env, logging.getLogger("process-manager-test"))
+            process_manager._profile_to_slot_pid["acc-01"] = ("slot_01", 1234)
+            process_manager._slot_to_profile["slot_01"] = "acc-01"
+            process_manager._account_slot_map["acc-01"] = "slot_01"
+
+            with patch("runner.app.orchestrator.process_manager.terminate_worker") as terminate_mock:
+                stopped = process_manager.stop_by_profile("acc-01")
+
+            self.assertTrue(stopped)
+            expected_terminal = str(Path("C:/runner/slots/slot_01/terminal64.exe").resolve())
+            terminate_mock.assert_called_once_with(
+                1234,
+                kill_tree=True,
+                preserve_exe_paths=[expected_terminal],
+            )
+
+    def test_process_tree_preserve_matches_only_configured_slot_terminal(self) -> None:
+        class FakeProc:
+            def __init__(self, exe: str, name: str = "terminal64.exe", cwd: str = "C:/runner/slots/slot_01") -> None:
+                self._exe = exe
+                self._name = name
+                self._cwd = cwd
+
+            def exe(self) -> str:
+                return self._exe
+
+            def name(self) -> str:
+                return self._name
+
+            def cwd(self) -> str:
+                return self._cwd
+
+        preserved = process_manager_module._normalize_preserve_paths(
+            ["C:/runner/slots/slot_01/terminal64.exe"]
+        )
+        self.assertTrue(
+            process_manager_module._process_matches_preserved_exe(
+                FakeProc("C:/runner/slots/slot_01/terminal64.exe"),
+                preserved,
+            )
+        )
+        self.assertFalse(
+            process_manager_module._process_matches_preserved_exe(
+                FakeProc("C:/runner/slots/slot_02/terminal64.exe", cwd="C:/runner/slots/slot_02"),
+                preserved,
+            )
+        )
+        self.assertFalse(
+            process_manager_module._process_matches_preserved_exe(
+                FakeProc("C:/runner/slots/slot_01/bot-helper.exe", name="bot-helper.exe"),
+                preserved,
+            )
+        )
+
     def test_build_job_payload_promotes_symbol_and_runner_metadata(self) -> None:
         with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "0"}) as (env, _root):
             process_manager = FakeProcessManager()
@@ -229,6 +338,71 @@ class RuntimeLauncherTests(unittest.TestCase):
             self.assertEqual(payload["symbol"], "XAUUSD")
             self.assertEqual(payload["symbols"], ["XAUUSD"])
 
+    def test_gsalgo_runtime_config_uses_wider_default_spread_guard(self) -> None:
+        with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "0"}) as (env, root):
+            source_root = root / "bot-trading" / "GsAlgo"
+            (source_root / "deploy").mkdir(parents=True, exist_ok=True)
+            (source_root / "bot.py").write_text("print('bot')\n", encoding="utf-8")
+            (source_root / "deploy" / "worker.config.template.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "live_mt5",
+                        "data_source": "mt5",
+                        "symbol": "XAUUSD.G",
+                        "risk": {"min_lot": 0.01, "max_spread_points": 80},
+                        "mt5": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            process_manager = FakeProcessManager()
+            launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
+            command = build_command()
+            command.bot = BotPackageSpec(
+                bot_name="GsAlgo",
+                bot_version="0.1.2",
+                runtime_language=RuntimeLanguage.PYTHON,
+                entrypoint="bot.py",
+                config_path="deploy/worker.config.template.json",
+                resource_hints={"source_root": str(source_root)},
+            )
+            command.strategy_params = {}
+            record = self._record_for(command)
+
+            payload = launcher.build_job_payload(command, record)
+            runtime_config = json.loads(Path(payload["config_path"]).read_text(encoding="utf-8"))
+
+            self.assertEqual(payload["strategy_id"], "gsalgo_mt5_bot")
+            self.assertEqual(runtime_config["risk"]["max_spread_points"], 500.0)
+
+    def test_gsalgo_runtime_config_allows_explicit_spread_override(self) -> None:
+        with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "0"}) as (env, root):
+            source_root = root / "bot-trading" / "GsAlgo"
+            (source_root / "deploy").mkdir(parents=True, exist_ok=True)
+            (source_root / "bot.py").write_text("print('bot')\n", encoding="utf-8")
+            (source_root / "deploy" / "worker.config.template.json").write_text(
+                json.dumps({"risk": {"max_spread_points": 500}, "mt5": {}}),
+                encoding="utf-8",
+            )
+            process_manager = FakeProcessManager()
+            launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
+            command = build_command(payload={"max_spread_points": 650})
+            command.bot = BotPackageSpec(
+                bot_name="GsAlgo",
+                bot_version="0.1.2",
+                runtime_language=RuntimeLanguage.PYTHON,
+                entrypoint="bot.py",
+                config_path="deploy/worker.config.template.json",
+                resource_hints={"source_root": str(source_root)},
+            )
+            command.strategy_params = {}
+            record = self._record_for(command)
+
+            payload = launcher.build_job_payload(command, record)
+            runtime_config = json.loads(Path(payload["config_path"]).read_text(encoding="utf-8"))
+
+            self.assertEqual(runtime_config["risk"]["max_spread_points"], 650.0)
+
     def test_interactive_handoff_path_writes_pending_active_job_without_spawning(self) -> None:
         with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "1"}) as (env, _root):
             process_manager = FakeProcessManager()
@@ -260,11 +434,35 @@ class RuntimeLauncherTests(unittest.TestCase):
             self.assertTrue(payload["attach_existing_terminal"])
             self.assertTrue(payload["already_initialized"])
             self.assertEqual(process_manager.spawn_calls, [])
-            self.assertEqual(process_manager.sidecar_calls, [])
             self.assertEqual(request_payload["target_session_id"], 2)
             self.assertEqual(request_payload["command_id"], command.command_id)
 
-    def test_resume_interactive_start_spawns_attached_terminal_worker(self) -> None:
+    def test_resume_interactive_start_adopts_worker_spawned_by_handoff(self) -> None:
+        with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "1"}) as (env, _root):
+            process_manager = FakeProcessManager()
+            launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
+            command = build_command()
+            record = self._record_for(command)
+            payload = launcher.build_job_payload(command, record, attach_existing_terminal=True)
+            payload.update(
+                {
+                    "pid": 7777,
+                    "worker_pid": 7777,
+                    "spawn_pending": False,
+                    "runtime_state": "bootstrapping_attached_terminal",
+                }
+            )
+            launcher.save_active_job(command.profile_id, payload)
+
+            result = launcher.resume_interactive_start(record)
+
+            self.assertEqual(result.worker_pid, 7777)
+            self.assertTrue(result.attach_existing_terminal)
+            self.assertEqual(process_manager.spawn_calls, [])
+            self.assertEqual(process_manager.adopt_calls, [("slot_01", command.profile_id, 7777)])
+            self.assertEqual(process_manager.sidecar_calls, [])
+
+    def test_resume_interactive_start_requires_worker_spawned_by_handoff(self) -> None:
         with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "1"}) as (env, _root):
             process_manager = FakeProcessManager()
             launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
@@ -283,16 +481,10 @@ class RuntimeLauncherTests(unittest.TestCase):
                 launcher_module._policy_target_session_id = original_target
                 launcher_module._session_is_allowed = original_allowed
 
-            result = launcher.resume_interactive_start(record)
-            payload = json.loads(result.active_job_path.read_text(encoding="utf-8"))
+            with self.assertRaisesRegex(RuntimeError, "interactive_worker_not_started"):
+                launcher.resume_interactive_start(record)
 
-            self.assertFalse(result.handoff_pending)
-            self.assertTrue(result.attach_existing_terminal)
-            self.assertEqual(result.worker_pid, 4101)
-            self.assertIsNone(result.adapter_pid)
-            self.assertEqual(payload["runtime_state"], "bootstrapping_attached_terminal")
-            self.assertEqual(payload["execution_bridge_owner"], "worker_inline")
-            self.assertEqual(process_manager.spawn_calls, [("slot_01", command.account_id)])
+            self.assertEqual(process_manager.spawn_calls, [])
             self.assertEqual(process_manager.sidecar_calls, [])
 
     def test_queue_interactive_handoff_clears_stale_runtime_pids_for_recovery(self) -> None:

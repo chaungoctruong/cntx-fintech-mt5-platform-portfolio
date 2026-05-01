@@ -55,11 +55,14 @@ if ($currentSessionId -le 0) {
     throw "hethongspider warm guard launcher must run in an interactive session. Current session: $currentSessionId"
 }
 
+$currentPid = $PID
 $existing = Get-CimInstance Win32_Process |
     Where-Object {
+        [int]$_.ProcessId -ne [int]$currentPid -and
         $_.Name -eq "powershell.exe" -and
         [int]$_.SessionId -eq [int]$currentSessionId -and
         $_.CommandLine -like "*$guardScript*" -and
+        $_.CommandLine -notlike "*LAUNCH_WARM_GUARD*" -and
         (
             [string]::IsNullOrWhiteSpace($ShardName) -or
             $_.CommandLine -like "*-ShardName $ShardName*"

@@ -78,11 +78,18 @@ def write_launch_request(
     now = time.time()
     path = request_path(env, slot_key)
     payload = _read_json(path)
-    requested_at = float(payload.get("requested_at") or now)
+    request_type_value = str(request_type or "ensure_warm_slots")
+    reset_requested_at = (
+        request_type_value.strip().lower() == "recover_mt5_slot"
+        or str(payload.get("request_type") or "").strip() != request_type_value.strip()
+        or (profile_id and str(payload.get("profile_id") or "").strip() != str(profile_id).strip())
+        or (command_id and str(payload.get("command_id") or "").strip() != str(command_id).strip())
+    )
+    requested_at = now if reset_requested_at else float(payload.get("requested_at") or now)
     payload.update(
         {
             "slot_id": slot_key,
-            "request_type": str(request_type or "ensure_warm_slots"),
+            "request_type": request_type_value,
             "profile_id": str(profile_id or payload.get("profile_id") or ""),
             "command_id": str(command_id or payload.get("command_id") or ""),
             "trace_id": str(trace_id or payload.get("trace_id") or ""),
@@ -152,6 +159,9 @@ def write_launch_response(
     current_session_id: int | None = None,
     target_session_id: int | None = None,
     request: dict[str, Any] | None = None,
+    worker_pid: int | None = None,
+    active_job_path: str = "",
+    runtime_state: str = "",
 ) -> dict[str, Any]:
     slot_key = _slot_key(slot_id)
     payload = {
@@ -166,6 +176,12 @@ def write_launch_response(
         "current_session_id": current_session_id,
         "target_session_id": target_session_id,
     }
+    if worker_pid is not None:
+        payload["worker_pid"] = int(worker_pid)
+    if active_job_path:
+        payload["active_job_path"] = str(active_job_path)
+    if runtime_state:
+        payload["runtime_state"] = str(runtime_state)
     if request:
         payload["request"] = dict(request)
         for key in ("profile_id", "command_id", "trace_id", "reason", "source"):

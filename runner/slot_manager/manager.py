@@ -223,6 +223,16 @@ class SlotManager:
             return False
         return True
 
+    @staticmethod
+    def _sticky_credential_matches(record: SlotRuntimeRecord, command: RunnerCommand) -> bool:
+        sticky_login = str(record.metadata.get("sticky_account_login") or "").strip()
+        sticky_server = str(record.metadata.get("sticky_account_server") or "").strip().lower()
+        if not sticky_login and not sticky_server:
+            return True
+        requested_login = str(command.login or "").strip()
+        requested_server = str(command.server or "").strip().lower()
+        return sticky_login == requested_login and sticky_server == requested_server
+
     def _record_for_slot(self, slot_id: str) -> SlotRuntimeRecord:
         storage_slot_id = slot_storage_id(slot_id)
         record = self._records.get(storage_slot_id)
@@ -321,8 +331,12 @@ class SlotManager:
             if not self._available_for_start(record, account_id):
                 continue
             if record.sticky_account_id == account_id:
-                sticky = record
-                break
+                if self._sticky_credential_matches(record, command):
+                    sticky = record
+                    break
+                if reusable is None:
+                    reusable = record
+                continue
             if not record.sticky_account_id and neutral is None:
                 neutral = record
                 continue
@@ -366,12 +380,19 @@ class SlotManager:
         except Exception:
             return 0.0
 
-    def _interactive_handoff_deadline(self) -> float:
-        return time.time() + max(
+    def _interactive_handoff_deadline(self, *, request_type: str = "") -> float:
+        is_recovery = str(request_type or "").strip().lower() == "recover_mt5_slot"
+        timeout_sec = max(
             30.0,
             float(getattr(self._env, "mt5_boot_timeout_sec", 30.0) or 30.0),
             float(getattr(self._env, "command_execution_timeout_sec", 30.0) or 30.0),
         )
+        if is_recovery:
+            timeout_sec = max(
+                timeout_sec,
+                float(getattr(self._env, "mt5_recovery_boot_timeout_sec", timeout_sec) or timeout_sec),
+            )
+        return time.time() + timeout_sec
 
     @staticmethod
     def _interactive_handoff_metadata(record: SlotRuntimeRecord) -> dict[str, Any]:
@@ -462,7 +483,18 @@ class SlotManager:
         reason: str,
         plan_payload: dict[str, Any] | None = None,
     ) -> SlotRuntimeRecord:
-        session = self._execution_adapter.start_or_attach(record, timeout_sec=self._env.mt5_boot_timeout_sec)
+        recovery_timeout_sec = max(
+            float(getattr(self._env, "mt5_boot_timeout_sec", 45.0) or 45.0),
+            float(
+                getattr(
+                    self._env,
+                    "mt5_recovery_boot_timeout_sec",
+                    getattr(self._env, "mt5_boot_timeout_sec", 45.0),
+                )
+                or getattr(self._env, "mt5_boot_timeout_sec", 45.0)
+            ),
+        )
+        session = self._execution_adapter.start_or_attach(record, timeout_sec=recovery_timeout_sec)
         with self._lock:
             machine = self._machine(record)
             self._clear_interactive_handoff_metadata(record)
@@ -886,7 +918,9 @@ class SlotManager:
                     record.metadata["adapter_pid"] = launch.adapter_pid
                 if launch.handoff_pending:
                     record.metadata.update(self._interactive_handoff_metadata(record))
-                    record.metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline()
+                    record.metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline(
+                        request_type="start_bot"
+                    )
                     record.metadata["interactive_handoff_target_session_id"] = launch.target_session_id
                     record.metadata["interactive_handoff_error"] = ""
                 self._state_store.save(record)
@@ -991,10 +1025,20 @@ class SlotManager:
                         continue
                     response = load_launch_response(self._env, slot_id)
                     deadline_at = float(record.metadata.get("interactive_handoff_deadline_at") or 0.0)
-                    if not (bool(response.get("accepted")) and bool(response.get("ready"))):
+                    requested_at = float(record.metadata.get("interactive_handoff_requested_at") or 0.0)
+                    try:
+                        processed_at = float(response.get("processed_at") or 0.0)
+                    except Exception:
+                        processed_at = 0.0
+                    response_is_current = bool(response) and (
+                        requested_at <= 0.0 or processed_at >= requested_at
+                    )
+                    if not (response_is_current and bool(response.get("accepted")) and bool(response.get("ready"))):
                         if deadline_at > 0.0 and time.time() < deadline_at:
                             continue
                         error = str(response.get("error") or "").strip() or timeout_error
+                        if response and not response_is_current:
+                            error = timeout_error
                         record.metadata["interactive_handoff_error"] = error
                         if callable(decorate_failure):
                             decorate_failure(record, error)
@@ -1005,7 +1049,8 @@ class SlotManager:
                             error=error,
                             failure_category=failure_category,
                         )
-                        self._runtime_launcher.cleanup_slot(record)
+                        if failure_category != SlotFailureCategory.MT5:
+                            self._runtime_launcher.cleanup_slot(record)
                         continue
 
                 launch = self._runtime_launcher.resume_interactive_start(record)
@@ -1078,7 +1123,8 @@ class SlotManager:
                         error=error_text,
                         failure_category=failure_category,
                     )
-                    self._runtime_launcher.cleanup_slot(record)
+                    if failure_category != SlotFailureCategory.MT5:
+                        self._runtime_launcher.cleanup_slot(record)
         return resumed
 
     def stop_bot(self, command: RunnerCommand, *, keep_sticky: bool = True) -> SlotCommandResult:
@@ -1252,10 +1298,23 @@ class SlotManager:
                     record.metadata["mt5_recovery_status"] = "healthy"
                     record.metadata["mt5_recovery_attempts"] = 0
                     record.metadata["mt5_last_healthy_at"] = now
-                    if record.state == SlotState.DEGRADED:
+                    record.metadata["last_mt5_recovery_error"] = ""
+                    if report.worker_pid:
+                        record.worker_pid = int(report.worker_pid)
+                    if report.terminal_path:
+                        record.terminal_path = report.terminal_path
+                    self._clear_interactive_handoff_metadata(record)
+                    if record.binding and record.state in {SlotState.DEGRADED, SlotState.BROKEN, SlotState.REBUILDING, SlotState.PREPARING, SlotState.READY}:
                         machine = self._machine(record)
-                        target_state = SlotState.ACTIVE if record.binding else SlotState.READY
-                        machine.transition(target_state, reason="mt5_liveness_restored")
+                        if record.state == SlotState.BROKEN:
+                            machine.transition(SlotState.REBUILDING, reason="mt5_liveness_recovered_from_broken")
+                        if record.state in {SlotState.REBUILDING, SlotState.PREPARING}:
+                            machine.transition(SlotState.READY, reason="mt5_liveness_restored_ready")
+                        if record.state in {SlotState.READY, SlotState.DEGRADED}:
+                            machine.transition(SlotState.ACTIVE, reason="mt5_liveness_restored")
+                    elif not record.binding and record.state == SlotState.DEGRADED:
+                        machine = self._machine(record)
+                        machine.transition(SlotState.READY, reason="mt5_liveness_restored")
                     self._state_store.save(record)
                     continue
 
@@ -1329,7 +1388,9 @@ class SlotManager:
                     record.metadata["mt5_recovery_status"] = "handoff_pending"
                     record.metadata["interactive_handoff_pending"] = True
                     record.metadata["interactive_handoff_requested_at"] = time.time()
-                    record.metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline()
+                    record.metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline(
+                        request_type="recover_mt5_slot"
+                    )
                     record.metadata["interactive_handoff_target_session_id"] = result.target_session_id
                     record.metadata["last_mt5_recovery_error"] = ""
                     machine = self._machine(record)

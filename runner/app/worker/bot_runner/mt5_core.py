@@ -83,6 +83,9 @@ def _mt5_initialize_call(
     if direct_server:
         direct_kwargs["server"] = direct_server
     attempts.append(dict(direct_kwargs))
+    has_direct_credentials = (
+        direct_login is not None or bool(direct_password) or bool(direct_server)
+    )
     allow_no_timeout_fallback = os.getenv("MT5_INIT_ALLOW_NO_TIMEOUT_FALLBACK", "0").strip().lower() in (
         "1",
         "true",
@@ -94,11 +97,26 @@ def _mt5_initialize_call(
         direct_no_timeout.pop("timeout", None)
         if direct_no_timeout != direct_kwargs:
             attempts.append(direct_no_timeout)
-    fallback_kwargs = {"path": tp, "portable": True, "timeout": timeout_ms}
-    if fallback_kwargs != direct_kwargs:
-        attempts.append(dict(fallback_kwargs))
-    if allow_no_timeout_fallback:
-        attempts.append({"path": tp, "portable": True})
+    # Path-only fallback is intentionally disabled when credentials are present.
+    # If a slot terminal is stuck on a modal Login dialog (common when warm pool
+    # left the previous account in a bad state), path-only mt5.initialize() will
+    # attach silently and time out 60s on the IPC handshake, masking the real
+    # auth failure. A direct-credentials attempt either succeeds, returns
+    # AUTHORIZATION_FAILED quickly, or surfaces the real IPC error so the
+    # caller can decide to recycle the slot terminal explicitly.
+    if not has_direct_credentials:
+        fallback_kwargs = {"path": tp, "portable": True, "timeout": timeout_ms}
+        if fallback_kwargs != direct_kwargs:
+            attempts.append(dict(fallback_kwargs))
+        if allow_no_timeout_fallback:
+            attempts.append({"path": tp, "portable": True})
+    elif allow_no_timeout_fallback and log:
+        log.info(
+            "[MT5_INIT] path_only fallback skipped because credentials are present "
+            "(login=%s server=%s)",
+            "yes" if direct_login is not None else "no",
+            direct_server or "",
+        )
 
     for index, kwargs in enumerate(attempts, start=1):
         has_login = "login" in kwargs
@@ -327,6 +345,89 @@ def _spawn_mt5_subprocess(
         return False
 
 
+def _latest_terminal_log_cursor(slot_dir: str) -> tuple[Path | None, int]:
+    logs_dir = Path(slot_dir).resolve() / "logs"
+    if not logs_dir.is_dir():
+        return None, 0
+    logs = sorted(logs_dir.glob("*.log"), key=lambda item: item.stat().st_mtime if item.exists() else 0)
+    if not logs:
+        return None, 0
+    latest = logs[-1]
+    try:
+        return latest, latest.stat().st_size
+    except OSError:
+        return latest, 0
+
+
+def _read_terminal_log_since(slot_dir: str, cursor: tuple[Path | None, int]) -> str:
+    cursor_path, cursor_size = cursor
+    path = cursor_path
+    if path is None or not path.exists():
+        path, cursor_size = _latest_terminal_log_cursor(slot_dir)
+    if path is None or not path.exists():
+        return ""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(max(0, int(cursor_size or 0)))
+            raw = handle.read()
+        for encoding in ("utf-16le", "utf-8-sig", "utf-8"):
+            try:
+                text = raw.decode(encoding, errors="ignore")
+                if "Network" in text or "Terminal" in text or "Compiler" in text:
+                    return text
+            except Exception:
+                continue
+        return raw.decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _wait_for_terminal_log_ready(
+    slot_dir: str,
+    log,
+    *,
+    login: object | None,
+    server: str,
+    cursor: tuple[Path | None, int],
+) -> bool:
+    if not login or not server:
+        return False
+    login_text = str(login)
+    server_text = str(server)
+    timeout_sec = float(os.getenv("MT5_LOG_READY_TIMEOUT_SEC", "90"))
+    settle_sec = float(os.getenv("MT5_LOG_READY_SETTLE_SEC", "1.0"))
+    deadline = time.monotonic() + max(1.0, timeout_sec)
+    while time.monotonic() < deadline:
+        chunk = _read_terminal_log_since(slot_dir, cursor)
+        auth_ok = (
+            f"'{login_text}': authorized on {server_text}" in chunk
+            or f"'{login_text}': authorized on" in chunk
+        )
+        sync_ok = f"'{login_text}': terminal synchronized" in chunk
+        compile_started = chunk.rfind("full recompilation has been started")
+        compile_finished = chunk.rfind("full recompilation has been finished")
+        compile_ok = compile_started < 0 or compile_finished > compile_started
+        if auth_ok and sync_ok and compile_ok:
+            if settle_sec > 0:
+                time.sleep(min(settle_sec, 5.0))
+            log.info(
+                "[MT5_INIT] terminal_log_ready login=%s server=%s compile_ok=%s sync_ok=%s",
+                login_text,
+                server_text,
+                compile_ok,
+                sync_ok,
+            )
+            return True
+        time.sleep(0.5)
+    log.warning(
+        "[MT5_INIT] terminal_log_ready_timeout login=%s server=%s timeout_sec=%s",
+        login_text,
+        server_text,
+        timeout_sec,
+    )
+    return False
+
+
 def _cleanup_mt5_retry_state(slot_dir: str, log) -> None:
     _shutdown_mt5(log)
     try:
@@ -370,6 +471,8 @@ def _safe_mt5_init_with_retry(
     login: object | None = None,
     password: str = "",
     server: str = "",
+    log_ready_login: object | None = None,
+    log_ready_server: str = "",
 ) -> bool:
     skip_subprocess = os.getenv("MT5_SKIP_SUBPROCESS_SPAWN", "0").strip().lower() in (
         "1",
@@ -395,10 +498,25 @@ def _safe_mt5_init_with_retry(
             (attempt == 0 and not skip_subprocess)
             or (attempt > 0 and (spawn_on_retry or kill_terminal_on_retry) and not skip_subprocess)
         )
+        log_cursor = _latest_terminal_log_cursor(slot_dir) if should_spawn else (None, 0)
         if should_spawn:
             spawned = _spawn_mt5_subprocess(terminal_path, slot_dir, config_path, log)
             if spawned:
-                time.sleep(boot_wait_sec)
+                if log_ready_login and log_ready_server:
+                    log.info(
+                        "[MT5_INIT] terminal_log_ready_wait_requested login=%s server=%s",
+                        str(log_ready_login),
+                        str(log_ready_server),
+                    )
+                    _wait_for_terminal_log_ready(
+                        slot_dir,
+                        log,
+                        login=log_ready_login,
+                        server=log_ready_server,
+                        cursor=log_cursor,
+                    )
+                else:
+                    time.sleep(boot_wait_sec)
 
         if _safe_mt5_init(
             terminal_path,

@@ -153,6 +153,10 @@ class SlotRuntimeRecord:
         self.binding = binding
         self.sticky_account_id = binding.account_id
         self.terminal_path = terminal_path
+        self.metadata["sticky_account_login"] = str(binding.login or "").strip()
+        self.metadata["sticky_account_server"] = str(binding.server or "").strip()
+        self.metadata["last_account_login"] = str(binding.login or "").strip()
+        self.metadata["last_account_server"] = str(binding.server or "").strip()
         for key in list(self.metadata):
             if key.startswith("parking_"):
                 self.metadata.pop(key, None)
@@ -173,6 +177,8 @@ class SlotRuntimeRecord:
                 or key.startswith("last_mt5_")
                 or key.startswith("parking_")
             ):
+                self.metadata.pop(key, None)
+            if not keep_sticky and key.startswith("sticky_account_"):
                 self.metadata.pop(key, None)
         self.sticky_account_id = sticky
         self.updated_at = time.time()

@@ -205,19 +205,22 @@ class RunnerManager:
 
     def _reconcile_loop(self) -> None:
         while not self._stop.is_set():
-            resumed = self.slot_manager.resume_pending_starts()
-            if resumed:
-                self.log.warning("[RUNNER_MANAGER] resumed_interactive_handoff_slots=%s", [record.slot_id for record in resumed])
-            recovered_resumed = self.slot_manager.resume_pending_recoveries()
-            if recovered_resumed:
-                self.log.warning("[RUNNER_MANAGER] resumed_interactive_recovery_slots=%s", [record.slot_id for record in recovered_resumed])
-            degraded = self.slot_manager.reconcile_slots()
-            if degraded:
-                self.log.warning("[RUNNER_MANAGER] degraded_slots=%s", [record.slot_id for record in degraded])
-            recovered = self.slot_manager.recover_mt5_failures()
-            if recovered:
-                self.log.warning("[RUNNER_MANAGER] recovered_mt5_slots=%s", [record.slot_id for record in recovered])
-            rebuilt = self.slot_manager.rebuild_broken_slots()
-            if rebuilt:
-                self.log.warning("[RUNNER_MANAGER] rebuilt_slots=%s", [record.slot_id for record in rebuilt])
+            try:
+                resumed = self.slot_manager.resume_pending_starts()
+                if resumed:
+                    self.log.warning("[RUNNER_MANAGER] resumed_interactive_handoff_slots=%s", [record.slot_id for record in resumed])
+                recovered_resumed = self.slot_manager.resume_pending_recoveries()
+                if recovered_resumed:
+                    self.log.warning("[RUNNER_MANAGER] resumed_interactive_recovery_slots=%s", [record.slot_id for record in recovered_resumed])
+                degraded = self.slot_manager.reconcile_slots()
+                if degraded:
+                    self.log.warning("[RUNNER_MANAGER] degraded_slots=%s", [record.slot_id for record in degraded])
+                recovered = self.slot_manager.recover_mt5_failures()
+                if recovered:
+                    self.log.warning("[RUNNER_MANAGER] recovered_mt5_slots=%s", [record.slot_id for record in recovered])
+                rebuilt = self.slot_manager.rebuild_broken_slots()
+                if rebuilt:
+                    self.log.warning("[RUNNER_MANAGER] rebuilt_slots=%s", [record.slot_id for record in rebuilt])
+            except Exception as exc:
+                self.log.exception("[RUNNER_MANAGER] reconcile_loop_iteration_failed err=%s", exc)
             self._stop.wait(self.reconcile_interval_sec)

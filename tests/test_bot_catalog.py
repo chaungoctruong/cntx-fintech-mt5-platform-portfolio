@@ -48,6 +48,24 @@ class BotCatalogTests(unittest.TestCase):
             self.assertEqual(available_bot_codes(catalog), ["XAU-60"])
             self.assertEqual(available_bot_names(catalog), ["XAU-60"])
 
+    def test_discovers_gsalgo_package_from_bot_py(self) -> None:
+        with runner_test_env() as (_env, root):
+            package = root / "bot-trading" / "GsAlgo"
+            (package / "deploy").mkdir(parents=True)
+            (package / "bot.py").write_text("def main(): pass\n", encoding="utf-8")
+            (package / "VERSION").write_text("v0.1.2\n", encoding="utf-8")
+            (package / "deploy" / "worker.config.template.json").write_text("{}", encoding="utf-8")
+
+            catalog = discover_bot_catalog(root / "bot-trading")
+
+            self.assertEqual(catalog["count"], 1)
+            bot = catalog["bots"][0]
+            self.assertEqual(bot["bot_id"], "GsAlgo")
+            self.assertEqual(bot["bot_name"], "GsAlgo")
+            self.assertEqual(bot["entrypoint"], "bot.py")
+            self.assertEqual(bot["config_path"], "deploy/worker.config.template.json")
+            self.assertEqual(bot["version"], "v0.1.2")
+
     def test_manifest_does_not_leak_secret_fields(self) -> None:
         with runner_test_env() as (_env, root):
             package = root / "bot-trading" / "safe-bot"

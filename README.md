@@ -5,7 +5,6 @@ Windows snapshot of the Spider runner project for backup and source preservation
 Included:
 - `runner/`
 - `engineer/templates/`
-- `engineer/XAUUSD-hdf-SNIFF/`
 - `nssm-2.24/`
 - project scripts and requirements
 

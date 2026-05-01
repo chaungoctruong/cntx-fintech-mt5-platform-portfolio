@@ -49,7 +49,6 @@ def main() -> None:
     root = Path(__file__).resolve().parents[1]
     for sub in (
         root.parent / "engineer" / "XAUUSD-DCA-SNIFF" / "src" / "app" / "runner_impl.py",
-        root.parent / "engineer" / "XAUUSD-hdf-SNIFF" / "src" / "app" / "runner_impl.py",
     ):
         p = sub.resolve()
         if not p.exists():

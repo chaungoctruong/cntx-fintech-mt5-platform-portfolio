@@ -19,6 +19,7 @@ from ._deps import (
     prepare_files,
     verify_login_session,
 )
+from .active_job_owner import can_update_active_job_from_worker, preserve_launcher_pid_on_foreign_update
 from .env_helpers import _runner_env_storage, _warm_inbox_after_detach
 from .events import _make_error_event, _push_event
 from .execution_bridge import start_worker_execution_bridge
@@ -140,7 +141,15 @@ def _update_active_job(profile_id: str, log, **patch: Any) -> None:
         recorded_pid_int = int(recorded_pid) if recorded_pid is not None else 0
     except Exception:
         recorded_pid_int = 0
-    if recorded_pid_int > 0 and recorded_pid_int != my_pid:
+    allowed, recorded_pid_int, foreign_owner = can_update_active_job_from_worker(
+        data,
+        profile_id=profile_id,
+        slot_id=str(patch.get("slot_id") or data.get("slot_id") or ""),
+        my_pid=my_pid,
+        runtime_owner_token=str(patch.get("runtime_owner_token") or os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or ""),
+        runtime_generation=patch.get("runtime_generation") or os.getenv("RUNNER_RUNTIME_GENERATION"),
+    )
+    if not allowed:
         log.debug(
             "[ACTIVE_JOB] skip foreign owner update profile_id=%s my_pid=%s recorded_pid=%s",
             profile_id,
@@ -148,9 +157,17 @@ def _update_active_job(profile_id: str, log, **patch: Any) -> None:
             recorded_pid_int,
         )
         return
-    if recorded_pid_int <= 0:
-        data["pid"] = my_pid
-    data.update({k: v for k, v in patch.items() if v is not None})
+    preserve_launcher_pid_on_foreign_update(
+        data,
+        my_pid=my_pid,
+        recorded_pid=recorded_pid_int,
+        foreign_owner=foreign_owner,
+    )
+    protected_patch_keys = {"runtime_owner_token", "runtime_generation"}
+    update = {k: v for k, v in patch.items() if v is not None and k not in protected_patch_keys}
+    if foreign_owner and "pid" in update:
+        update.pop("pid", None)
+    data.update(update)
     try:
         _write_json_file(path, data)
     except Exception as e:
@@ -308,6 +325,18 @@ def _cleanup_failed_mt5_session(
         )
 
 
+def _slot_is_always_on_runtime(slot_id: str, cfg: Any | None = None) -> bool:
+    try:
+        if cfg is None:
+            cfg = _runner_env_storage()
+        checker = getattr(cfg, "slot_is_always_on", None)
+        if callable(checker):
+            return bool(checker(slot_id))
+    except Exception:
+        return False
+    return False
+
+
 def _verify_prepared_runtime(job: dict[str, Any], log, profile_id: str, slot_id: str) -> bool:
     login = int(job.get("account_login") or job.get("login") or 0)
     server = str(job.get("account_server") or job.get("server") or "").strip()
@@ -316,6 +345,243 @@ def _verify_prepared_runtime(job: dict[str, Any], log, profile_id: str, slot_id:
         _push_event(_make_error_event(job, "mt5_login_failed", why_v, "start_bot"))
         return False
     return True
+
+
+def _terminal_trade_ready_state() -> tuple[bool, str, bool | None, bool | None]:
+    if mt5 is None:
+        return False, "mt5_module_missing", None, None
+    try:
+        terminal = mt5.terminal_info()
+    except Exception as exc:
+        return False, f"terminal_info_exception:{exc}", None, None
+    try:
+        account = mt5.account_info()
+    except Exception as exc:
+        return False, f"account_info_exception:{exc}", None, None
+    if terminal is None:
+        return False, "terminal_info_none", None, None
+    if account is None:
+        return False, "account_info_none", None, None
+    terminal_allowed = bool(getattr(terminal, "trade_allowed", True))
+    account_allowed = bool(getattr(account, "trade_allowed", True))
+    if not account_allowed:
+        return False, "account_trade_not_allowed", terminal_allowed, account_allowed
+    if not terminal_allowed:
+        return False, "terminal_trade_not_allowed", terminal_allowed, account_allowed
+    return True, "ok", terminal_allowed, account_allowed
+
+
+def _enable_runtime_algo_config(
+    *,
+    terminal_path: str,
+    login: int,
+    password: str,
+    server: str,
+    log,
+    profile_id: str,
+    slot_id: str,
+) -> None:
+    try:
+        try:
+            from worker.mt5_surgeon import set_experts_enabled_for_runtime, write_config_ini
+        except ImportError:
+            from runner.app.worker.mt5_surgeon import set_experts_enabled_for_runtime, write_config_ini
+        write_config_ini(
+            terminal_path=terminal_path,
+            login=int(login),
+            password=password,
+            server=server,
+            warm_mode=False,
+        )
+        set_experts_enabled_for_runtime(terminal_path, runtime_log=log)
+        log.info(
+            "[AUTOTRADING] config enabled profile_id=%s slot_id=%s terminal=%s",
+            profile_id,
+            slot_id,
+            terminal_path,
+        )
+    except Exception as exc:
+        log.warning(
+            "[AUTOTRADING] config enable failed profile_id=%s slot_id=%s err=%s",
+            profile_id,
+            slot_id,
+            exc,
+        )
+
+
+@contextlib.contextmanager
+def _temporary_env(overrides: dict[str, str]):
+    previous = {key: os.environ.get(key) for key in overrides}
+    try:
+        for key, value in overrides.items():
+            os.environ[key] = value
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _ensure_start_bot_trade_ready(
+    job: dict[str, Any],
+    log,
+    *,
+    cmd_type: str,
+    terminal_path: str,
+    slot_dir: str,
+    config_path: str,
+    profile_id: str,
+    slot_id: str,
+    login: int,
+    password: str,
+    server: str,
+    boot_timeout_sec: float,
+    boot_wait_sec: float,
+    connect_timeout_sec: float,
+    init_retry_count: int,
+    login_timeout_sec: float,
+    recovery_depth: int,
+    max_recovery_depth: int,
+) -> bool:
+    if cmd_type != "start_bot":
+        return True
+
+    _enable_runtime_algo_config(
+        terminal_path=terminal_path,
+        login=login,
+        password=password,
+        server=server,
+        log=log,
+        profile_id=profile_id,
+        slot_id=slot_id,
+    )
+    ok, reason, terminal_allowed, account_allowed = _terminal_trade_ready_state()
+    if ok:
+        log.info(
+            "[AUTOTRADING] ready profile_id=%s slot_id=%s terminal_trade_allowed=%s account_trade_allowed=%s",
+            profile_id,
+            slot_id,
+            terminal_allowed,
+            account_allowed,
+        )
+        return True
+
+    if reason == "account_trade_not_allowed":
+        log.error(
+            "[AUTOTRADING] account trade disabled profile_id=%s slot_id=%s terminal_trade_allowed=%s account_trade_allowed=%s",
+            profile_id,
+            slot_id,
+            terminal_allowed,
+            account_allowed,
+        )
+        _mark_active_job_fatal(profile_id, log, reason=reason, message=reason)
+        _push_event(_make_error_event(job, reason, reason, "start_bot"))
+        return False
+
+    recycle_enabled = os.getenv("MT5_RECYCLE_ON_TRADE_DISABLED", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if reason == "terminal_trade_not_allowed" and recycle_enabled and recovery_depth < max_recovery_depth:
+        log.warning(
+            "[AUTOTRADING] terminal trade disabled -> recycle exact slot terminal profile_id=%s slot_id=%s depth=%s max=%s",
+            profile_id,
+            slot_id,
+            recovery_depth,
+            max_recovery_depth,
+        )
+        try:
+            if mt5:
+                mt5.shutdown()
+        except Exception:
+            pass
+        try:
+            kill_existing_terminal(slot_dir)
+        except Exception as exc:
+            log.warning("[AUTOTRADING] slot terminal kill failed profile_id=%s slot_id=%s err=%s", profile_id, slot_id, exc)
+        time.sleep(1.0)
+        _enable_runtime_algo_config(
+            terminal_path=terminal_path,
+            login=login,
+            password=password,
+            server=server,
+            log=log,
+            profile_id=profile_id,
+            slot_id=slot_id,
+        )
+        with _temporary_env({"MT5_SKIP_SUBPROCESS_SPAWN": "0", "MT5_SPAWN_ENABLE_EXPERTS": "1"}):
+            if not _safe_mt5_init_with_retry(
+                terminal_path=terminal_path,
+                slot_dir=slot_dir,
+                timeout_sec=boot_timeout_sec,
+                config_path=config_path,
+                log=log,
+                boot_wait_sec=boot_wait_sec,
+                max_retries=init_retry_count,
+                kill_terminal_on_retry=True,
+                cleanup_on_ipc_retry=True,
+                spawn_terminal=True,
+                login=login,
+                password=password,
+                server=server,
+            ):
+                err = mt5.last_error() if mt5 else None
+                message = f"terminal_recycle_initialize_failed:{err}"
+                log.error("[AUTOTRADING] %s profile_id=%s slot_id=%s", message, profile_id, slot_id)
+                _mark_active_job_fatal(profile_id, log, reason="terminal_trade_not_allowed", message=message)
+                _push_event(_make_error_event(job, "terminal_trade_not_allowed", message, "start_bot"))
+                return False
+
+        ok_l, why_l = mt5_login_with_timeout(mt5, login, password, server, login_timeout_sec, log, slot_id, profile_id)
+        if not ok_l:
+            message = f"terminal_recycle_login_failed:{why_l}"
+            log.error("[AUTOTRADING] %s profile_id=%s slot_id=%s", message, profile_id, slot_id)
+            _mark_active_job_fatal(profile_id, log, reason="terminal_trade_not_allowed", message=message)
+            _push_event(_make_error_event(job, "terminal_trade_not_allowed", message, "start_bot"))
+            return False
+        ok_v, why_v = verify_login_session(mt5, int(login), server, log, slot_id, profile_id)
+        if not ok_v:
+            message = f"terminal_recycle_verify_failed:{why_v}"
+            log.error("[AUTOTRADING] %s profile_id=%s slot_id=%s", message, profile_id, slot_id)
+            _mark_active_job_fatal(profile_id, log, reason="terminal_trade_not_allowed", message=message)
+            _push_event(_make_error_event(job, "terminal_trade_not_allowed", message, "start_bot"))
+            return False
+        if not _wait_for_broker_connection(
+            profile_id=profile_id,
+            slot_id=slot_id,
+            slot_dir=slot_dir,
+            timeout_sec=connect_timeout_sec,
+            log=log,
+        ):
+            _push_event(_make_error_event(job, "connection_timeout", "broker connection timeout after autotrading recycle", "start_bot"))
+            return False
+        ok, reason, terminal_allowed, account_allowed = _terminal_trade_ready_state()
+        if ok:
+            log.info(
+                "[AUTOTRADING] ready after recycle profile_id=%s slot_id=%s terminal_trade_allowed=%s account_trade_allowed=%s",
+                profile_id,
+                slot_id,
+                terminal_allowed,
+                account_allowed,
+            )
+            return True
+
+    log.error(
+        "[AUTOTRADING] not ready profile_id=%s slot_id=%s reason=%s terminal_trade_allowed=%s account_trade_allowed=%s",
+        profile_id,
+        slot_id,
+        reason,
+        terminal_allowed,
+        account_allowed,
+    )
+    _mark_active_job_fatal(profile_id, log, reason=reason, message=reason)
+    _push_event(_make_error_event(job, reason, reason, "start_bot"))
+    return False
+
 
 def run_bot(
     job: dict[str, Any],
@@ -337,6 +603,20 @@ def run_bot(
     slot_id = str(job.get("slot_id") or "01")
     slot_dir = str(Path(terminal_path).parent)
     config_path = os.path.join(slot_dir, "config", "config.ini")
+    cfg_runtime = _runner_env_storage()
+    slot_always_on = _slot_is_always_on_runtime(slot_id, cfg_runtime)
+    force_spawn_terminal = str(job.get("force_spawn_terminal") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    force_cleanup_on_ipc_retry = str(job.get("force_cleanup_on_ipc_retry") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     t0 = time.monotonic()
 
     def _ph(phase: str, result: str = "ok") -> None:
@@ -356,7 +636,13 @@ def run_bot(
     boot_wait_sec = min(8.0, max(5.0, float(os.getenv("MT5_INIT_BOOT_WAIT_SEC", "6"))))
     connect_timeout_sec = float(os.getenv("MT5_CONNECT_TIMEOUT_SEC", "30"))
     init_retry_count = int(os.getenv("MT5_INIT_RETRY_COUNT", "2"))
+    login_timeout_sec = float(os.getenv("MT5_LOGIN_TIMEOUT_SEC", "120"))
     templates_root = os.getenv("TEMPLATES_ROOT", "")
+    recovery_templates_root = str(job.get("force_templates_root") or os.getenv("MT5_RECOVERY_TEMPLATES_ROOT", "")).strip()
+    if force_spawn_terminal and not recovery_templates_root:
+        golden_candidate = Path(slot_dir).parent.parent / "templates" / "exness_ipc_golden_5833"
+        if golden_candidate.is_dir():
+            recovery_templates_root = str(golden_candidate)
 
     log.info(
         "[MT5_RUNTIME] start cmd_id=%s cmd_type=%s profile_id=%s slot_id=%s telegram_id=%s server=%s path=%s initialized=%s prepared_session=%s",
@@ -462,10 +748,18 @@ def run_bot(
                 reason=reason,
             )
             return None
-        try:
-            kill_existing_terminal(slot_dir)
-        except Exception as ex:
-            log.warning("[COLD_FALLBACK] kill_failed slot=%s err=%s", slot_id, ex)
+        if slot_always_on:
+            log.info("[COLD_FALLBACK] preserve always-on terminal slot=%s reason=%s", slot_id, reason)
+            try:
+                if mt5:
+                    mt5.shutdown()
+            except Exception:
+                pass
+        else:
+            try:
+                kill_existing_terminal(slot_dir)
+            except Exception as ex:
+                log.warning("[COLD_FALLBACK] kill_failed slot=%s err=%s", slot_id, ex)
         time.sleep(1.5)
         return run_bot(
             job,
@@ -536,14 +830,23 @@ def run_bot(
             # Hot swap: MT5 already running â€” do NOT copy_template (disk contention while terminal holds files).
             # HOT_SWAP_ZERO_DISK=1 (default): no config.ini / terminal.ini / bases during hot-swap (see mt5_surgeon hot_swap_diskless).
             # Config may be deferred post-login when HOT_SWAP_DEFER_CONFIG_WRITE=1 and not zero_disk.
-            tpl = templates_root if not already_initialized else None
+            tpl = None
+            if not already_initialized:
+                tpl = recovery_templates_root if force_spawn_terminal and recovery_templates_root else templates_root
+                if force_spawn_terminal and recovery_templates_root:
+                    log.info(
+                        "[MT5_INIT] recovery_template_selected profile_id=%s slot_id=%s template=%s",
+                        profile_id,
+                        slot_id,
+                        recovery_templates_root,
+                    )
             prepare_files(
                 slot_dir=slot_dir,
                 login=login,
                 password=password,
                 server=server,
                 templates_root=tpl,
-                kill_first=False,
+                kill_first=force_spawn_terminal and not already_initialized,
                 warm_mode=False,
                 runtime_log=log,
                 profile_id=profile_id,
@@ -552,6 +855,7 @@ def run_bot(
                 hot_swap_skip_terminal_patch=already_initialized and not zero_disk,
                 hot_swap_skip_config_write=(not zero_disk) and _defer_cfg_write,
                 hot_swap_diskless=zero_disk,
+                hard_reset_template=force_spawn_terminal and not already_initialized,
             )
         except Exception as e:
             _ph("prepare_files_end", "fail")
@@ -582,17 +886,61 @@ def run_bot(
         )
 
         _ph("mt5_init_begin")
-        if not _safe_mt5_init_with_retry(
-            terminal_path=terminal_path,
-            slot_dir=slot_dir,
-            timeout_sec=boot_timeout_sec,
-            config_path=config_path,
-            log=log,
-            boot_wait_sec=boot_wait_sec,
-            max_retries=init_retry_count,
-            kill_terminal_on_retry=False,
-            spawn_terminal=not already_initialized,
-        ):
+        if force_spawn_terminal and not already_initialized:
+            log.info(
+                "[MT5_INIT] force_spawn_terminal cleanup profile_id=%s slot_id=%s reason=%s",
+                profile_id,
+                slot_id,
+                str(job.get("mt5_recovery_mode") or "recovery"),
+            )
+            try:
+                if mt5:
+                    mt5.shutdown()
+            except Exception:
+                pass
+            try:
+                kill_existing_terminal(slot_dir)
+            except Exception as exc:
+                log.warning("[MT5_INIT] force_spawn cleanup failed profile_id=%s slot_id=%s err=%s", profile_id, slot_id, exc)
+            time.sleep(0.8)
+        recovery_path_only_init = bool(
+            force_spawn_terminal
+            and not already_initialized
+            and str(os.getenv("MT5_RECOVERY_PATH_ONLY_INITIALIZE", "0")).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        if recovery_path_only_init:
+            log.info(
+                "[MT5_INIT] recovery_path_only_initialize profile_id=%s slot_id=%s reason=login_follows_after_ipc_attach",
+                profile_id,
+                slot_id,
+            )
+        elif force_spawn_terminal and not already_initialized:
+            log.info(
+                "[MT5_INIT] recovery_direct_credentials_initialize profile_id=%s slot_id=%s reason=avoid_path_only_ipc_stall",
+                profile_id,
+                slot_id,
+            )
+        init_env = {"MT5_SKIP_SUBPROCESS_SPAWN": "0", "MT5_SPAWN_ENABLE_EXPERTS": "1"} if force_spawn_terminal else {}
+        with _temporary_env(init_env):
+            init_ok = _safe_mt5_init_with_retry(
+                terminal_path=terminal_path,
+                slot_dir=slot_dir,
+                timeout_sec=boot_timeout_sec,
+                config_path=config_path,
+                log=log,
+                boot_wait_sec=boot_wait_sec,
+                max_retries=init_retry_count,
+                kill_terminal_on_retry=force_spawn_terminal,
+                cleanup_on_ipc_retry=force_cleanup_on_ipc_retry or not slot_always_on,
+                spawn_terminal=(not already_initialized and (force_spawn_terminal or not slot_always_on)),
+                login=None if recovery_path_only_init else login,
+                password="" if recovery_path_only_init else password,
+                server="" if recovery_path_only_init else server,
+                log_ready_login=login if force_spawn_terminal and not already_initialized else None,
+                log_ready_server=server if force_spawn_terminal and not already_initialized else "",
+            )
+        if not init_ok:
             err = mt5.last_error() if mt5 else None
             err_msg = (err[1] if isinstance(err, (tuple, list)) and len(err) > 1 else str(err)) if err else "unknown"
             log.error(
@@ -619,7 +967,6 @@ def run_bot(
         if mt5:
             _ph("mt5_login_begin")
             mode = "hot_swap" if already_initialized else "cold_start"
-            login_timeout_sec = float(os.getenv("MT5_LOGIN_TIMEOUT_SEC", "120"))
 
             if already_initialized and _recovery_depth == 0:
                 ok_pre, why_pre = hot_swap_precheck(mt5, job, server, log, slot_id, profile_id)
@@ -815,6 +1162,27 @@ def run_bot(
         return
 
     _ph("broker_wait_end")
+    if not _ensure_start_bot_trade_ready(
+        job,
+        log,
+        cmd_type=cmd_type,
+        terminal_path=terminal_path,
+        slot_dir=slot_dir,
+        config_path=config_path,
+        profile_id=profile_id,
+        slot_id=slot_id,
+        login=login,
+        password=password,
+        server=server,
+        boot_timeout_sec=boot_timeout_sec,
+        boot_wait_sec=boot_wait_sec,
+        connect_timeout_sec=connect_timeout_sec,
+        init_retry_count=init_retry_count,
+        login_timeout_sec=login_timeout_sec,
+        recovery_depth=_recovery_depth,
+        max_recovery_depth=max_rec,
+    ):
+        return
     if prepare_only:
         cfg_hold = _runner_env_storage()
         prepared_expires_at = int(time.time() + float(getattr(cfg_hold, "prepared_session_ttl_sec", 300.0) or 300.0))
@@ -916,9 +1284,27 @@ def run_bot(
 
     stop_hb = threading.Event()
     worker_exec_bridge_thread: threading.Thread | None = None
-    worker_exec_bridge_enabled = already_initialized and os.getenv(
+    worker_owns_mt5 = str(job.get("worker_owns_mt5") or os.getenv("RUNNER_SLOT_WORKER_OWNS_MT5", "1")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    external_runtime_owns_mt5 = str(job.get("external_runtime_owns_mt5") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    worker_exec_bridge_enabled = worker_owns_mt5 and not external_runtime_owns_mt5 and os.getenv(
         "RUNNER_WORKER_EXECUTION_BRIDGE_ENABLED", "1"
     ).strip().lower() in ("1", "true", "yes", "on")
+    if external_runtime_owns_mt5:
+        log.info(
+            "[WORKER_EXEC_BRIDGE] disabled profile_id=%s slot_id=%s reason=external_runtime_owns_mt5",
+            profile_id,
+            slot_id,
+        )
     if worker_exec_bridge_enabled:
         try:
             _, worker_exec_bridge_thread = start_worker_execution_bridge(

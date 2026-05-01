@@ -81,6 +81,16 @@ def _release_active_job_if_our_pid(profile_id: str, slot_id: str, env: RunnerEnv
         return
     try:
         data = _read_job(path)
+        recorded_token = str(data.get("runtime_owner_token") or "").strip()
+        my_token = str(os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or "").strip()
+        if recorded_token and recorded_token != my_token:
+            log.warning(
+                "[RUNTIME] phase=ownership_release result=skip reason=owner_token_mismatch profile_id=%s slot_id=%s my_pid=%s",
+                profile_id,
+                slot_id,
+                my_pid,
+            )
+            return
         rec = data.get("pid")
         if rec is not None and int(rec) != my_pid:
             log.warning(
@@ -137,9 +147,26 @@ def _claim_active_job_if_unclaimed(profile_id: str, slot_id: str, env: RunnerEnv
         rec_int = int(rec) if rec is not None else 0
     except Exception:
         rec_int = 0
+    recorded_token = str(data.get("runtime_owner_token") or "").strip()
+    my_token = str(os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or "").strip()
+    if recorded_token and recorded_token != my_token:
+        log.debug(
+            "[RUNTIME] phase=ownership_claim result=skip reason=owner_token_mismatch profile_id=%s slot_id=%s pid=%s",
+            profile_id,
+            slot_id,
+            my_pid,
+        )
+        return
     if rec_int > 0 and rec_int != my_pid:
         return
+    if my_token and not recorded_token:
+        data["runtime_owner_token"] = my_token
+    my_generation = str(os.getenv("RUNNER_RUNTIME_GENERATION") or "").strip()
+    if my_generation and not data.get("runtime_generation"):
+        data["runtime_generation"] = my_generation
     data["pid"] = my_pid
+    data["worker_pid"] = my_pid
+    data["launcher_pid"] = my_pid
     data["slot_id"] = slot_id
     data["spawn_pending"] = False
     data["runtime_state"] = "bootstrapping"

@@ -89,6 +89,16 @@ One slot maps to exactly:
 - one bot worker/process when active
 - one isolated local runtime state
 
+The active bot worker owns the slot lifecycle from account context to bot runtime:
+
+- receives the account login/password/server from the hydrated `START_BOT` payload
+- takes the per-slot terminal lock
+- prepares/attaches the exact slot MT5 terminal path
+- performs `mt5.initialize`, `mt5.login`, `account_info`, and broker readiness checks
+- hosts the inline execution bridge and then runs the selected bot package
+
+For this Windows runner, runtime MT5 terminals are always-on for `slot_01` through `slot_05`, but idle bot workers are not. The five terminal processes stay alive under the interactive warm guard. `START_BOT` attaches a per-slot worker to the selected terminal and logs in the user account. `STOP_BOT` stops the worker process tree and clears active runtime artifacts, while preserving only the exact per-slot terminal process. The template terminal is separate and remains online for account verification.
+
 One active account maps to exactly:
 
 - one runner
@@ -163,6 +173,7 @@ When the user stops the bot:
 - `active_account_id` is cleared.
 - `sticky_account_id` stays with the real user account if sticky reuse policy requires it.
 - Parking must never overwrite the real sticky owner.
+- On always-on runner slots, the MT5 terminal process remains alive after stop; only the worker/runtime is removed.
 
 ## Verification Flow
 
@@ -170,7 +181,7 @@ When the user stops the bot:
 POST /api/v2/accounts/verify
          |
          v
-Linux scheduler chooses healthy runner + slot
+Linux scheduler chooses healthy runner
          |
          v
 Redis -> mt5:runner:{runner_id}:verification
@@ -179,9 +190,9 @@ Redis -> mt5:runner:{runner_id}:verification
 Windows runner pulls verification job
          |
          v
-Interactive verification worker (Session 2)
+Dedicated template verification worker (interactive MT5 session)
          |
-         |-- attach MT5 slot
+         |-- use MT5 template terminal
          |-- mt5.initialize(path=...)
          |-- login/account_info/terminal_info
          |
@@ -193,6 +204,8 @@ Verification completed / failed
 ```
 
 Verification must not use local-only shortcuts when product readiness is being proven. The canonical path is Linux API -> Redis -> Windows pull -> Session 2 worker -> Linux callback.
+
+Verification is template-first: it checks whether the user-provided account can log in before a bot runtime slot is allocated. With `RUNNER_TEMPLATE_VERIFICATION_NO_KILL=1`, the template worker takes a per-terminal lock, attaches to the existing template MT5, and must not kill or rebuild it during verification. A successful verification does not create sticky slot ownership. The runtime slot is selected later during `START_BOT`.
 
 ## Start Bot Flow
 
@@ -211,9 +224,10 @@ Redis -> mt5:runner:{runner_id}:commands
    v
 Windows runner pulls command
    |
-   |-- attach exact slot MT5 terminal
-   |-- load bot config
    |-- start per-slot bot worker
+   |-- worker locks and attaches exact slot MT5 terminal
+   |-- worker logs in account from login/password/server
+   |-- worker loads bot config and hosts inline execution bridge
    |
    v
 ACTIVE
