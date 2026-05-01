@@ -171,6 +171,7 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
                         "trade_qty": 0.01,
                         "sl_points": 5.0,
                         "tp_points": 5.0,
+                        "warmup_bars": 5000,
                         "dca": {"enabled": True, "max_entries": 1, "volume_multiplier": 1.0},
                         "mt5": {"magic": 88001, "comment": "GsAlgo"},
                     }
@@ -182,6 +183,7 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
                 {
                     "BOT_TRADING_ROOT": str(root),
                     "RUNNER_GSALGO_SOURCE_ROOT": "runner://test-node/GsAlgo",
+                    "RUNNER_GSALGO_DEFAULT_WARMUP_BARS": "",
                 },
                 clear=False,
             ):
@@ -220,6 +222,7 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
             self.assertEqual(config["trade_qty"], 0.03)
             self.assertEqual(config["sl_points"], 7.5)
             self.assertEqual(config["tp_points"], 9.25)
+            self.assertEqual(config["warmup_bars"], 5000)
             self.assertFalse(config["dca"]["enabled"])
             self.assertEqual(config["dca"]["max_entries"], 1)
 

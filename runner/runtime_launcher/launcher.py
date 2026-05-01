@@ -278,6 +278,16 @@ class RuntimeLauncher:
         return parsed
 
     @staticmethod
+    def _positive_int(value: Any, field_name: str) -> int:
+        try:
+            parsed = int(value)
+        except Exception as exc:
+            raise ValueError(f"{field_name} must be a positive integer.") from exc
+        if parsed <= 0:
+            raise ValueError(f"{field_name} must be a positive integer.")
+        return parsed
+
+    @staticmethod
     def _bool_value(value: Any, field_name: str) -> bool:
         if isinstance(value, bool):
             return value
@@ -379,16 +389,16 @@ class RuntimeLauncher:
         config["data_source"] = "mt5"
         if symbols:
             config["symbol"] = symbols[0]
-        config["warmup_bars"] = int(
-            self._first_value(
-                command_payload,
-                strategy_params,
-                broker_metadata,
-                keys=("warmup_bars", "gsalgo_warmup_bars"),
-            )
-            or os.getenv("RUNNER_GSALGO_DEFAULT_WARMUP_BARS", "500")
-            or 500
+        warmup_bars = self._first_value(
+            command_payload,
+            strategy_params,
+            broker_metadata,
+            keys=("warmup_bars", "gsalgo_warmup_bars"),
         )
+        if warmup_bars in (None, ""):
+            env_warmup_bars = os.getenv("RUNNER_GSALGO_DEFAULT_WARMUP_BARS")
+            warmup_bars = env_warmup_bars if env_warmup_bars not in (None, "") else config.get("warmup_bars", 5000)
+        config["warmup_bars"] = self._positive_int(warmup_bars, "warmup_bars")
 
         for key in ("trade_qty", "sl_points", "tp_points", "poll_seconds", "higher_timeframe_minutes", "mss_offset"):
             value = self._first_value(command_payload, strategy_params, broker_metadata, keys=(key,))
