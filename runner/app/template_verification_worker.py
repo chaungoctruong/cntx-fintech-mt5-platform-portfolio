@@ -37,6 +37,7 @@ from runner.control_plane.verification import (
     _template_terminal_lock,
     _template_terminal_lock_path,
     _terminal_log_offset,
+    _terminal_log_path,
     _wait_for_terminal_login_log,
 )
 
@@ -489,6 +490,14 @@ def _terminal_log_template_enabled() -> bool:
     return True
 
 
+def _safe_file_stat(path: Path) -> dict[str, object]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return {"exists": False, "size": 0, "mtime": 0.0}
+    return {"exists": True, "size": int(stat.st_size), "mtime": float(stat.st_mtime)}
+
+
 def _recycle_worker_terminal_enabled(terminal_path: str) -> bool:
     raw = str(os.getenv("RUNNER_TEMPLATE_VERIFICATION_RECYCLE_WORKER_TERMINAL") or "").strip().lower()
     if raw not in {"1", "true", "yes", "on"}:
@@ -645,6 +654,8 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
             experts_enabled=False,
         )
 
+        log_path = _terminal_log_path(slot_dir)
+        log_stat_before = _safe_file_stat(log_path)
         offset = _terminal_log_offset(slot_dir)
         log_timeout_sec = max(0.5, min(remaining_sec, float(getattr(env, "verification_terminal_log_timeout_sec", 20.0) or 20.0)))
         _write_status(
@@ -654,7 +665,10 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
             request=request,
             terminal_path=terminal_path,
             terminal_path_source=terminal_path_source,
+            terminal_log_path=str(log_path),
             terminal_log_offset=offset,
+            terminal_log_size_before=log_stat_before.get("size"),
+            terminal_log_mtime_before=log_stat_before.get("mtime"),
             terminal_log_timeout_sec=log_timeout_sec,
         )
         credential_state = detect_dirty_mt5_credential_state(config_path)
@@ -676,8 +690,9 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
                 credential_state_reason=credential_state.reason,
             )
             return result
+        proc: subprocess.Popen[object] | None = None
         try:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 [terminal_path, "/portable", f"/config:{config_path}", "/nobanner"],
                 cwd=slot_dir,
                 stdout=subprocess.DEVNULL,
@@ -698,6 +713,20 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
             offset=offset,
             timeout_sec=log_timeout_sec,
         )
+        exit_code: int | None = None
+        if proc is not None:
+            try:
+                exit_code = proc.poll()
+            except Exception:
+                exit_code = None
+        log_stat_after = _safe_file_stat(log_path)
+        result["terminal_process_pid"] = int(proc.pid) if proc is not None else 0
+        result["terminal_process_exit_code"] = exit_code
+        result["terminal_log_path"] = str(log_path)
+        result["terminal_log_size_before"] = log_stat_before.get("size")
+        result["terminal_log_size_after"] = log_stat_after.get("size")
+        result["terminal_log_mtime_before"] = log_stat_before.get("mtime")
+        result["terminal_log_mtime_after"] = log_stat_after.get("mtime")
         result["terminal_log_elapsed_ms"] = elapsed_ms
         result["terminal_log_line"] = line
         result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
@@ -725,6 +754,13 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
             verified=bool(result.get("verified")),
             result_reason=str(result.get("reason") or ""),
             terminal_log_elapsed_ms=elapsed_ms,
+            terminal_process_pid=result.get("terminal_process_pid"),
+            terminal_process_exit_code=result.get("terminal_process_exit_code"),
+            terminal_log_path=result.get("terminal_log_path"),
+            terminal_log_size_before=result.get("terminal_log_size_before"),
+            terminal_log_size_after=result.get("terminal_log_size_after"),
+            terminal_log_mtime_before=result.get("terminal_log_mtime_before"),
+            terminal_log_mtime_after=result.get("terminal_log_mtime_after"),
             elapsed_ms=result["elapsed_ms"],
         )
         return result
