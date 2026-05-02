@@ -979,6 +979,8 @@ class RunnerControlPlaneService:
     def _verification_failure_category(self, *, ok: bool, error_text: str, payload: dict[str, Any]) -> str:
         if ok:
             return ""
+        if bool(payload.get("failure_inferred_from_silence")):
+            return SlotFailureCategory.MT5.value
         if self._verification_is_credential_failure(error_text, payload):
             return SlotFailureCategory.CREDENTIAL.value
         lowered = " ".join(
@@ -1018,6 +1020,8 @@ class RunnerControlPlaneService:
         lowered = " ".join([str(error_text or ""), str(payload.get("phase") or ""), str(payload.get("reason") or "")]).lower()
         if "verification_subprocess_timeout" in lowered:
             return "verification_subprocess_timeout"
+        if "verification_terminal_silent" in lowered:
+            return "verification_terminal_silent"
         if "verification_hard_timeout" in lowered:
             return "verification_hard_timeout"
         if "interactive_verification_worker_timeout" in lowered:
@@ -1101,6 +1105,8 @@ class RunnerControlPlaneService:
             for token in (
                 "verification_subprocess_timeout",
                 "verification_hard_timeout",
+                "verification_terminal_silent",
+                "terminal_log_verification_timeout",
                 "interactive_verification_timeout",
                 "interactive_verification_worker_timeout",
                 "template_verification_worker_timeout",
@@ -1143,12 +1149,16 @@ class RunnerControlPlaneService:
             return False
         if str(category or "") == SlotFailureCategory.CREDENTIAL.value:
             return False
+        if bool(payload.get("failure_inferred_from_silence")):
+            return True
         lowered = " ".join([str(error_text or ""), str(payload.get("phase") or ""), str(payload.get("reason") or "")]).lower()
         return any(
             token in lowered
             for token in (
                 "verification_subprocess_timeout",
                 "verification_hard_timeout",
+                "verification_terminal_silent",
+                "terminal_log_verification_timeout",
                 "interactive_verification_timeout",
                 "interactive_verification_worker_timeout",
                 "terminal_initialize_failed",

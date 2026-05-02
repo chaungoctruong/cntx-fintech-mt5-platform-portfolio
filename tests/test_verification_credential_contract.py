@@ -30,7 +30,9 @@ bootstrap_stub.write_common_login_ini = lambda *args, **kwargs: []
 sys.modules.setdefault("runner.app.shared.mt5_bootstrap_contract", bootstrap_stub)
 
 from runner.app.shared.config import RunnerEnv
+from runner.control_plane.service import RunnerControlPlaneService
 from runner.control_plane.verification import AccountVerifier
+from runner.models.slot_runtime import SlotFailureCategory
 
 
 class VerificationCredentialContractTests(unittest.TestCase):
@@ -67,6 +69,36 @@ class VerificationCredentialContractTests(unittest.TestCase):
         self.assertFalse(result["verified"])
         self.assertEqual(result["reason"], "missing_mt5_credentials")
         init_mock.assert_not_called()
+
+    def test_terminal_silence_is_runner_mt5_failure_not_bad_credential(self) -> None:
+        payload = {
+            "phase": "verification_terminal_silent",
+            "reason": "verification_terminal_silent",
+            "failure_inferred_from_silence": True,
+        }
+
+        self.assertFalse(
+            RunnerControlPlaneService._verification_is_credential_failure(
+                "verification_terminal_silent",
+                payload,
+            )
+        )
+        service = object.__new__(RunnerControlPlaneService)
+        category = service._verification_failure_category(
+            ok=False,
+            error_text="verification_terminal_silent",
+            payload=payload,
+        )
+        public = service._verification_public_failure_metadata(
+            ok=False,
+            error_text="verification_terminal_silent",
+            payload=payload,
+            category=category,
+        )
+
+        self.assertEqual(category, SlotFailureCategory.MT5.value)
+        self.assertEqual(public["error_code"], "TRANSIENT_MT5")
+        self.assertTrue(public["retryable"])
 
 
 if __name__ == "__main__":

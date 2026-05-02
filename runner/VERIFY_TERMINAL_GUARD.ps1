@@ -65,6 +65,60 @@ function Get-ConfiguredTerminalPaths {
     return $paths
 }
 
+function Get-RunnerStorageRoot {
+    $raw = Get-EnvFileValue -Name "RUNNER_STORAGE_DIR"
+    if (-not [string]::IsNullOrWhiteSpace($raw)) {
+        return $raw
+    }
+    return (Join-Path $repoRoot "runner\app\storage")
+}
+
+function Test-ProcessAlive {
+    param([int]$ProcessId)
+    if ($ProcessId -le 0) {
+        return $false
+    }
+    try {
+        $proc = Get-Process -Id $ProcessId -ErrorAction Stop
+        return [bool]$proc
+    }
+    catch {
+        return $false
+    }
+}
+
+function Test-TemplateTerminalLockHeld {
+    param([string]$TerminalPath)
+
+    $lockRoot = Join-Path (Get-RunnerStorageRoot) "control_plane\template_terminal_locks"
+    if (-not (Test-Path -LiteralPath $lockRoot)) {
+        return $false
+    }
+
+    $resolved = (Resolve-Path -LiteralPath $TerminalPath -ErrorAction Stop).Path.ToLowerInvariant()
+    foreach ($lock in Get-ChildItem -LiteralPath $lockRoot -Filter "*.lock" -File -ErrorAction SilentlyContinue) {
+        try {
+            $payload = Get-Content -LiteralPath $lock.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+            $lockedPath = [string]$payload.terminal_path
+            if ([string]::IsNullOrWhiteSpace($lockedPath)) {
+                continue
+            }
+            $lockedResolved = (Resolve-Path -LiteralPath $lockedPath -ErrorAction Stop).Path.ToLowerInvariant()
+            if ($lockedResolved -ne $resolved) {
+                continue
+            }
+            $ownerPid = [int]($payload.pid)
+            if (Test-ProcessAlive -ProcessId $ownerPid) {
+                return $true
+            }
+        }
+        catch {
+            continue
+        }
+    }
+    return $false
+}
+
 function Get-ExactTerminalProcess {
     param([string]$TerminalPath)
     $resolved = (Resolve-Path -LiteralPath $TerminalPath -ErrorAction Stop).Path
@@ -119,6 +173,11 @@ function Invoke-GuardCycle {
                 $row.pid = [int]$proc.ProcessId
                 $row.session_id = [int]$proc.SessionId
                 $row.action = "already_running"
+                $rows += [pscustomobject]$row
+                continue
+            }
+            if (Test-TemplateTerminalLockHeld -TerminalPath $path) {
+                $row.action = "verification_lock_held"
                 $rows += [pscustomobject]$row
                 continue
             }

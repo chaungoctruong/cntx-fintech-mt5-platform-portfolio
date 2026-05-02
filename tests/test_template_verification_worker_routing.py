@@ -7,7 +7,11 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from runner.app.shared.config import RunnerEnv
-from runner.app.template_verification_worker import _template_terminal_path_for_request
+from runner.app.template_verification_worker import (
+    _is_worker_owned_verify_terminal_path,
+    _recycle_worker_terminal_enabled,
+    _template_terminal_path_for_request,
+)
 from runner.control_plane.verification import _template_terminal_lock_path
 
 
@@ -155,6 +159,25 @@ class TemplateVerificationWorkerRoutingTests(unittest.TestCase):
 
         self.assertEqual(terminal_path, str((fallback / "terminal64.exe").resolve()))
         self.assertEqual(source, "RUNNER_TEMPLATE_TERMINAL_PATH")
+
+    def test_recycle_worker_terminal_accepts_verify_dbgmarkets_lane(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            lane = root / "templates" / "verify-dbgmarkets-01" / "terminal64.exe"
+            runtime = root / "slots" / "slot_01" / "terminal64.exe"
+
+            self.assertTrue(_is_worker_owned_verify_terminal_path(str(lane)))
+            self.assertFalse(_is_worker_owned_verify_terminal_path(str(runtime)))
+
+            with patch.dict(os.environ, {"RUNNER_TEMPLATE_VERIFICATION_RECYCLE_WORKER_TERMINAL": "1"}, clear=False):
+                self.assertTrue(_recycle_worker_terminal_enabled(str(lane)))
+                self.assertFalse(_recycle_worker_terminal_enabled(str(runtime)))
+
+    def test_recycle_worker_terminal_stays_disabled_without_env_flag(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            lane = Path(tmpdir) / "templates" / "verify-dbgmarkets-01" / "terminal64.exe"
+            with patch.dict(os.environ, {"RUNNER_TEMPLATE_VERIFICATION_RECYCLE_WORKER_TERMINAL": "0"}, clear=False):
+                self.assertFalse(_recycle_worker_terminal_enabled(str(lane)))
 
 
 if __name__ == "__main__":

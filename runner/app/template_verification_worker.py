@@ -493,8 +493,30 @@ def _recycle_worker_terminal_enabled(terminal_path: str) -> bool:
     raw = str(os.getenv("RUNNER_TEMPLATE_VERIFICATION_RECYCLE_WORKER_TERMINAL") or "").strip().lower()
     if raw not in {"1", "true", "yes", "on"}:
         return False
-    lowered = str(terminal_path or "").lower()
-    return "verify-worker" in lowered or "verification" in lowered
+    return _is_worker_owned_verify_terminal_path(terminal_path)
+
+
+def _is_worker_owned_verify_terminal_path(terminal_path: str) -> bool:
+    """Return true only for dedicated verification lanes, not runtime slots.
+
+    Verification lanes are allowed to be recycled before a credential check
+    because a stale/manual MT5 instance for the same portable folder causes the
+    worker's `/config` launch to exit immediately without writing account auth
+    logs. Runtime slots are deliberately excluded here; START/STOP owns those.
+    """
+
+    try:
+        path = Path(terminal_path).resolve()
+    except Exception:
+        path = Path(str(terminal_path or ""))
+    parts = [part.lower() for part in path.parts]
+    parent = path.parent.name.lower()
+    return any(
+        token.startswith(("verify-", "verify_"))
+        or "verify-worker" in token
+        or "verification" in token
+        for token in (*parts[-4:], parent)
+    )
 
 
 def _stop_exact_terminal(terminal_path: str, *, timeout_sec: float = 3.0) -> list[int]:
@@ -684,14 +706,14 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
         elif status == "auth_failed":
             result.update(reason="authorization_failed", phase="mt5_login_failed")
         else:
-            # MT5 build 5833 stays silent on bad credentials: it neither writes
-            # "authorization failed" to the daily log nor pops a top-level dialog
-            # within the verify deadline. A successful auto-login always emits
-            # "'<login>' authorized on <server>" within ~3s, so an empty log at
-            # the deadline is a reliable negative result on a healthy VPS.
+            # Silence is a terminal-lifecycle failure, not proof of a bad
+            # password. A stale/manual verify terminal for the same portable
+            # folder can make `/config` exit before MT5 writes the requested
+            # account log line. Keep this retryable and let Linux avoid telling
+            # the user their credential is wrong without a login-specific line.
             result.update(
-                reason="authorization_failed",
-                phase="mt5_login_failed",
+                reason="verification_terminal_silent",
+                phase="verification_terminal_silent",
                 failure_inferred_from_silence=True,
             )
         _write_status(
