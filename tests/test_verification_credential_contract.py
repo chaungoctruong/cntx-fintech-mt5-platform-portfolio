@@ -100,6 +100,28 @@ class VerificationCredentialContractTests(unittest.TestCase):
         self.assertEqual(public["error_code"], "TRANSIENT_MT5")
         self.assertTrue(public["retryable"])
 
+    def test_terminal_log_unknown_account_maps_to_credential_failure(self) -> None:
+        payload = {
+            "phase": "mt5_login_failed",
+            "reason": "authorization_failed",
+            "terminal_log_line": "CI\t2\t18:34:00.133\tNetwork\t'90000123': authorization on DBGMarkets-Live failed (Unknown account)",
+        }
+
+        self.assertTrue(
+            RunnerControlPlaneService._verification_is_credential_failure(
+                "authorization_failed",
+                payload,
+            )
+        )
+        service = object.__new__(RunnerControlPlaneService)
+        category = service._verification_failure_category(
+            ok=False,
+            error_text="authorization_failed",
+            payload=payload,
+        )
+
+        self.assertEqual(category, SlotFailureCategory.CREDENTIAL.value)
+
     def test_verification_timeouts_are_clamped_for_template_terminal_logs(self) -> None:
         env_patch = {
             "RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC": "6",

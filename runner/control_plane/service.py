@@ -958,14 +958,17 @@ class RunnerControlPlaneService:
         phase = str(payload.get("phase") or "").strip().lower()
         mt5_last_error = str(payload.get("mt5_last_error") or "").strip().lower()
         reason = str(error_text or payload.get("reason") or "").strip().lower()
+        terminal_log_line = str(payload.get("terminal_log_line") or "").strip().lower()
         if "missing_mt5_credentials" in reason or "missing_mt5_credentials" in phase:
             return True
         login_failed = phase == "mt5_login_failed" or "login_returned_false" in reason
         user_input_failed = any(
-            token in " ".join([reason, mt5_last_error])
+            token in " ".join([reason, mt5_last_error, terminal_log_line])
             for token in (
                 "authorization failed",
+                "authorization_failed",
                 "invalid account",
+                "unknown account",
                 "account_not_found",
                 "account not found",
                 "invalid server",
@@ -973,7 +976,9 @@ class RunnerControlPlaneService:
                 "bad credentials",
             )
         )
-        auth_failed = "-6" in mt5_last_error or user_input_failed
+        auth_failed = "-6" in mt5_last_error or user_input_failed or (
+            "authorization on" in terminal_log_line and "failed" in terminal_log_line
+        )
         return bool(login_failed and auth_failed)
 
     def _verification_failure_category(self, *, ok: bool, error_text: str, payload: dict[str, Any]) -> str:

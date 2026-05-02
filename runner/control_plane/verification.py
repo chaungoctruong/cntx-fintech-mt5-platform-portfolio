@@ -252,15 +252,31 @@ def _classify_terminal_login_log(text: str, *, login: str, server: str) -> tuple
     expected_server = re.escape(str(server or "").strip())
     if not expected_login:
         return "", ""
+    auth_failed_line = ""
     for raw_line in str(text or "").splitlines():
         line = raw_line.strip()
         lowered = line.lower()
         if not re.search(rf"'{expected_login}'", line):
             continue
-        if "authorized on" in lowered and (not expected_server or re.search(expected_server, line, re.IGNORECASE)):
+        has_expected_server = not expected_server or re.search(expected_server, line, re.IGNORECASE)
+        if "authorized on" in lowered and has_expected_server:
             return "authorized", line
-        if any(token in lowered for token in ("authorization failed", "invalid account", "connect failed", "login failed")):
-            return "auth_failed", line
+        failure_tokens = (
+            "authorization failed",
+            "invalid account",
+            "unknown account",
+            "connect failed",
+            "login failed",
+        )
+        server_specific_failure = "authorization on" in lowered and "failed" in lowered and has_expected_server
+        if server_specific_failure or any(token in lowered for token in failure_tokens):
+            # MT5 can emit a transient "authorization on ... failed" line and
+            # then a later "authorized on ..." line for the same login after
+            # access-point discovery. Keep scanning and prefer success if it is
+            # present in the same flushed chunk.
+            auth_failed_line = line
+    if auth_failed_line:
+        return "auth_failed", auth_failed_line
     return "", ""
 
 

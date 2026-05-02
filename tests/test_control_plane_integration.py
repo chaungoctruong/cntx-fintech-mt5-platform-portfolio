@@ -1798,6 +1798,27 @@ class VerificationBootstrapTests(unittest.TestCase):
 
         self.assertEqual(status, "auth_failed")
 
+    def test_terminal_log_classifier_detects_authorization_on_failed_format(self) -> None:
+        status, line = _classify_terminal_login_log(
+            "CI\t2\t18:34:00.133\tNetwork\t'90000123': authorization on DBGMarkets-Live failed (Unknown account)\n",
+            login="90000123",
+            server="DBGMarkets-Live",
+        )
+
+        self.assertEqual(status, "auth_failed")
+        self.assertIn("Unknown account", line)
+
+    def test_terminal_log_classifier_prefers_later_authorized_line(self) -> None:
+        status, line = _classify_terminal_login_log(
+            "CI\t2\t18:34:00.133\tNetwork\t'90000123': authorization on DBGMarkets-Live failed (Unknown account)\n"
+            "QN\t0\t18:34:04.166\tNetwork\t'90000123': authorized on DBGMarkets-Live through DC3\n",
+            login="90000123",
+            server="DBGMarkets-Live",
+        )
+
+        self.assertEqual(status, "authorized")
+        self.assertIn("authorized on DBGMarkets-Live", line)
+
     def test_terminal_log_classifier_ignores_old_other_login(self) -> None:
         status, _line = _classify_terminal_login_log(
             "OE\t0\t17:07:47.277\tNetwork\t'415572012': authorized on Exness-MT5Trial14 through Access Point 1\n",
@@ -2169,10 +2190,10 @@ class VerificationBootstrapTests(unittest.TestCase):
             ) as run_mock:
                 result = verifier.verify(bundle)
 
-            self.assertEqual(env.verification_subprocess_timeout_sec, 25.0)
-            self.assertEqual(run_mock.call_args.kwargs["timeout"], 25.0)
+            self.assertEqual(env.verification_subprocess_timeout_sec, 26.0)
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 26.0)
             self.assertFalse(result["verified"])
-            self.assertEqual(result["subprocess_timeout_sec"], 25.0)
+            self.assertEqual(result["subprocess_timeout_sec"], 26.0)
 
     def test_account_verifier_subprocess_timeout_covers_warm_attach_window(self) -> None:
         with runner_test_env(

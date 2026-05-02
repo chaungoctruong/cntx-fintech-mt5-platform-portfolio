@@ -43,6 +43,9 @@ from runner.control_plane.verification import (
 
 log = logging.getLogger("runner.template_verification_worker")
 
+_TEMPLATE_TERMINAL_LOG_TIMEOUT_FLOOR_SEC = 75.0
+_TEMPLATE_TERMINAL_HARD_CAP_FLOOR_SEC = 90.0
+
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Dedicated no-kill MT5 template verification worker.")
@@ -475,7 +478,11 @@ def _request_timeout_sec(env: RunnerEnv, request: dict[str, Any]) -> float:
         expires_at = 0.0
     if expires_at > 0.0:
         return max(0.5, expires_at - time.time() - callback_reserve_sec)
-    return max(1.0, float(getattr(env, "verification_hard_cap_sec", 7.0) or 7.0) - callback_reserve_sec)
+    hard_cap_sec = max(
+        _TEMPLATE_TERMINAL_HARD_CAP_FLOOR_SEC,
+        float(getattr(env, "verification_hard_cap_sec", 7.0) or 7.0),
+    )
+    return max(1.0, hard_cap_sec - callback_reserve_sec)
 
 
 def _persistent_session_enabled() -> bool:
@@ -657,7 +664,11 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
         log_path = _terminal_log_path(slot_dir)
         log_stat_before = _safe_file_stat(log_path)
         offset = _terminal_log_offset(slot_dir)
-        log_timeout_sec = max(0.5, min(remaining_sec, float(getattr(env, "verification_terminal_log_timeout_sec", 20.0) or 20.0)))
+        requested_log_timeout_sec = max(
+            _TEMPLATE_TERMINAL_LOG_TIMEOUT_FLOOR_SEC,
+            float(getattr(env, "verification_terminal_log_timeout_sec", 20.0) or 20.0),
+        )
+        log_timeout_sec = max(0.5, min(remaining_sec, requested_log_timeout_sec))
         _write_status(
             env,
             "template_terminal_log_spawn",
