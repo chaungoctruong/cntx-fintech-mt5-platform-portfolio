@@ -279,27 +279,34 @@ class RunnerEnv:
         self.ipc_ready_freshness_sec = max(0.0, _env_float("RUNNER_IPC_READY_FRESHNESS_SEC", 3600.0))
         self.require_resident_worker_for_start = _env_bool("RUNNER_REQUIRE_RESIDENT_WORKER_FOR_START", True)
         self.resident_worker_freshness_sec = max(0.0, _env_float("RUNNER_RESIDENT_WORKER_FRESHNESS_SEC", 120.0))
+        # Verification through an interactive MT5 template terminal is log-driven.
+        # A 5-6s timeout is too short for first-run/warm terminal lanes and causes
+        # silent terminals to be misreported before MT5 can emit account auth logs.
+        verification_terminal_log_timeout_floor_sec = 20.0
         self.verification_terminal_log_timeout_sec = max(
-            1.0,
-            _env_float("RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC", 20.0),
+            verification_terminal_log_timeout_floor_sec,
+            _env_float("RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC", verification_terminal_log_timeout_floor_sec),
         )
         verification_subprocess_timeout_floor_sec = max(
-            5.0,
+            26.0,
             self.verification_warm_attach_timeout_sec + 2.0,
             self.verification_terminal_log_timeout_sec + 6.0,
         )
         verification_subprocess_timeout_default_sec = max(20.0, verification_subprocess_timeout_floor_sec)
         verification_subprocess_timeout_default_cap_sec = max(26.0, verification_subprocess_timeout_default_sec)
         self.verification_subprocess_timeout_cap_sec = max(
-            1.0,
+            verification_subprocess_timeout_floor_sec,
             _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_CAP_SEC", verification_subprocess_timeout_default_cap_sec),
         )
         self.verification_subprocess_timeout_sec = min(
             self.verification_subprocess_timeout_cap_sec,
-            max(1.0, _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", verification_subprocess_timeout_default_sec)),
+            max(
+                verification_subprocess_timeout_floor_sec,
+                _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", verification_subprocess_timeout_default_sec),
+            ),
         )
         self.verification_hard_cap_sec = max(
-            1.0,
+            verification_subprocess_timeout_floor_sec,
             _env_float("RUNNER_VERIFICATION_HARD_CAP_SEC", self.verification_subprocess_timeout_sec),
         )
         self.verification_execution_timeout_sec = max(10.0, _env_float("RUNNER_VERIFICATION_TIMEOUT_SEC", 180.0))

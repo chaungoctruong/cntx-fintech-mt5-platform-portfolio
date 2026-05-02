@@ -100,6 +100,22 @@ class VerificationCredentialContractTests(unittest.TestCase):
         self.assertEqual(public["error_code"], "TRANSIENT_MT5")
         self.assertTrue(public["retryable"])
 
+    def test_verification_timeouts_are_clamped_for_template_terminal_logs(self) -> None:
+        env_patch = {
+            "RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC": "6",
+            "RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC": "14",
+            "RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_CAP_SEC": "14",
+            "RUNNER_VERIFICATION_HARD_CAP_SEC": "12",
+        }
+
+        with patch.dict(os.environ, env_patch, clear=False):
+            env = RunnerEnv()
+
+        self.assertGreaterEqual(env.verification_terminal_log_timeout_sec, 20.0)
+        self.assertGreaterEqual(env.verification_subprocess_timeout_sec, 26.0)
+        self.assertGreaterEqual(env.verification_subprocess_timeout_cap_sec, 26.0)
+        self.assertGreaterEqual(env.verification_hard_cap_sec, 26.0)
+
 
 if __name__ == "__main__":
     unittest.main()
