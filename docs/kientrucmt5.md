@@ -1,8 +1,8 @@
 # Kien Truc MT5 Cho Windows Runner
 
-Tai lieu nay ghi lai bai hoc thuc chien khi xay Windows MT5 runner cho Spider AI. Muc tieu la giup lan sau build lai ha tang khong bi ket o phan MT5, khong di lai cac huong sai da ton nhieu thoi gian debug.
+Tai lieu nay ghi lai bai hoc thuc chien khi xay Windows MT5 runner cho CNTx labs. Muc tieu la giup lan sau build lai ha tang khong bi ket o phan MT5, khong di lai cac huong sai da ton nhieu thoi gian debug.
 
-Pham vi: Windows execution-plane trong `C:\hethongspider\spider-windows`.
+Pham vi: Windows execution-plane trong `C:\hatang`.
 
 ## 1. Ket Luan Goc
 
@@ -96,7 +96,7 @@ MT5 phai chay trong interactive session, hien tai la Session 2.
 Dung:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 powershell -NoProfile -ExecutionPolicy Bypass -File .\runner\OPEN_15_SLOTS_INTERACTIVE.ps1 -Slots 10
 python -m runner.app.warm_pool_report --slots 10
 ```
@@ -278,7 +278,7 @@ Khong duoc:
 Warm guard co nhiem vu giu 10 slot song:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 powershell -NoProfile -ExecutionPolicy Bypass -File .\runner\LAUNCH_DEMO_WARM_GUARD_10_SLOTS.ps1
 python -m runner.app.warm_pool_report --slots 10
 ```
@@ -377,7 +377,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 - Khong push logs/runtime storage len GitHub.
 - Khong pass password qua command line cua `terminal64.exe`.
 - Khong clear Redis/DB de sua loi MT5 timeout.
-- Khong kill MT5 ngoai `C:\hethongspider`.
+- Khong kill MT5 ngoai `C:\hatang`.
 - Khong copy template len slot dang co terminal chay.
 - Khong dung manual screenshot UI lam source of truth.
 - Khong ket luan sai password neu chua thay auth failure trong terminal log.

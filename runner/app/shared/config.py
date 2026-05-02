@@ -56,8 +56,6 @@ def _find_project_root() -> Path:
             if not p:
                 continue
             base = Path(p).resolve()
-            if (base / "spider" / "runner").is_dir():
-                return base
             if (base / "runner").is_dir():
                 return base
     except Exception:
@@ -80,8 +78,6 @@ def _env_file_candidates(root: Path) -> list[Path]:
     return [
         root / ".env",
         root / "runner" / ".env",
-        root / "spider" / "spider" / ".env",
-        root / "spider" / ".env",
     ]
 
 
@@ -279,6 +275,10 @@ class RunnerEnv:
         self.slot_adapter_sidecar_enabled = _env_bool("RUNNER_SLOT_ADAPTER_SIDECAR_ENABLED", not self.slot_worker_owns_mt5)
         self.slot_terminal_lock_timeout_sec = max(0.2, _env_float("RUNNER_SLOT_TERMINAL_LOCK_TIMEOUT_SEC", 15.0))
         self.slot_terminal_lock_stale_sec = max(15.0, _env_float("RUNNER_SLOT_TERMINAL_LOCK_STALE_SEC", 300.0))
+        self.require_ipc_ready_for_start = _env_bool("RUNNER_REQUIRE_IPC_READY_FOR_START", True)
+        self.ipc_ready_freshness_sec = max(0.0, _env_float("RUNNER_IPC_READY_FRESHNESS_SEC", 3600.0))
+        self.require_resident_worker_for_start = _env_bool("RUNNER_REQUIRE_RESIDENT_WORKER_FOR_START", True)
+        self.resident_worker_freshness_sec = max(0.0, _env_float("RUNNER_RESIDENT_WORKER_FRESHNESS_SEC", 120.0))
         self.verification_terminal_log_timeout_sec = max(
             1.0,
             _env_float("RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC", 20.0),
@@ -389,7 +389,7 @@ class RunnerEnv:
             "RUNNER_TEMPLATE_TERMINAL_PATH",
             str((Path(self.templates_root).resolve() / "terminal64.exe").resolve()),
         )
-        self.session_shard_id = current_shard_name(_env("SESSION_SHARD_ID") or _env("HETHONGSPIDER_MT5_SHARD_NAME"))
+        self.session_shard_id = current_shard_name(_env("SESSION_SHARD_ID") or _env("CNTX_MT5_SHARD_NAME"))
         self.session_shard_manifest_path = str(default_manifest_path()) if self.session_shard_id else _env("SESSION_SHARD_MANIFEST_PATH")
         self.session_shard_target_session_id = shard_target_session_id(
             self.session_shard_id,
@@ -441,7 +441,7 @@ class RunnerEnv:
         # SaaS: prepare_account does not open MT5 by default; set PREPARE_ACCOUNT_LEGACY_MT5=1 to restore old spawn.
         self.prepare_account_legacy_mt5 = _env_bool("PREPARE_ACCOUNT_LEGACY_MT5", False)
 
-        self.spider_root = Path(_env("SPIDER_ROOT", str(find_project_root()))).resolve()
+        self.cntx_root = Path(_env("CNTX_ROOT", str(find_project_root()))).resolve()
         default_bot_trading_root = (find_project_root() / "bot-trading").resolve()
         self.bot_trading_root = str(Path(_env("BOT_TRADING_ROOT", str(default_bot_trading_root))).expanduser().resolve())
         self.runner_bot_catalog_enabled = _env_bool("RUNNER_BOT_CATALOG_ENABLED", True)

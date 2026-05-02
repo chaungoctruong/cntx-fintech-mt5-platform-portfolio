@@ -1,15 +1,49 @@
 from __future__ import annotations
 
 import unittest
+import sys
+import types
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+dotenv_stub = types.ModuleType("dotenv")
+dotenv_stub.dotenv_values = lambda *_args, **_kwargs: {}
+sys.modules.setdefault("dotenv", dotenv_stub)
+
+pydantic_stub = types.ModuleType("pydantic")
+
+
+class _BaseModel:
+    def __init__(self, **kwargs):
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+    def model_dump(self, *_, **__):
+        return dict(self.__dict__)
+
+
+def _field(default=None, default_factory=None, **_kwargs):
+    return default_factory() if default_factory is not None else default
+
+
+def _model_validator(*_args, **_kwargs):
+    def decorator(fn):
+        return fn
+
+    return decorator
+
+
+pydantic_stub.BaseModel = _BaseModel
+pydantic_stub.Field = _field
+pydantic_stub.model_validator = _model_validator
+sys.modules.setdefault("pydantic", pydantic_stub)
 
 from runner.app.worker.bot_runner import mt5_core
 
 
 class MT5CoreRetryTests(unittest.TestCase):
     def test_mt5_spawn_allowed_rejects_session_zero(self) -> None:
-        slot_dir = str(Path("C:/hethongspider/spider-windows/engineer/slots/slot_01"))
+        slot_dir = str(Path("C:/hatang/engineer/slots/slot_01"))
 
         with (
             patch.object(mt5_core, "_current_process_session_id", return_value=0),
@@ -23,7 +57,7 @@ class MT5CoreRetryTests(unittest.TestCase):
         self.assertEqual(reason, "interactive_session_required_for_mt5_spawn")
 
     def test_mt5_spawn_allowed_rejects_session_mismatch(self) -> None:
-        slot_dir = str(Path("C:/hethongspider/spider-windows/engineer/slots/slot_01"))
+        slot_dir = str(Path("C:/hatang/engineer/slots/slot_01"))
 
         with (
             patch.object(mt5_core, "_current_process_session_id", return_value=3),
@@ -104,7 +138,7 @@ class MT5CoreRetryTests(unittest.TestCase):
         self.assertEqual(fake.calls[0]["portable"], True)
         self.assertEqual(fake.calls[0]["timeout"], 5000)
 
-    def test_mt5_initialize_call_falls_back_to_path_only_when_direct_signature_rejected(self) -> None:
+    def test_mt5_initialize_call_does_not_fall_back_to_path_only_when_direct_signature_rejected(self) -> None:
         class FakeMT5:
             def __init__(self) -> None:
                 self.calls = []
@@ -125,12 +159,11 @@ class MT5CoreRetryTests(unittest.TestCase):
                 server="Exness-MT5Trial17",
             )
 
-        self.assertTrue(ok)
-        self.assertGreaterEqual(len(fake.calls), 2)
-        self.assertNotIn("login", fake.calls[-1])
-        self.assertEqual(fake.calls[-1]["path"], "C:/virtual/slot_01/terminal64.exe")
+        self.assertFalse(ok)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("login", fake.calls[0])
 
-    def test_mt5_initialize_call_falls_back_when_direct_credentials_return_false(self) -> None:
+    def test_mt5_initialize_call_does_not_fall_back_when_direct_credentials_return_false(self) -> None:
         class FakeMT5:
             def __init__(self) -> None:
                 self.calls = []
@@ -149,12 +182,42 @@ class MT5CoreRetryTests(unittest.TestCase):
                 server="Exness-MT5Trial17",
             )
 
-        self.assertTrue(ok)
-        self.assertGreaterEqual(len(fake.calls), 2)
+        self.assertFalse(ok)
+        self.assertEqual(len(fake.calls), 1)
         self.assertIn("login", fake.calls[0])
-        self.assertNotIn("login", fake.calls[-1])
-        self.assertEqual(fake.calls[-1]["path"], "C:/virtual/slot_01/terminal64.exe")
         self.assertTrue(all("timeout" in call for call in fake.calls))
+
+    def test_spawn_mt5_subprocess_blocks_dirty_login_without_password(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        log = Mock()
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True)
+            terminal = slot_dir / "terminal64.exe"
+            terminal.write_text("binary", encoding="utf-8")
+            config_path = config_dir / "config.ini"
+            config_path.write_text(
+                "[Common]\r\nLogin=463298561\r\nPassword=\r\nServer=Exness-MT5Trial17\r\nAutoConnect=1\r\n",
+                encoding="utf-16le",
+            )
+
+            with (
+                patch.object(mt5_core, "_mt5_spawn_allowed", return_value=(True, 2, 2, "")),
+                patch.object(mt5_core.subprocess, "Popen") as popen_mock,
+                patch.object(mt5_core, "_mark_slot_unhealthy"),
+            ):
+                ok = mt5_core._spawn_mt5_subprocess(
+                    terminal_path=str(terminal),
+                    slot_dir=str(slot_dir),
+                    config_path=str(config_path),
+                    log=log,
+                )
+
+        self.assertFalse(ok)
+        popen_mock.assert_not_called()
+        log.error.assert_called()
 
     def test_mt5_initialize_call_does_not_use_unbounded_fallback_by_default(self) -> None:
         class FakeMT5:
@@ -260,7 +323,7 @@ class MT5CoreRetryTests(unittest.TestCase):
         with (
             patch.object(mt5_core, "_safe_mt5_init", side_effect=[False, True]),
             patch.object(mt5_core, "_mt5_last_error", side_effect=[(-10001, "IPC send failed"), (None, "")]),
-            patch.object(mt5_core, "_spawn_mt5_subprocess", return_value=True),
+            patch.object(mt5_core, "_spawn_mt5_subprocess", return_value=True) as spawn_mock,
             patch.object(mt5_core, "_shutdown_mt5"),
             patch("runner.app.worker.bot_runner._deps.kill_existing_terminal") as kill_mock,
             patch("runner.app.worker.mt5_surgeon.cleanup_mt5_runtime_state") as runtime_cleanup_mock,
@@ -280,6 +343,7 @@ class MT5CoreRetryTests(unittest.TestCase):
             )
 
         self.assertTrue(ok)
+        self.assertEqual(spawn_mock.call_count, 2)
         kill_mock.assert_called_once_with("C:/virtual/slot_03")
         runtime_cleanup_mock.assert_called_once_with("C:/virtual/slot_03")
         cleanup_mock.assert_called_once_with("C:/virtual/slot_03")
@@ -315,6 +379,39 @@ class MT5CoreRetryTests(unittest.TestCase):
         kill_mock.assert_not_called()
         runtime_cleanup_mock.assert_not_called()
         cleanup_mock.assert_not_called()
+
+    def test_safe_mt5_init_with_retry_requires_terminal_log_ready_before_ipc(self) -> None:
+        log = Mock()
+
+        with (
+            patch.dict(mt5_core.os.environ, {}, clear=True),
+            patch.object(mt5_core, "_safe_mt5_init") as init_mock,
+            patch.object(mt5_core, "_spawn_mt5_subprocess", return_value=True) as spawn_mock,
+            patch.object(mt5_core, "_wait_for_terminal_log_ready", return_value=False) as ready_mock,
+            patch.object(mt5_core, "_latest_terminal_log_cursor", return_value=(None, 0)),
+            patch.object(mt5_core, "_shutdown_mt5"),
+            patch.object(mt5_core.time, "sleep"),
+        ):
+            ok = mt5_core._safe_mt5_init_with_retry(
+                terminal_path="C:/virtual/slot_05/terminal64.exe",
+                slot_dir="C:/virtual/slot_05",
+                timeout_sec=45.0,
+                config_path="C:/virtual/slot_05/config/config.ini",
+                log=log,
+                boot_wait_sec=0.0,
+                max_retries=0,
+                spawn_terminal=True,
+                login=100001,
+                password="unit-demo-password",
+                server="DBGMarkets-Live",
+                log_ready_login=100001,
+                log_ready_server="DBGMarkets-Live",
+            )
+
+        self.assertFalse(ok)
+        spawn_mock.assert_called_once()
+        ready_mock.assert_called_once()
+        init_mock.assert_not_called()
 
     def test_is_ipc_error_treats_ipc_timeout_as_ipc_family(self) -> None:
         self.assertTrue(mt5_core._is_ipc_error(-10005, "IPC timeout"))

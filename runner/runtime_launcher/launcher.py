@@ -93,6 +93,88 @@ class RuntimeLauncher:
         return env
 
     @staticmethod
+    def _requested_broker(command: RunnerCommand) -> str:
+        broker_metadata = dict(command.broker_metadata or {})
+        return str(command.account.broker or broker_metadata.get("broker") or "").strip()
+
+    @staticmethod
+    def _requested_runtime_adapter(command: RunnerCommand, record: SlotRuntimeRecord) -> str:
+        sources = [
+            dict(command.payload or {}),
+            dict(command.strategy_params or {}),
+            dict(command.broker_metadata or {}),
+            dict(record.metadata or {}),
+        ]
+        if command.bot is not None:
+            sources.append(dict(command.bot.resource_hints or {}))
+        for source in sources:
+            for key in ("runtime_adapter", "mt5_runtime_adapter", "execution_adapter", "adapter"):
+                value = str(source.get(key) or "").strip().lower()
+                if value:
+                    return value
+        return ""
+
+    def _bridge_adapter_requested(self, command: RunnerCommand, record: SlotRuntimeRecord) -> bool:
+        adapter = self._requested_runtime_adapter(command, record)
+        return adapter in {"mt5_side_bridge", "mt5_bridge", "bridge", "cntx_mt5_bridge"}
+
+    def _validate_ipc_ready_for_launch(self, command: RunnerCommand, record: SlotRuntimeRecord) -> None:
+        if not bool(getattr(self._env, "require_ipc_ready_for_start", True)):
+            return
+        # Defense in depth for the product contract:
+        # verified account credentials in PostgreSQL are not enough to START.
+        # The runtime slot must already be owned by its resident worker and
+        # proven IPC-ready for this broker/server before any bot process is
+        # launched against the exact terminal64.exe path.
+        if record.state.value in {"DEGRADED", "BROKEN", "REJECTED", "REBUILDING"}:
+            raise RuntimeError("slot_degraded" if record.state.value == "DEGRADED" else f"slot_unavailable_state:{record.state.value}")
+        if record.state.value not in {"IPC_READY", "WARM_IDLE", "READY", "STOPPED", "PREPARING"}:
+            raise RuntimeError("slot_not_ipc_ready")
+        bridge_requested = self._bridge_adapter_requested(command, record)
+        if bridge_requested:
+            if not bool(record.metadata.get("bridge_ready", False)):
+                raise RuntimeError("slot_bridge_not_ready")
+        elif not bool(record.metadata.get("ipc_ready", False)):
+            raise RuntimeError("slot_not_ipc_ready")
+        if bool(getattr(self._env, "require_resident_worker_for_start", True)):
+            if not bool(record.metadata.get("resident_worker_owner", False)):
+                raise RuntimeError("slot_resident_worker_missing")
+            if int(record.metadata.get("resident_worker_pid") or 0) <= 0:
+                raise RuntimeError("slot_resident_worker_missing")
+            freshness_sec = float(getattr(self._env, "resident_worker_freshness_sec", 0.0) or 0.0)
+            if freshness_sec > 0.0:
+                try:
+                    heartbeat_at = float(record.metadata.get("resident_worker_heartbeat_at") or 0.0)
+                except Exception:
+                    heartbeat_at = 0.0
+                if heartbeat_at <= 0.0 or (time.time() - heartbeat_at) > freshness_sec:
+                    raise RuntimeError("slot_resident_worker_stale")
+        requested_broker = self._requested_broker(command).lower()
+        slot_broker = str(record.metadata.get("broker") or "").strip().lower()
+        if requested_broker and slot_broker and requested_broker != slot_broker:
+            raise RuntimeError("slot_broker_mismatch")
+        requested_server = str(command.server or "").strip().lower()
+        slot_server = str(record.metadata.get("server") or "").strip().lower()
+        if requested_server and slot_server and requested_server != slot_server:
+            raise RuntimeError("slot_broker_mismatch")
+        freshness_sec = float(getattr(self._env, "ipc_ready_freshness_sec", 0.0) or 0.0)
+        if freshness_sec > 0.0:
+            try:
+                if bridge_requested:
+                    last_health = float(
+                        record.metadata.get("last_bridge_healthcheck_at")
+                        or record.metadata.get("bridge_heartbeat_at")
+                        or record.metadata.get("bridge_ready_at")
+                        or 0.0
+                    )
+                else:
+                    last_health = float(record.metadata.get("last_ipc_healthcheck_at") or 0.0)
+            except Exception:
+                last_health = 0.0
+            if last_health <= 0.0 or (time.time() - last_health) > freshness_sec:
+                raise RuntimeError("slot_bridge_ready_stale" if bridge_requested else "slot_ipc_ready_stale")
+
+    @staticmethod
     def _coerce_symbols(value: Any) -> list[str]:
         if isinstance(value, (list, tuple, set)):
             raw_items = list(value)
@@ -904,6 +986,7 @@ class RuntimeLauncher:
         return payload
 
     def launch_start(self, command: RunnerCommand, record: SlotRuntimeRecord) -> RuntimeLaunchResult:
+        self._validate_ipc_ready_for_launch(command, record)
         profile_id = command.profile_id
         path = self._active_job_path(profile_id)
         handoff_required, target_session_id = self._interactive_handoff_decision()

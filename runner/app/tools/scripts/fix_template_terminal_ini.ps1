@@ -8,7 +8,7 @@ param(
 
 if (-not $TemplatePath -or -not (Test-Path $TemplatePath)) {
     Write-Host "[ERROR] TEMPLATES_ROOT chua set hoac thu muc khong ton tai." -ForegroundColor Red
-    Write-Host "  Vi du: `$env:TEMPLATES_ROOT = 'C:\he_thong_spider\mt5_template'" -ForegroundColor Yellow
+    Write-Host "  Vi du: `$env:TEMPLATES_ROOT = 'C:\hatang\mt5_template'" -ForegroundColor Yellow
     exit 1
 }
 

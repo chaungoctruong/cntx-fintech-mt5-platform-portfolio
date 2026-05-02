@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - psutil is available in production requ
     psutil = None
 
 from runner.app.shared.config import RunnerEnv
+from runner.app.shared.mt5_credential_state import detect_dirty_mt5_credential_state
 from runner.app.shared.mt5_bootstrap_contract import (
     clear_slot_execution_artifacts,
     initialize_mt5_with_retry as _safe_mt5_init_with_retry,
@@ -729,6 +730,16 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
             payload["reason"] = template_error
             self._set_phase(payload, "terminal_template_invalid", terminal_template_error=template_error)
             return payload
+        credential_state = detect_dirty_mt5_credential_state(Path(slot_dir) / "config" / "config.ini")
+        if credential_state.is_dirty:
+            payload["reason"] = "mt5_dirty_credential_state"
+            self._set_phase(
+                payload,
+                "mt5_dirty_credential_state",
+                credential_state=credential_state.status,
+                credential_state_reason=credential_state.reason,
+            )
+            return payload
 
         def remaining(default_sec: float, *, min_required_sec: float = 0.5, phase: str = "verification_hard_timeout") -> float | None:
             value = self._deadline_remaining_sec(deadline_at, default_sec=default_sec)
@@ -792,9 +803,9 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                     kill_terminal_on_retry=False,
                     cleanup_on_ipc_retry=False,
                     spawn_terminal=not terminal_was_running,
-                    login=None,
-                    password="",
-                    server="",
+                    login=login,
+                    password=password,
+                    server=server,
                 )
             if not initialized:
                 last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
@@ -932,6 +943,16 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
 
         try:
             config_path = str((Path(slot_dir) / "config" / "config.ini").resolve())
+            credential_state = detect_dirty_mt5_credential_state(config_path)
+            if credential_state.is_dirty:
+                payload["reason"] = "mt5_dirty_credential_state"
+                self._set_phase(
+                    payload,
+                    "mt5_dirty_credential_state",
+                    credential_state=credential_state.status,
+                    credential_state_reason=credential_state.reason,
+                )
+                return payload
             configured_init_timeout_sec = max(
                 float(self._env.mt5_boot_timeout_sec),
                 float(getattr(self._env, "verification_mt5_init_timeout_sec", self._env.mt5_boot_timeout_sec)),
@@ -967,16 +988,21 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                         self._set_phase(payload, "warm_attach_skipped_for_terminal_log_fast_path", terminal_running=True)
                     elif terminal_was_running and not warm_attach:
                         self._set_phase(payload, "warm_attach_skipped", terminal_running=True)
+                    # A sanitized package may show MT5's first-run Open an
+                    # Account wizard if launched path-only. Verification must
+                    # attach through the owning worker terminal with runtime
+                    # credentials, then verify terminal_info/account_info,
+                    # instead of waiting for or clicking through MT5 UI.
                     if warm_attach and login and password and server:
                         self._set_phase(
                             payload,
                             "mt5_initialize",
                             config_path=config_path,
-                            mt5_init_mode="warm_attach_path_only_then_login",
+                            mt5_init_mode="warm_attach_direct_credentials_then_login",
                         )
                         with self._trace_step(
                             payload,
-                            "mt5_initialize_warm_attach_path_only",
+                            "mt5_initialize_warm_attach_direct_credentials",
                             terminal_running=True,
                             timeout_sec=warm_attach_timeout_sec,
                         ):
@@ -990,38 +1016,17 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                                 max_retries=0,
                                 kill_terminal_on_retry=False,
                                 spawn_terminal=False,
-                                login=None,
-                                password="",
-                                server="",
+                                login=login,
+                                password=password,
+                                server=server,
                             )
                         if not initialized:
                             direct_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
-                            self._set_phase(payload, "warm_attach_path_only_failed", mt5_last_error=direct_error)
+                            self._set_phase(payload, "warm_attach_direct_credentials_failed", mt5_last_error=direct_error)
                     elif warm_attach:
-                        self._set_phase(payload, "mt5_initialize", config_path=config_path, mt5_init_mode="warm_attach")
-                        with self._trace_step(
-                            payload,
-                            "mt5_initialize_warm_attach",
-                            terminal_running=True,
-                            timeout_sec=warm_attach_timeout_sec,
-                        ):
-                            initialized = _safe_mt5_init_with_retry(
-                                terminal_path=terminal_path,
-                                slot_dir=slot_dir,
-                                timeout_sec=warm_attach_timeout_sec,
-                                config_path=config_path,
-                                log=log,
-                                boot_wait_sec=self._env.mt5_init_boot_wait_sec,
-                                max_retries=0,
-                                kill_terminal_on_retry=False,
-                                spawn_terminal=False,
-                                login=None,
-                                password="",
-                                server="",
-                            )
-                        if not initialized:
-                            last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
-                            self._set_phase(payload, "warm_attach_failed", mt5_last_error=last_error)
+                        payload["reason"] = "missing_mt5_credentials"
+                        self._set_phase(payload, "missing_mt5_credentials")
+                        return payload
 
                     if not initialized:
                         template_error = self._template_terminal_error(self._env.templates_root)
@@ -1114,9 +1119,9 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                                 slot_dir,
                                 config_path,
                                 log,
-                                login=None,
-                                password="",
-                                server="",
+                                login=login,
+                                password=password,
+                                server=server,
                             )
                             if spawned:
                                 self._set_phase(payload, "terminal_log_fast_path_wait")
@@ -1165,9 +1170,9 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                                 kill_terminal_on_retry=False,
                                 cleanup_on_ipc_retry=False,
                                 spawn_terminal=True,
-                                login=None,
-                                password="",
-                                server="",
+                                login=login,
+                                password=password,
+                                server=server,
                             )
                     if not initialized:
                         last_error = self._stringify_mt5_error(mt5.last_error() if mt5 is not None else None)
@@ -1301,7 +1306,8 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
             "terminal_path": terminal_path,
         }
         if not login or not password or not server:
-            payload["reason"] = "account_bundle_incomplete"
+            payload["reason"] = "missing_mt5_credentials"
+            payload["phase"] = "missing_mt5_credentials"
             return payload
         if self._subprocess_enabled():
             return self._verify_in_subprocess(bundle)

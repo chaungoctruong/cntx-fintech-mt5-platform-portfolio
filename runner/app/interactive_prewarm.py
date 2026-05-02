@@ -23,10 +23,12 @@ try:
     from shared.config import RunnerEnv, ensure_required_env, load_env
     from runner_live_status import _current_process_session_id, _pid_session_id, _policy_target_session_id, _session_is_allowed
     from session_shards import current_report_suffix, current_shard_name, suffixed_path
+    from shared.mt5_credential_state import detect_dirty_mt5_credential_state
     from worker.parking_policy import record_parking_state, slot_allows_parking
     from worker.mt5_surgeon import kill_existing_terminal, prepare_files, sanitize_slot_for_warm_prewarm
 except Exception:
     from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
+    from runner.app.shared.mt5_credential_state import detect_dirty_mt5_credential_state
     from runner.app.runner_live_status import (
         _current_process_session_id,
         _pid_session_id,
@@ -136,8 +138,20 @@ def _find_running_pid(terminal_path: Path) -> int | None:
     return None
 
 
+def _minimized_startupinfo() -> subprocess.STARTUPINFO | None:
+    if os.name != "nt":
+        return None
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 2  # SW_SHOWMINIMIZED
+    return startupinfo
+
+
 def _launch_terminal(slot_dir: Path) -> None:
     terminal = slot_dir / "terminal64.exe"
+    credential_state = detect_dirty_mt5_credential_state(slot_dir / "config" / "config.ini")
+    if credential_state.is_dirty:
+        raise RuntimeError(f"mt5_dirty_credential_state:{credential_state.status}:{credential_state.reason}")
     cmd = [
         str(terminal),
         "/portable",
@@ -149,6 +163,7 @@ def _launch_terminal(slot_dir: Path) -> None:
         cwd=str(slot_dir),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        startupinfo=_minimized_startupinfo(),
     )
 
 

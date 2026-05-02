@@ -416,7 +416,7 @@ try {
     if (Test-SshRemote $RemoteUrl) {
         $keyPath = Resolve-SshKeyPath -Root $root
         if (-not $keyPath) {
-            Stop-Release "SSH remote selected but deploy key was not found. Add -SshKeyPath or create C:\hethongspider\.ssh\hethongwindownsmt5_deploy_key." 8
+            Stop-Release "SSH remote selected but deploy key was not found. Add -SshKeyPath or create C:\hatang\.ssh\hethongwindownsmt5_deploy_key." 8
         }
         $knownHosts = Join-Path (Split-Path -Parent $keyPath) "known_hosts"
         $env:GIT_SSH_COMMAND = ('ssh -i "{0}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="{1}"' -f $keyPath, $knownHosts)

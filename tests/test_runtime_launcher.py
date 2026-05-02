@@ -201,7 +201,7 @@ class RuntimeLauncherTests(unittest.TestCase):
             launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
             command = build_command()
             record = self._record_for(command)
-            record.terminal_path = "C:/hatang/engineer/templates/exness/terminal64.exe"
+            record.terminal_path = "C:/hatang/engineer/templates/not-a-slot/terminal64.exe"
 
             with patch("runner.app.worker.mt5_surgeon.kill_existing_terminal") as kill_mock:
                 launcher.stop(record, keep_sticky=True)
@@ -210,7 +210,7 @@ class RuntimeLauncherTests(unittest.TestCase):
 
     def test_env_parses_always_on_slots(self) -> None:
         with runner_test_env(
-            max_slots=5,
+            max_slots=10,
             extra_env={
                 "RUNNER_ALWAYS_ON_SLOTS_ENABLED": "1",
                 "RUNNER_ALWAYS_ON_SLOT_IDS": "slot_01,2,slot-03,9",
@@ -247,6 +247,29 @@ class RuntimeLauncherTests(unittest.TestCase):
                 "MT5_INSTANCES_DIR": "C:/runner/slots",
                 "RUNNER_ALWAYS_ON_SLOTS_ENABLED": "1",
                 "RUNNER_ALWAYS_ON_SLOT_IDS": "slot_01",
+            }
+        ) as (env, _root):
+            process_manager = ProcessManager(env, logging.getLogger("process-manager-test"))
+            process_manager._profile_to_slot_pid["acc-01"] = ("slot_01", 1234)
+            process_manager._slot_to_profile["slot_01"] = "acc-01"
+            process_manager._account_slot_map["acc-01"] = "slot_01"
+
+            with patch("runner.app.orchestrator.process_manager.terminate_worker") as terminate_mock:
+                stopped = process_manager.stop_by_profile("acc-01")
+
+            self.assertTrue(stopped)
+            expected_terminal = str(Path("C:/runner/slots/slot_01/terminal64.exe").resolve())
+            terminate_mock.assert_called_once_with(
+                1234,
+                kill_tree=True,
+                preserve_exe_paths=[expected_terminal],
+            )
+
+    def test_process_manager_preserves_slot_terminal_when_kill_terminal_on_stop_disabled(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "MT5_INSTANCES_DIR": "C:/runner/slots",
+                "KILL_TERMINAL_ON_STOP": "0",
             }
         ) as (env, _root):
             process_manager = ProcessManager(env, logging.getLogger("process-manager-test"))

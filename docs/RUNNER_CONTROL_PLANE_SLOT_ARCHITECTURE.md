@@ -1,6 +1,8 @@
 # Runner Control Plane And Slot Architecture
 
-This document is the target architecture for Spider AI MT5 execution. It defines the boundary between the Linux control plane, Redis queues, Windows runner nodes, MT5 slots, bot workers, sticky slot policy, and parking account behavior.
+This document is the target architecture for CNTx labs MT5 execution. It defines the boundary between the Linux control plane, Redis queues, Windows runner nodes, MT5 slots, bot workers, sticky slot policy, and parking account behavior.
+
+See also [docs/adr/ADR-004-ACCOUNT-VERIFY-START-WORKER-OWNERSHIP.md](C:/hatang/docs/adr/ADR-004-ACCOUNT-VERIFY-START-WORKER-OWNERSHIP.md) for the accepted rule that account verification stores credential evidence, while `START_BOT` is the only phase that binds a user account to a runtime slot.
 
 ## System Topology
 
@@ -94,10 +96,13 @@ The active bot worker owns the slot lifecycle from account context to bot runtim
 - receives the account login/password/server from the hydrated `START_BOT` payload
 - takes the per-slot terminal lock
 - prepares/attaches the exact slot MT5 terminal path
-- performs `mt5.initialize`, `mt5.login`, `account_info`, and broker readiness checks
+- performs credential-first `mt5.initialize(path=terminal_path, login=..., password=..., server=..., portable=True)`, `mt5.login`, `account_info`, and broker readiness checks
+- verifies `account_info.login == expected_login` before reporting runtime ready
 - hosts the inline execution bridge and then runs the selected bot package
 
-For this Windows runner, runtime MT5 terminals are always-on for `slot_01` through `slot_05`, but idle bot workers are not. The five terminal processes stay alive under the interactive warm guard. `START_BOT` attaches a per-slot worker to the selected terminal and logs in the user account. `STOP_BOT` stops the worker process tree and clears active runtime artifacts, while preserving only the exact per-slot terminal process. The template terminal is separate and remains online for account verification.
+Verification success is not runtime ownership. A verified account means Linux may store the encrypted credential and allow a later deployment; it does not mean a runtime terminal is holding the user's session.
+
+For this Windows runner, runtime MT5 terminals may be kept always-on as a warm pool, but idle bot workers are not. Warm terminal count is not user capacity. Capacity is the count of slots that are resident-owned, fresh, broker/server matched, and `ipc_ready=true` or `bridge_ready=true`. `START_BOT` attaches a per-slot worker to the selected terminal and logs in the user account from the hydrated runtime command. `STOP_BOT` stops the worker process tree and clears active runtime artifacts, while preserving only the exact per-slot terminal process when warm policy allows. The template terminal is separate and remains online for account verification.
 
 One active account maps to exactly:
 
@@ -207,6 +212,8 @@ Verification must not use local-only shortcuts when product readiness is being p
 
 Verification is template-first: it checks whether the user-provided account can log in before a bot runtime slot is allocated. With `RUNNER_TEMPLATE_VERIFICATION_NO_KILL=1`, the template worker takes a per-terminal lock, attaches to the existing template MT5, and must not kill or rebuild it during verification. A successful verification does not create sticky slot ownership. The runtime slot is selected later during `START_BOT`.
 
+On success, Linux stores the account credential encrypted in PostgreSQL and marks the account verified. On failure, Linux must not keep a usable account credential. Windows verification must not be treated as a held MT5 user session.
+
 ## Start Bot Flow
 
 ```text
@@ -215,8 +222,9 @@ User starts bot
    v
 Linux backend_ai
    |
-   |-- validate subscription / account / bot config
-   |-- scheduler chooses runner + slot
+   |-- validate subscription / verified account / bot config
+   |-- reject duplicate active deployment for the same account
+   |-- scheduler chooses runner + sticky IPC_READY slot
    |
    v
 Redis -> mt5:runner:{runner_id}:commands
@@ -226,14 +234,17 @@ Windows runner pulls command
    |
    |-- start per-slot bot worker
    |-- worker locks and attaches exact slot MT5 terminal
-   |-- worker logs in account from login/password/server
+   |-- worker logs in account from login/password/server in the command
+   |-- worker verifies terminal_info and account_info.login match
    |-- worker loads bot config and hosts inline execution bridge
    |
    v
 ACTIVE
 ```
 
-The Mini App should see `ACTIVE` only after Windows has attached the correct MT5 slot, started the correct bot worker, and sent the result/event callback.
+The Mini App should see `ACTIVE` only after Windows has attached the correct MT5 slot, started the correct bot worker, verified the expected account, and sent the result/event callback.
+
+If the worker hits repeated MT5 IPC errors such as `-10003` or `-10005`, the slot must be marked `DEGRADED` or `REJECTED` and kept out of the user pool. The raw IPC error must not become an ambiguous user-facing bot failure.
 
 ## Stop Bot Flow
 

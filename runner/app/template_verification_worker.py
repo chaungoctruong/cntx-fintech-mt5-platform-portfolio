@@ -31,7 +31,14 @@ from runner.app.interactive_verification_handoff import (
 )
 from runner.app.runner_live_status import _current_process_session_id, _session_is_allowed
 from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
-from runner.control_plane.verification import AccountVerifier, _terminal_log_offset, _wait_for_terminal_login_log
+from runner.app.shared.mt5_credential_state import detect_dirty_mt5_credential_state
+from runner.control_plane.verification import (
+    AccountVerifier,
+    _template_terminal_lock,
+    _template_terminal_lock_path,
+    _terminal_log_offset,
+    _wait_for_terminal_login_log,
+)
 
 log = logging.getLogger("runner.template_verification_worker")
 
@@ -181,13 +188,15 @@ def _status_path(env: RunnerEnv, job_id: str = "") -> Path:
 def _safe_request_summary(env: RunnerEnv, request: dict[str, Any]) -> dict[str, Any]:
     bundle = dict(request.get("bundle") or {})
     account = dict(bundle.get("account") or {})
+    terminal_path, terminal_path_source = _template_terminal_path_for_request(env, request)
     return {
         "account_id": str(request.get("account_id") or bundle.get("account_id") or account.get("account_id") or "").strip(),
         "slot_id": str(request.get("slot_id") or bundle.get("slot_id") or "").strip(),
         "runner_id": str(bundle.get("runner_id") or env.node_id),
-        "login": str(account.get("login") or bundle.get("login") or "").strip(),
+        "login": _mask_login(str(account.get("login") or bundle.get("login") or "").strip()),
         "server": str(account.get("server") or bundle.get("server") or "").strip(),
-        "terminal_path": str(getattr(env, "template_terminal_path", "") or ""),
+        "terminal_path": terminal_path,
+        "terminal_path_source": terminal_path_source,
     }
 
 
@@ -289,6 +298,174 @@ def _request_account(request: dict[str, Any]) -> tuple[dict[str, Any], dict[str,
     return bundle, merged
 
 
+def _env_token(value: object) -> str:
+    raw = str(value or "").strip().upper()
+    token = "".join(ch if ch.isalnum() else "_" for ch in raw)
+    while "__" in token:
+        token = token.replace("__", "_")
+    return token.strip("_")
+
+
+def _split_path_pool(raw: object) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for item in str(raw or "").replace(";", ",").split(","):
+        path = str(item or "").strip().strip('"')
+        if not path:
+            continue
+        try:
+            resolved = str(Path(path).expanduser().resolve())
+        except Exception:
+            resolved = path
+        key = resolved.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        paths.append(resolved)
+    return paths
+
+
+def _template_terminal_path_candidates_for_request(env: RunnerEnv, request: dict[str, Any]) -> list[tuple[str, str]]:
+    bundle, account = _request_account(request)
+    broker = str(account.get("broker") or bundle.get("broker") or "").strip()
+    server = str(account.get("server") or bundle.get("server") or "").strip()
+
+    pool_env_names: list[str] = []
+    single_env_names: list[str] = []
+    server_token = _env_token(server)
+    broker_token = _env_token(broker)
+    if server_token:
+        pool_env_names.extend(
+            [
+                f"RUNNER_TEMPLATE_TERMINAL_PATH_POOL_SERVER_{server_token}",
+                f"RUNNER_TEMPLATE_TERMINAL_PATH_POOL_{server_token}",
+            ]
+        )
+        single_env_names.extend(
+            [
+                f"RUNNER_TEMPLATE_TERMINAL_PATH_SERVER_{server_token}",
+                f"RUNNER_TEMPLATE_TERMINAL_PATH_{server_token}",
+            ]
+        )
+        server_prefix = server_token.split("_", 1)[0]
+        if server_prefix and server_prefix != server_token:
+            pool_env_names.append(f"RUNNER_TEMPLATE_TERMINAL_PATH_POOL_{server_prefix}")
+            single_env_names.append(f"RUNNER_TEMPLATE_TERMINAL_PATH_{server_prefix}")
+    if broker_token:
+        pool_env_names.extend(
+            [
+                f"RUNNER_TEMPLATE_TERMINAL_PATH_POOL_BROKER_{broker_token}",
+                f"RUNNER_TEMPLATE_TERMINAL_PATH_POOL_{broker_token}",
+            ]
+        )
+        single_env_names.extend(
+            [
+                f"RUNNER_TEMPLATE_TERMINAL_PATH_BROKER_{broker_token}",
+                f"RUNNER_TEMPLATE_TERMINAL_PATH_{broker_token}",
+            ]
+        )
+
+    candidates: list[tuple[str, str]] = []
+    seen_env: set[str] = set()
+    seen_paths: set[str] = set()
+
+    def add_candidate(path: str, source: str) -> None:
+        try:
+            resolved = str(Path(path).expanduser().resolve())
+        except Exception:
+            resolved = str(path or "").strip()
+        if not resolved:
+            return
+        key = resolved.lower()
+        if key in seen_paths:
+            return
+        seen_paths.add(key)
+        candidates.append((resolved, source))
+
+    for env_name in pool_env_names:
+        if env_name in seen_env:
+            continue
+        seen_env.add(env_name)
+        raw = str(os.getenv(env_name) or "").strip()
+        if raw:
+            for path in _split_path_pool(raw):
+                add_candidate(path, env_name)
+
+    for env_name in single_env_names:
+        if env_name in seen_env:
+            continue
+        seen_env.add(env_name)
+        raw = str(os.getenv(env_name) or "").strip()
+        if raw:
+            add_candidate(raw, env_name)
+
+    configured = str(getattr(env, "template_terminal_path", "") or "").strip()
+    if configured:
+        add_candidate(configured, "RUNNER_TEMPLATE_TERMINAL_PATH")
+    else:
+        add_candidate(str((Path(env.templates_root).resolve() / "terminal64.exe").resolve()), "TEMPLATES_ROOT")
+    return candidates
+
+
+def _template_terminal_lock_busy(env: RunnerEnv, terminal_path: str) -> bool:
+    try:
+        return _template_terminal_lock_path(env, terminal_path).is_file()
+    except Exception:
+        return False
+
+
+def _template_terminal_path_for_request(env: RunnerEnv, request: dict[str, Any]) -> tuple[str, str]:
+    candidates = _template_terminal_path_candidates_for_request(env, request)
+    for terminal_path, source in candidates:
+        if not _template_terminal_lock_busy(env, terminal_path):
+            return terminal_path, source
+    if candidates:
+        return candidates[0]
+    return str((Path(env.templates_root).resolve() / "terminal64.exe").resolve()), "TEMPLATES_ROOT"
+
+
+@contextmanager
+def _template_terminal_lane_lock(env: RunnerEnv, request: dict[str, Any]):
+    candidates = _template_terminal_path_candidates_for_request(env, request)
+    last_error: Exception | None = None
+    quick_timeout_sec = 0.05
+    for terminal_path, source in candidates:
+        if not Path(terminal_path).is_file():
+            continue
+        try:
+            with _template_terminal_lock(
+                env,
+                terminal_path,
+                timeout_sec=quick_timeout_sec,
+                stale_sec=float(getattr(env, "template_terminal_lock_stale_sec", 120.0) or 120.0),
+            ) as lock_path:
+                yield terminal_path, source, lock_path
+                return
+        except TimeoutError as exc:
+            last_error = exc
+            continue
+
+    if not candidates:
+        yield str((Path(env.templates_root).resolve() / "terminal64.exe").resolve()), "TEMPLATES_ROOT", ""
+        return
+
+    terminal_path, source = candidates[0]
+    try:
+        timeout_sec = max(0.2, float(getattr(env, "template_terminal_lock_timeout_sec", 7.0) or 7.0))
+        with _template_terminal_lock(
+            env,
+            terminal_path,
+            timeout_sec=timeout_sec,
+            stale_sec=float(getattr(env, "template_terminal_lock_stale_sec", 120.0) or 120.0),
+        ) as lock_path:
+            yield terminal_path, source, lock_path
+            return
+    except TimeoutError:
+        if last_error is not None:
+            raise last_error
+        raise
+
+
 def _request_timeout_sec(env: RunnerEnv, request: dict[str, Any]) -> float:
     callback_reserve_sec = 0.5
     try:
@@ -368,126 +545,169 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
     server = str(account.get("server") or "").strip()
     broker = str(account.get("broker") or bundle.get("broker") or "").strip()
     account_id = str(request.get("account_id") or bundle.get("account_id") or account.get("account_id") or "").strip()
-    terminal_path = str(getattr(env, "template_terminal_path", "") or "").strip()
-    if not terminal_path:
-        terminal_path = str((Path(env.templates_root).resolve() / "terminal64.exe").resolve())
-    slot_dir = str(Path(terminal_path).resolve().parent)
-    config_path = str((Path(slot_dir) / "Config" / "config.ini").resolve())
-    result = {
-        "account_id": account_id,
-        "slot_id": _template_slot_id(env),
-        "runner_id": env.node_id,
-        "broker": broker,
-        "server": server,
-        "login": login,
-        "verified": False,
-        "reason": "",
-        "phase": "template_terminal_log_start",
-        "terminal_path": terminal_path,
-        "verification_method": "template_terminal_log",
-        "template_no_kill": True,
-        "worker_model": "one_worker_one_template_terminal",
-    }
-    if not login or not password or not server:
-        result.update(reason="account_bundle_incomplete", phase="account_bundle_incomplete")
-        return result
-    if not Path(terminal_path).is_file():
-        result.update(reason="template_terminal_missing", phase="template_terminal_missing")
-        return result
-
-    remaining_sec = _request_timeout_sec(env, request)
-    if remaining_sec <= 0.5:
-        result.update(reason="verification_hard_timeout", phase="verification_hard_timeout")
-        return result
-
-    recycled_pids: list[int] = []
-    if _recycle_worker_terminal_enabled(terminal_path):
-        recycled_pids = _stop_exact_terminal(terminal_path)
-        if recycled_pids:
-            time.sleep(0.5)
-
-    _write_status(
-        env,
-        "template_terminal_log_prepare",
-        job_id=job_id,
-        request=request,
-        terminal_path=terminal_path,
-        recycled_pids=recycled_pids,
-    )
-    write_config_ini(terminal_path, login=int(login), password=password, server=server, warm_mode=False)
-    patch_terminal_ini(terminal_path, warm_mode=False)
-    write_common_login_ini(
-        terminal_path,
-        login=login,
-        password=password,
-        server=server,
-        autoconnect=True,
-        experts_enabled=False,
-    )
-
-    offset = _terminal_log_offset(slot_dir)
-    log_timeout_sec = max(0.5, min(remaining_sec, float(getattr(env, "verification_terminal_log_timeout_sec", 20.0) or 20.0)))
-    _write_status(
-        env,
-        "template_terminal_log_spawn",
-        job_id=job_id,
-        request=request,
-        terminal_path=terminal_path,
-        terminal_log_offset=offset,
-        terminal_log_timeout_sec=log_timeout_sec,
-    )
     try:
-        subprocess.Popen(
-            [terminal_path, "/portable", f"/config:{config_path}", "/nobanner"],
-            cwd=slot_dir,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        lane_context = _template_terminal_lane_lock(env, request)
+        terminal_path, terminal_path_source, terminal_lock_path = lane_context.__enter__()
+    except TimeoutError:
+        return {
+            "account_id": account_id,
+            "slot_id": _template_slot_id(env),
+            "runner_id": env.node_id,
+            "broker": broker,
+            "server": server,
+            "login": login,
+            "verified": False,
+            "reason": "template_terminal_lock_timeout",
+            "phase": "template_terminal_lock_timeout",
+            "verification_method": "template_terminal_log",
+            "template_no_kill": True,
+            "worker_model": "one_worker_one_template_terminal",
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+        }
+    try:
+        slot_dir = str(Path(terminal_path).resolve().parent)
+        config_path = str((Path(slot_dir) / "Config" / "config.ini").resolve())
+        result = {
+            "account_id": account_id,
+            "slot_id": _template_slot_id(env),
+            "runner_id": env.node_id,
+            "broker": broker,
+            "server": server,
+            "login": login,
+            "verified": False,
+            "reason": "",
+            "phase": "template_terminal_log_start",
+            "terminal_path": terminal_path,
+            "terminal_path_source": terminal_path_source,
+            "template_terminal_lock_path": terminal_lock_path,
+            "verification_method": "template_terminal_log",
+            "template_no_kill": True,
+            "worker_model": "one_worker_one_template_terminal",
+        }
+        if not login or not password or not server:
+            result.update(reason="missing_mt5_credentials", phase="missing_mt5_credentials")
+            return result
+        if not Path(terminal_path).is_file():
+            result.update(reason="template_terminal_missing", phase="template_terminal_missing")
+            return result
+
+        remaining_sec = _request_timeout_sec(env, request)
+        if remaining_sec <= 0.5:
+            result.update(reason="verification_hard_timeout", phase="verification_hard_timeout")
+            return result
+
+        recycled_pids: list[int] = []
+        if _recycle_worker_terminal_enabled(terminal_path):
+            recycled_pids = _stop_exact_terminal(terminal_path)
+            if recycled_pids:
+                time.sleep(0.5)
+
+        _write_status(
+            env,
+            "template_terminal_log_prepare",
+            job_id=job_id,
+            request=request,
+            terminal_path=terminal_path,
+            terminal_path_source=terminal_path_source,
+            template_terminal_lock_path=terminal_lock_path,
+            recycled_pids=recycled_pids,
         )
-    except Exception as exc:
-        result.update(
-            reason=f"template_terminal_spawn_failed:{exc}",
-            phase="template_terminal_spawn_failed",
-            elapsed_ms=int((time.monotonic() - started) * 1000),
+        write_config_ini(terminal_path, login=int(login), password=password, server=server, warm_mode=False)
+        patch_terminal_ini(terminal_path, warm_mode=False)
+        write_common_login_ini(
+            terminal_path,
+            login=login,
+            password=password,
+            server=server,
+            autoconnect=True,
+            experts_enabled=False,
+        )
+
+        offset = _terminal_log_offset(slot_dir)
+        log_timeout_sec = max(0.5, min(remaining_sec, float(getattr(env, "verification_terminal_log_timeout_sec", 20.0) or 20.0)))
+        _write_status(
+            env,
+            "template_terminal_log_spawn",
+            job_id=job_id,
+            request=request,
+            terminal_path=terminal_path,
+            terminal_path_source=terminal_path_source,
+            terminal_log_offset=offset,
+            terminal_log_timeout_sec=log_timeout_sec,
+        )
+        credential_state = detect_dirty_mt5_credential_state(config_path)
+        if credential_state.is_dirty:
+            result.update(
+                reason="mt5_dirty_credential_state",
+                phase="mt5_dirty_credential_state",
+                credential_state=credential_state.status,
+                credential_state_reason=credential_state.reason,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+            _write_status(
+                env,
+                "template_terminal_log_dirty_credential_state",
+                job_id=job_id,
+                request=request,
+                terminal_path=terminal_path,
+                credential_state=credential_state.status,
+                credential_state_reason=credential_state.reason,
+            )
+            return result
+        try:
+            subprocess.Popen(
+                [terminal_path, "/portable", f"/config:{config_path}", "/nobanner"],
+                cwd=slot_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            result.update(
+                reason=f"template_terminal_spawn_failed:{exc}",
+                phase="template_terminal_spawn_failed",
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+            return result
+
+        status, line, elapsed_ms = _wait_for_terminal_login_log(
+            slot_dir=slot_dir,
+            login=login,
+            server=server,
+            offset=offset,
+            timeout_sec=log_timeout_sec,
+        )
+        result["terminal_log_elapsed_ms"] = elapsed_ms
+        result["terminal_log_line"] = line
+        result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        if status == "authorized":
+            result.update(verified=True, reason="ok", phase="verified")
+        elif status == "auth_failed":
+            result.update(reason="authorization_failed", phase="mt5_login_failed")
+        else:
+            # MT5 build 5833 stays silent on bad credentials: it neither writes
+            # "authorization failed" to the daily log nor pops a top-level dialog
+            # within the verify deadline. A successful auto-login always emits
+            # "'<login>' authorized on <server>" within ~3s, so an empty log at
+            # the deadline is a reliable negative result on a healthy VPS.
+            result.update(
+                reason="authorization_failed",
+                phase="mt5_login_failed",
+                failure_inferred_from_silence=True,
+            )
+        _write_status(
+            env,
+            str(result.get("phase") or "template_terminal_log_done"),
+            job_id=job_id,
+            request=request,
+            terminal_path=terminal_path,
+            verified=bool(result.get("verified")),
+            result_reason=str(result.get("reason") or ""),
+            terminal_log_elapsed_ms=elapsed_ms,
+            elapsed_ms=result["elapsed_ms"],
         )
         return result
-
-    status, line, elapsed_ms = _wait_for_terminal_login_log(
-        slot_dir=slot_dir,
-        login=login,
-        server=server,
-        offset=offset,
-        timeout_sec=log_timeout_sec,
-    )
-    result["terminal_log_elapsed_ms"] = elapsed_ms
-    result["terminal_log_line"] = line
-    result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
-    if status == "authorized":
-        result.update(verified=True, reason="ok", phase="verified")
-    elif status == "auth_failed":
-        result.update(reason="authorization_failed", phase="mt5_login_failed")
-    else:
-        # MT5 build 5833 stays silent on bad credentials: it neither writes
-        # "authorization failed" to the daily log nor pops a top-level dialog
-        # within the verify deadline. A successful auto-login always emits
-        # "'<login>' authorized on <server>" within ~3s, so an empty log at
-        # the deadline is a reliable negative result on a healthy VPS.
-        result.update(
-            reason="authorization_failed",
-            phase="mt5_login_failed",
-            failure_inferred_from_silence=True,
-        )
-    _write_status(
-        env,
-        str(result.get("phase") or "template_terminal_log_done"),
-        job_id=job_id,
-        request=request,
-        terminal_path=terminal_path,
-        verified=bool(result.get("verified")),
-        result_reason=str(result.get("reason") or ""),
-        terminal_log_elapsed_ms=elapsed_ms,
-        elapsed_ms=result["elapsed_ms"],
-    )
-    return result
+    finally:
+        lane_context.__exit__(None, None, None)
 
 
 class PersistentTemplateMT5Session:
@@ -501,7 +721,16 @@ class PersistentTemplateMT5Session:
         self.initialized = False
         self.last_error = ""
 
-    def ensure_initialized(self, *, timeout_sec: float, request: dict[str, Any] | None = None, job_id: str = "") -> bool:
+    def ensure_initialized(
+        self,
+        *,
+        timeout_sec: float,
+        request: dict[str, Any] | None = None,
+        job_id: str = "",
+        login: str = "",
+        password: str = "",
+        server: str = "",
+    ) -> bool:
         if mt5 is None:
             self.last_error = "mt5_library_unavailable"
             return False
@@ -528,8 +757,21 @@ class PersistentTemplateMT5Session:
                 mt5.shutdown()
             except Exception:
                 pass
+            init_kwargs: dict[str, Any] = {
+                "path": self.terminal_path,
+                "portable": True,
+                "timeout": timeout_ms,
+            }
+            if str(login or "").strip() and str(password or "").strip() and str(server or "").strip():
+                init_kwargs.update(
+                    {
+                        "login": int(login),
+                        "password": str(password).strip(),
+                        "server": str(server).strip(),
+                    }
+                )
             started = time.monotonic()
-            ok = bool(mt5.initialize(path=self.terminal_path, portable=True, timeout=timeout_ms))
+            ok = bool(mt5.initialize(**init_kwargs))
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self.last_error = _stringify_mt5_error(mt5.last_error())
             self.initialized = ok
@@ -539,6 +781,8 @@ class PersistentTemplateMT5Session:
                 job_id=job_id,
                 request=request,
                 terminal_path=self.terminal_path,
+                init_mode="direct_credentials" if "login" in init_kwargs else "path_only",
+                has_password="password" in init_kwargs,
                 elapsed_ms=elapsed_ms,
                 mt5_last_error=self.last_error,
             )
@@ -582,7 +826,7 @@ class PersistentTemplateMT5Session:
             result.update(reason="mt5_library_unavailable", phase="mt5_library_unavailable")
             return result
         if not login or not password or not server:
-            result.update(reason="account_bundle_incomplete", phase="account_bundle_incomplete")
+            result.update(reason="missing_mt5_credentials", phase="missing_mt5_credentials")
             return result
 
         remaining_sec = _request_timeout_sec(self.env, request)
@@ -590,7 +834,14 @@ class PersistentTemplateMT5Session:
             result.update(reason="verification_hard_timeout", phase="verification_hard_timeout")
             return result
 
-        if not self.ensure_initialized(timeout_sec=max(1.0, min(remaining_sec, 10.0)), request=request, job_id=job_id):
+        if not self.ensure_initialized(
+            timeout_sec=max(1.0, min(remaining_sec, 10.0)),
+            request=request,
+            job_id=job_id,
+            login=login,
+            password=password,
+            server=server,
+        ):
             result.update(
                 reason=f"terminal_initialize_failed:{self.last_error}" if self.last_error else "terminal_initialize_failed",
                 phase="mt5_initialize_failed",
@@ -833,7 +1084,28 @@ def _process_request(env: RunnerEnv, job_id: str, session: PersistentTemplateMT5
     if not request or not _is_template_request(env, request):
         return _process_request_direct(env, job_id)
 
-    if session is not None and str(os.getenv("RUNNER_TEMPLATE_VERIFICATION_CHILD_PER_JOB") or "").strip().lower() not in {
+    request_terminal_path, request_terminal_path_source = _template_terminal_path_for_request(env, request)
+    session_terminal_path = str(getattr(session, "terminal_path", "") or "").strip() if session is not None else ""
+    use_persistent_session = bool(
+        session is not None
+        and (
+            not request_terminal_path
+            or not session_terminal_path
+            or str(Path(request_terminal_path).resolve()).lower() == str(Path(session_terminal_path).resolve()).lower()
+        )
+    )
+    if session is not None and not use_persistent_session:
+        _write_status(
+            env,
+            "persistent_session_skipped_terminal_mismatch",
+            job_id=job_id,
+            request=request,
+            request_terminal_path=request_terminal_path,
+            request_terminal_path_source=request_terminal_path_source,
+            session_terminal_path=session_terminal_path,
+        )
+
+    if use_persistent_session and str(os.getenv("RUNNER_TEMPLATE_VERIFICATION_CHILD_PER_JOB") or "").strip().lower() not in {
         "1",
         "true",
         "yes",

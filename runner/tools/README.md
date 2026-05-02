@@ -44,7 +44,7 @@ Mutating/manual-maintenance tools:
 MT5 runtime stabilization gates:
 
 - New Windows runner bootstrap without starting services or bots:
-  `python -m runner.tools.bootstrap_node --runner-id runner-win-02 --runner-profile normal --expected-bot XAU-60 --slots 10 --backend-url https://<linux-backend> --templates-root C:\hethongspider\spider-windows\engineer\templates\exness --register --self-check --pretty`
+  `python -m runner.tools.bootstrap_node --runner-id runner-win-02 --runner-profile normal --expected-bot XAU-60 --slots 10 --backend-url https://<linux-backend> --templates-root C:\hatang\engineer\templates\exness --register --self-check --pretty`
   Prefer `BACKEND_API_KEY` and `REDIS_URL`/`BOT_COMMAND_QUEUE_REDIS_URL` from local env or `.env`; if a Redis URL is printed or written to the artifact, credentials are redacted.
 - Snapshot without touching terminals:
   `python -m runner.tools.mt5_runtime_health --all-slots --out .\runner\logs\mt5_runtime_health_report_no_probe.json`

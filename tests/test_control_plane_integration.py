@@ -1993,9 +1993,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             self.assertTrue(init_mock.call_args.kwargs["spawn_terminal"])
             self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
             self.assertFalse(init_mock.call_args.kwargs["cleanup_on_ipc_retry"])
-            self.assertIsNone(init_mock.call_args.kwargs["login"])
-            self.assertEqual(init_mock.call_args.kwargs["password"], "")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+            self.assertEqual(init_mock.call_args.kwargs["login"], "50123456")
+            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
 
     def test_account_verifier_surfaces_mt5_init_reason(self) -> None:
         with runner_test_env(
@@ -2358,9 +2358,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             common_mock.assert_not_called()
             self.assertFalse(init_mock.call_args.kwargs["spawn_terminal"])
             self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
-            self.assertIsNone(init_mock.call_args.kwargs["login"])
-            self.assertEqual(init_mock.call_args.kwargs["password"], "")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+            self.assertEqual(init_mock.call_args.kwargs["login"], "50123458")
+            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
 
     def test_account_verifier_can_disable_direct_warm_attach_before_cold_boot(self) -> None:
         with runner_test_env(
@@ -2408,9 +2408,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             sanitize_mock.assert_called_once()
             common_mock.assert_called_once()
             self.assertTrue(init_mock.call_args.kwargs["spawn_terminal"])
-            self.assertIsNone(init_mock.call_args.kwargs["login"])
-            self.assertEqual(init_mock.call_args.kwargs["password"], "")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+            self.assertEqual(init_mock.call_args.kwargs["login"], "50123458")
+            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
 
     def test_account_verifier_can_opt_into_warm_attach_before_cold_boot(self) -> None:
         with runner_test_env(
@@ -2457,9 +2457,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             sanitize_mock.assert_not_called()
             self.assertFalse(init_mock.call_args.kwargs["spawn_terminal"])
             self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
-            self.assertIsNone(init_mock.call_args.kwargs["login"])
-            self.assertEqual(init_mock.call_args.kwargs["password"], "")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+            self.assertEqual(init_mock.call_args.kwargs["login"], "50123458")
+            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
 
 
 if __name__ == "__main__":

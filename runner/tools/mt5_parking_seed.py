@@ -223,8 +223,12 @@ def _terminate_exact_slot_terminal(terminal: Path, target_session_id: int | None
 def _launch_slot_terminal(terminal: Path) -> int:
     cmd = [str(terminal), "/portable", r"/config:config\config.ini", "/nobanner"]
     creationflags = 0
+    startupinfo = None
     if sys.platform == "win32":
         creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 2  # SW_SHOWMINIMIZED
     proc = subprocess.Popen(
         cmd,
         cwd=str(terminal.parent),
@@ -233,6 +237,7 @@ def _launch_slot_terminal(terminal: Path) -> int:
         stderr=subprocess.DEVNULL,
         close_fds=True,
         creationflags=creationflags,
+        startupinfo=startupinfo,
     )
     return int(proc.pid)
 

@@ -1,5 +1,5 @@
 param(
-    [string]$TaskName = "SpiderRunnerWarmGuard",
+    [string]$TaskName = "CntxRunnerWarmGuard",
     [int]$Slots = 15,
     [double]$PollSec = 15,
     [double]$RepairCooldownSec = 45,

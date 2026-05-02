@@ -14,17 +14,17 @@ Do not use it to manage unrelated systems such as bot-test terminals, leaderboar
 
 ## Files
 
-- [install_cluster_watchdog_nssm.ps1](C:/hethongspider/spider-windows/runner/install_cluster_watchdog_nssm.ps1)
-- [START_CLUSTER_WATCHDOG.bat](C:/hethongspider/spider-windows/runner/START_CLUSTER_WATCHDOG.bat)
+- [install_cluster_watchdog_nssm.ps1](C:/hatang/runner/install_cluster_watchdog_nssm.ps1)
+- [START_CLUSTER_WATCHDOG.bat](C:/hatang/runner/START_CLUSTER_WATCHDOG.bat)
 
 ## Default Behavior
 
-- default service name: `SpiderRunnerCluster`
+- default service name: `CntxRunnerCluster`
 - default watchdog mode: `cluster`
 - default runner profile: `normal`
 - default API port: `8811`
 - default bridge port: `18811`
-- working directory: repo root `C:\hethongspider\spider-windows`
+- working directory: repo root `C:\hatang`
 - NSSM stdout/stderr logs:
   - `runner\logs\service\cluster_watchdog_out.log`
   - `runner\logs\service\cluster_watchdog_err.log`
@@ -39,7 +39,7 @@ Running it again updates the existing NSSM service settings instead of creating 
 Install and start the service:
 
 ```powershell
-cd C:\hethongspider\spider-windows\runner
+cd C:\hatang\runner
 .\START_CLUSTER_WATCHDOG.bat install
 ```
 
@@ -52,7 +52,7 @@ Check service status:
 Read live runner status safely without touching foreign MT5 systems:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python runner\app\runner_live_status.py --pretty --include-slots
 ```
 
@@ -73,13 +73,13 @@ Remove the service:
 You can also call the installer directly:
 
 ```powershell
-cd C:\hethongspider\spider-windows\runner
+cd C:\hatang\runner
 .\install_cluster_watchdog_nssm.ps1 -StartNow
 ```
 
 Useful options:
 
-- `-ServiceName SpiderRunnerCluster`
+- `-ServiceName CntxRunnerCluster`
 - `-RunnerProfile normal`
 - `-ApiPort 8811`
 - `-BridgePort 18811`
@@ -90,10 +90,10 @@ Useful options:
 
 The installer resolves repo-relative defaults first and supports env overrides:
 
-- `SPIDER_NSSM`
-- `SPIDER_PYTHON`
-- `SPIDER_WATCHDOG`
-- `SPIDER_CLUSTER_SERVICE`
+- `CNTX_NSSM`
+- `CNTX_PYTHON`
+- `CNTX_WATCHDOG`
+- `CNTX_CLUSTER_SERVICE`
 - `RUNNER_PROFILE_CLASS`
 - `RUNNER_API_PORT`
 - `RUNNER_BRIDGE_PORT`
@@ -110,15 +110,15 @@ and block routing to runners running stale code.
 To verify the current runner build identity:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python -m runner.tools.print_version --pretty
 ```
 
 Typical override example:
 
 ```powershell
-$env:SPIDER_PYTHON = 'C:\hethongspider\spider-windows\.venv\Scripts\python.exe'
-$env:SPIDER_CLUSTER_SERVICE = 'SpiderRunnerCluster'
+$env:CNTX_PYTHON = 'C:\hatang\.venv\Scripts\python.exe'
+$env:CNTX_CLUSTER_SERVICE = 'CntxRunnerCluster'
 $env:RUNNER_PROFILE_CLASS = 'normal'
 .\install_cluster_watchdog_nssm.ps1 -StartNow
 ```
@@ -144,7 +144,7 @@ This gives two layers of protection:
 ## Operational Notes
 
 - Keep the repo `.env` valid before starting the service.
-- Run [runner/app/check_connectivity.py](C:/hethongspider/spider-windows/runner/app/check_connectivity.py) before first bring-up.
+- Run [runner/app/check_connectivity.py](C:/hatang/runner/app/check_connectivity.py) before first bring-up.
 - This service complements per-slot MT5 recovery logic; NSSM keeps the watchdog alive, the watchdog keeps `node_control` alive, and cluster reconciliation handles per-slot MT5 liveness and recycle.
 - If you run multiple Windows-side systems on the same machine, keep service names and ports isolated.
 
@@ -170,4 +170,4 @@ If the service does not start:
 4. Confirm `nssm.exe` path is valid
 5. Confirm repo root still contains `runner\watchdog.py`
 6. Confirm no other service is binding `8811` or `18811`
-7. Use [runner_live_status.py](C:/hethongspider/spider-windows/runner/app/runner_live_status.py) to confirm runner-owned terminals vs foreign terminals before any destructive MT5 debugging
+7. Use [runner_live_status.py](C:/hatang/runner/app/runner_live_status.py) to confirm runner-owned terminals vs foreign terminals before any destructive MT5 debugging

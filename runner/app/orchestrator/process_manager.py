@@ -655,7 +655,9 @@ class ProcessManager:
 
         if not pid_to_kill:
             return False
-        preserve_slot_terminal = self._slot_is_always_on(slot_id_log or slot_id_override)
+        preserve_slot_terminal = self._slot_is_always_on(slot_id_log or slot_id_override) or not bool(
+            getattr(self._env, "kill_terminal_on_stop", False)
+        )
         preserve_paths = []
         if preserve_slot_terminal:
             terminal_path = self._slot_terminal_path(slot_id_log or slot_id_override)

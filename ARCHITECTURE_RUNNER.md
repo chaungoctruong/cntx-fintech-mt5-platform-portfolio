@@ -1,8 +1,8 @@
 # Windows Runner Cluster Architecture
 
-Read [AGENTS.md](C:/hethongspider/spider-windows/AGENTS.md) and `WINDOWS_RUNNER_CLUSTER_SPEC.md` before changing this execution plane.
-For the cross-node product contract, also read [docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md](C:/hethongspider/spider-windows/docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md).
-For backend integration handoff, also read [LINUX_BACKEND_RUNNER_HANDOFF.md](C:/hethongspider/spider-windows/LINUX_BACKEND_RUNNER_HANDOFF.md), [BACKEND_LINUX_AGENT_PROMPT.md](C:/hethongspider/spider-windows/BACKEND_LINUX_AGENT_PROMPT.md), [docs/ARCHITECTURE_BACKEND.md](C:/hethongspider/spider-windows/docs/ARCHITECTURE_BACKEND.md), and [docs/RUNNER_LIVE_BRINGUP.md](C:/hethongspider/spider-windows/docs/RUNNER_LIVE_BRINGUP.md).
+Read [AGENTS.md](C:/hatang/AGENTS.md) and `WINDOWS_RUNNER_CLUSTER_SPEC.md` before changing this execution plane.
+For the cross-node product contract, also read [docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md](C:/hatang/docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md).
+For backend integration handoff, also read [LINUX_BACKEND_RUNNER_HANDOFF.md](C:/hatang/LINUX_BACKEND_RUNNER_HANDOFF.md), [BACKEND_LINUX_AGENT_PROMPT.md](C:/hatang/BACKEND_LINUX_AGENT_PROMPT.md), [docs/ARCHITECTURE_BACKEND.md](C:/hatang/docs/ARCHITECTURE_BACKEND.md), and [docs/RUNNER_LIVE_BRINGUP.md](C:/hatang/docs/RUNNER_LIVE_BRINGUP.md).
 
 ## Scope
 
@@ -90,8 +90,8 @@ This means:
 - cluster watchdog keeps `node_control` alive with exponential backoff
 - cluster watchdog probes both local runner API and bridge ports before considering the child healthy
 
-Operational service install/run details live in [docs/RUNNER_CLUSTER_SERVICE.md](C:/hethongspider/spider-windows/docs/RUNNER_CLUSTER_SERVICE.md).
-For safe live validation of per-slot recycle on a sandbox deployment, use [docs/MT5_AUTO_RECOVERY_SANDBOX.md](C:/hethongspider/spider-windows/docs/MT5_AUTO_RECOVERY_SANDBOX.md).
+Operational service install/run details live in [docs/RUNNER_CLUSTER_SERVICE.md](C:/hatang/docs/RUNNER_CLUSTER_SERVICE.md).
+For safe live validation of per-slot recycle on a sandbox deployment, use [docs/MT5_AUTO_RECOVERY_SANDBOX.md](C:/hatang/docs/MT5_AUTO_RECOVERY_SANDBOX.md).
 
 ## Start Flow
 
@@ -418,20 +418,20 @@ Correlate investigations by:
 Run compile validation:
 
 ```powershell
-python -m compileall C:\hethongspider\spider-windows\runner
+python -m compileall C:\hatang\runner
 ```
 
 Run the new unit test suite:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 Start the new node control service directly:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python -m runner.services.node_control --runner-profile normal
 ```
 
@@ -444,7 +444,7 @@ python runner\app\check_connectivity.py
 Supervise it with the Python watchdog:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python runner\watchdog.py --mode cluster
 ```
 

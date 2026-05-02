@@ -41,7 +41,7 @@ function Get-PlainSecret {
     }
 }
 
-function Resolve-SpiderPath {
+function Resolve-CntxPath {
     param([string[]]$Candidates)
     foreach ($candidate in $Candidates) {
         if ([string]::IsNullOrWhiteSpace($candidate)) {
@@ -54,10 +54,10 @@ function Resolve-SpiderPath {
     return $null
 }
 
-function Resolve-SpiderPython {
+function Resolve-CntxPython {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
     $candidatePaths = @(
-        $env:SPIDER_PYTHON,
+        $env:CNTX_PYTHON,
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python311\python.exe"),
         (Join-Path $RepoRoot ".venv\Scripts\python.exe"),
@@ -65,7 +65,7 @@ function Resolve-SpiderPython {
         (Join-Path (Split-Path $RepoRoot -Parent) "venv\Scripts\python.exe")
     )
     foreach ($candidate in $candidatePaths) {
-        $resolved = Resolve-SpiderPath @($candidate)
+        $resolved = Resolve-CntxPath @($candidate)
         if (-not $resolved) {
             continue
         }
@@ -83,7 +83,7 @@ function Resolve-SpiderPython {
         }
     }
 
-    throw "Khong tim thay python.exe tuong thich (>= 3.11). Hay set SPIDER_PYTHON den Python 3.11+."
+    throw "Khong tim thay python.exe tuong thich (>= 3.11). Hay set CNTX_PYTHON den Python 3.11+."
 }
 
 function Get-AllEligibleParkingSlots {
@@ -142,7 +142,7 @@ function Write-SeedLine {
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 Set-Location -LiteralPath $repoRoot
 $script:SeedLogPath = Join-Path $repoRoot "runner\logs\parking_seed_canary.log"
-$python = Resolve-SpiderPython -RepoRoot $repoRoot
+$python = Resolve-CntxPython -RepoRoot $repoRoot
 
 $currentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
 $targetSessionId = Get-TargetSessionId

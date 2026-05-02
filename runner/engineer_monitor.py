@@ -34,7 +34,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 log = logging.getLogger("EngineerMonitor")
 
 def _load_env() -> None:
-    p = Path(r"C:\he_thong_spider\.env")
+    p = Path(r"C:\hatang\.env")
     if p.exists() and load_dotenv is not None:
         load_dotenv(str(p), override=True)
         log.info(f"✅ [THÁM TỬ] ĐÃ NẠP FILE .ENV GỐC TẠI: {p}")
@@ -325,7 +325,7 @@ def _report_system_status_to_telegram(chat_id: str | None = None) -> None:
         managers = max(0, all_py_count - workers_count)
         status = "Ổn định 🟢" if ram_percent < 90 else "Cảnh báo RAM 🔴"
         msg = (
-            "📊 <b>BÁO CÁO HỆ THỐNG SPIDER AI WINDOWNS SERVER</b>\n"
+            "📊 <b>BÁO CÁO HỆ THỐNG CNTx labs WINDOWNS SERVER</b>\n"
             f"• <b>MT5:</b> {mt5_count}\n"
             f"• <b>Worker:</b> {workers_count}\n"
             f"• <b>Bàn chỉ huy:</b> {managers}\n"

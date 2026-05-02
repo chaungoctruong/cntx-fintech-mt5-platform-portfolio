@@ -21,12 +21,23 @@ class RunnerProfileClass(StrEnum):
 
 class SlotState(StrEnum):
     EMPTY = "EMPTY"
+    CREATED = "CREATED"
+    SEEDED = "SEEDED"
+    PROVISIONING = "PROVISIONING"
+    RESIDENT_STARTING = "RESIDENT_STARTING"
+    TERMINAL_LAUNCHED = "TERMINAL_LAUNCHED"
+    IPC_CHECKING = "IPC_CHECKING"
+    IPC_READY = "IPC_READY"
+    WARM_IDLE = "WARM_IDLE"
+    RESERVED = "RESERVED"
+    RUNNING = "RUNNING"
     PREPARING = "PREPARING"
     VERIFYING = "VERIFYING"
     READY = "READY"
     ACTIVE = "ACTIVE"
     DEGRADED = "DEGRADED"
     BROKEN = "BROKEN"
+    REJECTED = "REJECTED"
     STOPPING = "STOPPING"
     STOPPED = "STOPPED"
     REBUILDING = "REBUILDING"
@@ -162,6 +173,66 @@ class SlotRuntimeRecord:
                 self.metadata.pop(key, None)
         self.updated_at = time.time()
 
+    def mark_ipc_ready(
+        self,
+        *,
+        broker: str = "",
+        server: str = "",
+        reason: str = "ipc_healthcheck_pass",
+        now: float | None = None,
+    ) -> None:
+        observed_at = float(now if now is not None else time.time())
+        self.metadata["ipc_ready"] = True
+        self.metadata["broker"] = str(broker or self.metadata.get("broker") or "").strip()
+        self.metadata["server"] = str(server or self.metadata.get("server") or "").strip()
+        self.metadata["last_ipc_healthcheck_at"] = observed_at
+        self.metadata["last_ipc_healthcheck_result"] = "PASS"
+        self.metadata["ipc_ready_reason"] = str(reason or "ipc_healthcheck_pass").strip()
+        self.metadata["provisioned_at"] = observed_at
+        self.updated_at = observed_at
+
+    def mark_resident_owner(
+        self,
+        *,
+        worker_pid: int | None,
+        terminal_pid: int | None = None,
+        status: str = "resident_alive",
+        now: float | None = None,
+    ) -> None:
+        observed_at = float(now if now is not None else time.time())
+        self.metadata["resident_worker_owner"] = True
+        self.metadata["resident_worker_pid"] = int(worker_pid or 0)
+        if terminal_pid is not None:
+            self.metadata["terminal_pid"] = int(terminal_pid or 0)
+        self.metadata["resident_worker_status"] = str(status or "resident_alive").strip()
+        self.metadata["resident_worker_heartbeat_at"] = observed_at
+        self.updated_at = observed_at
+
+    def clear_resident_owner(self, *, reason: str = "") -> None:
+        self.metadata["resident_worker_owner"] = False
+        self.metadata["resident_worker_status"] = str(reason or "resident_worker_cleared").strip()
+        self.updated_at = time.time()
+
+    def mark_ipc_not_ready(
+        self,
+        *,
+        reason: str,
+        attempts: int | None = None,
+        rejected: bool = False,
+        now: float | None = None,
+    ) -> None:
+        observed_at = float(now if now is not None else time.time())
+        self.metadata["ipc_ready"] = False
+        self.metadata["last_ipc_healthcheck_at"] = observed_at
+        self.metadata["last_ipc_healthcheck_result"] = str(reason or "FAIL").strip()
+        self.metadata["degraded_reason"] = str(reason or "ipc_healthcheck_failed").strip()
+        if attempts is not None:
+            self.metadata["provision_attempts"] = int(attempts or 0)
+        self.state = SlotState.REJECTED if rejected else SlotState.DEGRADED
+        self.last_reason = str(reason or "").strip()
+        self.failure_category = SlotFailureCategory.MT5
+        self.updated_at = observed_at
+
     def clear_binding(self, keep_sticky: bool = True) -> None:
         sticky = self.sticky_account_id if keep_sticky else ""
         self.binding = None
@@ -186,16 +257,27 @@ class SlotRuntimeRecord:
 
 class SlotStateMachine:
     _ALLOWED: dict[SlotState, set[SlotState]] = {
-        SlotState.EMPTY: {SlotState.PREPARING, SlotState.VERIFYING},
-        SlotState.PREPARING: {SlotState.READY, SlotState.BROKEN, SlotState.STOPPING},
+        SlotState.EMPTY: {SlotState.CREATED, SlotState.SEEDED, SlotState.PREPARING, SlotState.VERIFYING},
+        SlotState.CREATED: {SlotState.SEEDED, SlotState.REBUILDING, SlotState.EMPTY},
+        SlotState.SEEDED: {SlotState.PROVISIONING, SlotState.RESIDENT_STARTING, SlotState.REBUILDING, SlotState.DEGRADED, SlotState.REJECTED, SlotState.EMPTY},
+        SlotState.PROVISIONING: {SlotState.RESIDENT_STARTING, SlotState.IPC_READY, SlotState.DEGRADED, SlotState.REJECTED, SlotState.BROKEN, SlotState.STOPPING},
+        SlotState.RESIDENT_STARTING: {SlotState.TERMINAL_LAUNCHED, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING},
+        SlotState.TERMINAL_LAUNCHED: {SlotState.IPC_CHECKING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING},
+        SlotState.IPC_CHECKING: {SlotState.IPC_READY, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING},
+        SlotState.IPC_READY: {SlotState.WARM_IDLE, SlotState.IPC_CHECKING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING, SlotState.BROKEN},
+        SlotState.WARM_IDLE: {SlotState.RESERVED, SlotState.PREPARING, SlotState.IPC_CHECKING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING, SlotState.BROKEN},
+        SlotState.RESERVED: {SlotState.RUNNING, SlotState.PREPARING, SlotState.STOPPING, SlotState.DEGRADED},
+        SlotState.PREPARING: {SlotState.READY, SlotState.IPC_READY, SlotState.BROKEN, SlotState.STOPPING},
         SlotState.VERIFYING: {SlotState.READY, SlotState.DEGRADED, SlotState.BROKEN, SlotState.STOPPING},
-        SlotState.READY: {SlotState.PREPARING, SlotState.ACTIVE, SlotState.STOPPING, SlotState.BROKEN, SlotState.VERIFYING, SlotState.DEGRADED},
+        SlotState.READY: {SlotState.PREPARING, SlotState.ACTIVE, SlotState.RUNNING, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.STOPPING, SlotState.BROKEN, SlotState.VERIFYING, SlotState.DEGRADED},
         SlotState.ACTIVE: {SlotState.DEGRADED, SlotState.STOPPING, SlotState.BROKEN},
-        SlotState.DEGRADED: {SlotState.ACTIVE, SlotState.BROKEN, SlotState.STOPPING, SlotState.READY},
+        SlotState.RUNNING: {SlotState.STOPPING, SlotState.DEGRADED, SlotState.BROKEN},
+        SlotState.DEGRADED: {SlotState.ACTIVE, SlotState.BROKEN, SlotState.STOPPING, SlotState.READY, SlotState.REBUILDING, SlotState.PROVISIONING, SlotState.RESIDENT_STARTING, SlotState.IPC_READY, SlotState.REJECTED},
         SlotState.BROKEN: {SlotState.REBUILDING, SlotState.STOPPING},
-        SlotState.STOPPING: {SlotState.READY, SlotState.STOPPED, SlotState.BROKEN},
-        SlotState.STOPPED: {SlotState.READY, SlotState.REBUILDING, SlotState.EMPTY, SlotState.PREPARING, SlotState.VERIFYING},
-        SlotState.REBUILDING: {SlotState.READY, SlotState.BROKEN},
+        SlotState.REJECTED: {SlotState.REBUILDING, SlotState.PROVISIONING, SlotState.STOPPING},
+        SlotState.STOPPING: {SlotState.READY, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.STOPPED, SlotState.BROKEN},
+        SlotState.STOPPED: {SlotState.READY, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.REBUILDING, SlotState.EMPTY, SlotState.PREPARING, SlotState.VERIFYING},
+        SlotState.REBUILDING: {SlotState.SEEDED, SlotState.READY, SlotState.IPC_READY, SlotState.PROVISIONING, SlotState.RESIDENT_STARTING, SlotState.BROKEN},
     }
 
     def __init__(

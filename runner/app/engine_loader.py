@@ -2,9 +2,9 @@
 Nạp đường dẫn engineer/<bot_code>/src vào sys.path để WorkerRuntime có thể
 import app.bootstrap và app.runner.
 
-Scale: Chỉ cần deploy thư mục spider/engineer/<bot_id>/src/ (bootstrap.py, runner)
+Scale: Chỉ cần deploy thư mục engineer/<bot_id>/src/ (bootstrap.py, runner)
 là hệ thống tự nhận — không cần sửa code hay thêm vào valid_bots/BOT_NAMES_MAP.
-Chi tiết: spider/engineer/README.md
+Chi tiết: engineer/README.md
 """
 from __future__ import annotations
 
@@ -19,10 +19,10 @@ log = logging.getLogger(__name__)
 def get_base_dir(this_file: Path) -> Path:
     """
     Resolve project root (the directory that contains `engineer/`) to avoid
-    `spider/spider` double-nesting. Walks up from `this_file` until a parent
+    historical double-nesting. Walks up from `this_file` until a parent
     contains an `engineer/` subdir. Falls back to two levels up if no such
-    parent is found, which mirrors the original layout where this file sits at
-    `spider/runner/app/engine_loader.py` and the project root is `spider/`.
+    parent is found, which mirrors the current layout where this file sits at
+    `runner/app/engine_loader.py` and the project root contains `runner/`.
 
     This used to live in the now-removed `runner/app/slot_discovery.py`; it
     was inlined here on 2026-04-25 because `engine_loader` was its only caller.
@@ -137,7 +137,7 @@ def get_engine_src_path(bot_code: str) -> Path:
 def add_engine_to_syspath(bot_code: str) -> None:
     """
     Add engineer/<bot_code>/src to sys.path at index 0 for app.bootstrap and strategies.
-    When used from bot_runner._run_strategy, caller must ensure SPIDER_ROOT is re-inserted
+    When used from bot_runner._run_strategy, caller must ensure CNTX_ROOT is re-inserted
     at 0 after this call so local bot packages resolve deterministically.
     """
     src_dir = get_engine_src_path(bot_code)

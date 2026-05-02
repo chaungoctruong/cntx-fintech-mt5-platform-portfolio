@@ -210,18 +210,145 @@ class SlotManager:
                 continue
             if record.binding.account_id != account_id:
                 continue
-            if record.state in {SlotState.PREPARING, SlotState.VERIFYING, SlotState.READY, SlotState.ACTIVE, SlotState.DEGRADED, SlotState.STOPPING}:
+            if record.state in {SlotState.PREPARING, SlotState.VERIFYING, SlotState.READY, SlotState.ACTIVE, SlotState.RUNNING, SlotState.DEGRADED, SlotState.STOPPING}:
                 return record
         return None
 
-    def _available_for_start(self, record: SlotRuntimeRecord, account_id: str) -> bool:
-        if record.state in {SlotState.BROKEN, SlotState.REBUILDING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.ACTIVE, SlotState.STOPPING, SlotState.DEGRADED}:
-            return False
+    @staticmethod
+    def _requested_broker(command: RunnerCommand | None) -> str:
+        if command is None:
+            return ""
+        broker_metadata = dict(command.broker_metadata or {})
+        return str(command.account.broker or broker_metadata.get("broker") or "").strip()
+
+    @staticmethod
+    def _requested_runtime_adapter(command: RunnerCommand | None, record: SlotRuntimeRecord | None = None) -> str:
+        sources: list[dict] = []
+        if command is not None:
+            sources.extend(
+                [
+                    dict(command.payload or {}),
+                    dict(command.strategy_params or {}),
+                    dict(command.broker_metadata or {}),
+                ]
+            )
+            if command.bot is not None:
+                sources.append(dict(command.bot.resource_hints or {}))
+        if record is not None:
+            sources.append(dict(record.metadata or {}))
+        for source in sources:
+            for key in ("runtime_adapter", "mt5_runtime_adapter", "execution_adapter", "adapter"):
+                value = str(source.get(key) or "").strip().lower()
+                if value:
+                    return value
+        return ""
+
+    def _bridge_adapter_requested(self, command: RunnerCommand | None, record: SlotRuntimeRecord) -> bool:
+        adapter = self._requested_runtime_adapter(command, record)
+        return adapter in {"mt5_side_bridge", "mt5_bridge", "bridge", "cntx_mt5_bridge"}
+
+    def _ipc_ready_status(self, record: SlotRuntimeRecord, command: RunnerCommand | None = None) -> tuple[bool, str]:
+        if not bool(getattr(self._env, "require_ipc_ready_for_start", True)):
+            return True, ""
+        # Scale safety boundary:
+        # START_BOT must never allocate a user to a clean/unowned MT5 terminal.
+        # The only acceptable runtime path is resident-worker-owned readiness:
+        # 1 account -> 1 slot -> 1 terminal64.exe -> 1 worker owns MT5.
+        # Account verification is only DB/control-plane credential evidence;
+        # it is not proof that this runtime terminal is holding a user session.
+        # START_BOT must login through the selected slot worker and then prove
+        # terminal_info/account_info on that exact slot before user runtime.
+        # If IPC still fails (-10003/-10005), the worker marks the slot
+        # DEGRADED/REJECTED and this guard keeps it out of the user pool.
+        if record.state in {SlotState.DEGRADED, SlotState.BROKEN, SlotState.REJECTED, SlotState.REBUILDING}:
+            return False, "slot_degraded" if record.state == SlotState.DEGRADED else f"slot_unavailable_state:{record.state.value}"
+        if record.state not in {SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.READY, SlotState.STOPPED, SlotState.PREPARING}:
+            return False, "slot_not_ipc_ready"
+        bridge_requested = self._bridge_adapter_requested(command, record)
+        if bridge_requested:
+            if not bool(record.metadata.get("bridge_ready", False)):
+                return False, "slot_bridge_not_ready"
+        elif not bool(record.metadata.get("ipc_ready", False)):
+            return False, "slot_not_ipc_ready"
+        if bool(getattr(self._env, "require_resident_worker_for_start", True)):
+            if not bool(record.metadata.get("resident_worker_owner", False)):
+                return False, "slot_resident_worker_missing"
+            resident_pid = int(record.metadata.get("resident_worker_pid") or 0)
+            if resident_pid <= 0:
+                return False, "slot_resident_worker_missing"
+            freshness_sec = float(getattr(self._env, "resident_worker_freshness_sec", 0.0) or 0.0)
+            if freshness_sec > 0.0:
+                try:
+                    resident_heartbeat = float(record.metadata.get("resident_worker_heartbeat_at") or 0.0)
+                except Exception:
+                    resident_heartbeat = 0.0
+                if resident_heartbeat <= 0.0 or (time.time() - resident_heartbeat) > freshness_sec:
+                    return False, "slot_resident_worker_stale"
+        requested_broker = self._requested_broker(command).lower()
+        slot_broker = str(record.metadata.get("broker") or "").strip().lower()
+        if requested_broker and slot_broker and requested_broker != slot_broker:
+            return False, "slot_broker_mismatch"
+        requested_server = str(command.server or "").strip().lower() if command is not None else ""
+        slot_server = str(record.metadata.get("server") or "").strip().lower()
+        if requested_server and slot_server and requested_server != slot_server:
+            return False, "slot_broker_mismatch"
+        freshness_sec = float(getattr(self._env, "ipc_ready_freshness_sec", 0.0) or 0.0)
+        if freshness_sec > 0.0:
+            try:
+                if bridge_requested:
+                    last_health = float(
+                        record.metadata.get("last_bridge_healthcheck_at")
+                        or record.metadata.get("bridge_heartbeat_at")
+                        or record.metadata.get("bridge_ready_at")
+                        or 0.0
+                    )
+                else:
+                    last_health = float(record.metadata.get("last_ipc_healthcheck_at") or 0.0)
+            except Exception:
+                last_health = 0.0
+            if last_health <= 0.0 or (time.time() - last_health) > freshness_sec:
+                return False, "slot_bridge_ready_stale" if bridge_requested else "slot_ipc_ready_stale"
+        return True, ""
+
+    def _start_availability_reason(
+        self,
+        record: SlotRuntimeRecord,
+        account_id: str,
+        command: RunnerCommand | None = None,
+    ) -> str:
+        if record.state in {
+            SlotState.BROKEN,
+            SlotState.REJECTED,
+            SlotState.REBUILDING,
+            SlotState.PROVISIONING,
+            SlotState.RESIDENT_STARTING,
+            SlotState.TERMINAL_LAUNCHED,
+            SlotState.IPC_CHECKING,
+            SlotState.RESERVED,
+            SlotState.PREPARING,
+            SlotState.VERIFYING,
+            SlotState.ACTIVE,
+            SlotState.RUNNING,
+            SlotState.STOPPING,
+            SlotState.DEGRADED,
+        }:
+            return "slot_degraded" if record.state == SlotState.DEGRADED else f"slot_unavailable_state:{record.state.value}"
         if record.binding and record.account_id and record.account_id != account_id:
-            return False
+            return "slot_has_active_binding"
         if self._verification_slot_retry_after(record) > time.time():
-            return False
-        return True
+            return "slot_verification_cooldown"
+        ok, reason = self._ipc_ready_status(record, command)
+        if not ok:
+            return reason
+        return ""
+
+    def _available_for_start(
+        self,
+        record: SlotRuntimeRecord,
+        account_id: str,
+        command: RunnerCommand | None = None,
+    ) -> bool:
+        return not self._start_availability_reason(record, account_id, command)
 
     @staticmethod
     def _sticky_credential_matches(record: SlotRuntimeRecord, command: RunnerCommand) -> bool:
@@ -327,8 +454,11 @@ class SlotManager:
         sticky: SlotRuntimeRecord | None = None
         neutral: SlotRuntimeRecord | None = None
         reusable: SlotRuntimeRecord | None = None
+        reject_reasons: list[str] = []
         for record in self._candidate_slots():
-            if not self._available_for_start(record, account_id):
+            reject_reason = self._start_availability_reason(record, account_id, command)
+            if reject_reason:
+                reject_reasons.append(reject_reason)
                 continue
             if record.sticky_account_id == account_id:
                 if self._sticky_credential_matches(record, command):
@@ -348,6 +478,20 @@ class SlotManager:
             return neutral
         if reusable is not None:
             return reusable
+        if reject_reasons and bool(getattr(self._env, "require_ipc_ready_for_start", True)):
+            priority = (
+                "slot_not_ipc_ready",
+                "slot_resident_worker_missing",
+                "slot_resident_worker_stale",
+                "slot_bridge_not_ready",
+                "slot_bridge_ready_stale",
+                "slot_ipc_ready_stale",
+                "slot_broker_mismatch",
+                "slot_degraded",
+            )
+            for reason in priority:
+                if reason in reject_reasons:
+                    raise RuntimeError(reason)
         raise RuntimeError("no_free_slot")
 
     def _build_binding(self, command: RunnerCommand) -> SlotBinding:
@@ -1141,7 +1285,20 @@ class SlotManager:
             if stopped:
                 record.clear_binding(keep_sticky=keep_sticky)
             machine = self._machine(record)
-            machine.transition(SlotState.READY, reason="stop_bot_completed" if stopped else "stop_bot_noop")
+            if (
+                bool(getattr(self._env, "require_resident_worker_for_start", True))
+                and bool(record.metadata.get("resident_worker_owner", False))
+                and bool(record.metadata.get("ipc_ready", False))
+            ):
+                target_state = SlotState.WARM_IDLE
+            else:
+                target_state = (
+                    SlotState.IPC_READY
+                    if bool(getattr(self._env, "require_ipc_ready_for_start", True))
+                    and bool(record.metadata.get("ipc_ready", False))
+                    else SlotState.READY
+                )
+            machine.transition(target_state, reason="stop_bot_completed" if stopped else "stop_bot_noop")
             self._risk_guards.pop(record.slot_id, None)
         self._publisher.publish(
             RunnerEvent(

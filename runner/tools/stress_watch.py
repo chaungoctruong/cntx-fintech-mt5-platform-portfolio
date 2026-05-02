@@ -32,7 +32,7 @@ from runner.slot_manager.state_store import SlotStateStore
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Read-only stress watcher for the Windows runner cluster")
-    ap.add_argument("--service-name", default="SpiderRunnerCluster", help="NSSM Windows service name")
+    ap.add_argument("--service-name", default="CntxRunnerCluster", help="NSSM Windows service name")
     ap.add_argument("--interval-sec", type=float, default=2.0, help="Polling interval")
     ap.add_argument("--duration-sec", type=float, default=0.0, help="Watch duration; 0 means run until interrupted")
     ap.add_argument(
@@ -177,7 +177,7 @@ def main() -> int:
     logs_dir = env.logs_dir / "service"
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_file = Path(args.log_file).resolve() if str(args.log_file or "").strip() else (logs_dir / "stress_watch.jsonl").resolve()
-    service_name = str(args.service_name or "SpiderRunnerCluster").strip()
+    service_name = str(args.service_name or "CntxRunnerCluster").strip()
     interval_sec = max(0.5, float(args.interval_sec))
     duration_sec = max(0.0, float(args.duration_sec))
 

@@ -2,7 +2,7 @@ import os
 import re
 
 def fix_consumer():
-    search_dir = r"C:\he_thong_spider\spider\spider\runner\app"
+    search_dir = r"C:\hatang\runner\app"
     target_string = "prepare_account compatibility: no runtime"
     patched = False
     

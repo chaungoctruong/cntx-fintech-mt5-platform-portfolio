@@ -1,7 +1,7 @@
 # Product Handoff Cleanup Tracker
 
 Last updated: 2026-04-24
-Scope: `C:\hethongspider\spider-windows`
+Scope: `C:\hatang`
 Goal: bring the repository to product handoff quality without breaking the live runtime surface.
 
 ## Non-Negotiable Rules
@@ -9,7 +9,7 @@ Goal: bring the repository to product handoff quality without breaking the live 
 - Do not change behavior in the live runtime path without caller/reference evidence and regression coverage.
 - Treat `runner/services`, `runner/runtime_launcher`, `runner/slot_manager`, `runner/control_plane`, and `runner/app/worker` as product runtime.
 - Treat `runner/tools`, `runner/legacy`, and compatibility wrappers as cleanup/deprecation surface.
-- Keep all work inside `C:\hethongspider`.
+- Keep all work inside `C:\hatang`.
 - Any deletion must satisfy at least one of:
   - no in-repo caller
   - replaced by a compatibility shim
@@ -38,7 +38,7 @@ Patch:
 - Inventory now separates `sticky_account_id`, `active_account_id`, `parking_login`, `parking_server`, `parking_state`, and `available_for_new_account`.
 
 Evidence:
-- Slot-02 terminal: `C:\hethongspider\spider-windows\engineer\slots\slot_02\terminal64.exe`, PID 21980, Session 2.
+- Slot-02 terminal: `C:\hatang\engineer\slots\slot_02\terminal64.exe`, PID 21980, Session 2.
 - Warm pool snapshot: `runner_owned_count=15`, `out_of_policy_count=0`, no active jobs.
 - Slot-02 local state: `DEGRADED`, `last_error=interactive_verification_timeout`, no sticky owner, no active binding.
 - Linux rerun job 29 selected `slot-03` and failed with `verification_subprocess_timeout`; new trace identified `subprocess_timeout_last_phase=mt5_initialize`.
@@ -391,7 +391,7 @@ Checks:
 - Pre-canary Windows evidence at `2026-04-24T18:52-18:55+07:00`:
   - `python runner\app\runner_live_status.py --pretty --include-slots`
   - `runner_owned_count=15`, `target_session_id=2`, `out_of_policy_count=0`
-  - all runner-owned `terminal64.exe` processes were under `C:\hethongspider\spider-windows\engineer\slots\slot_01..slot_15` in `SessionId=2`
+  - all runner-owned `terminal64.exe` processes were under `C:\hatang\engineer\slots\slot_01..slot_15` in `SessionId=2`
   - `logs/warm_pool_report.json`: `running_slots=15`, `missing_slots=[]`, `out_of_policy_slots=[]`
   - `logs/warm_slot_guard_status.json`: `guard_pid=13104`, `running_slots=15`, `missing_count=0`, fresh cycle writes
   - warm guard launcher process was alive in Session 2:
@@ -402,7 +402,7 @@ Checks:
   - `warm_guard_live.stderr.log` still contains the old `Thread failed to start.` line from `2026-04-23`; current Python guard output is `warm_guard_live.python.log` and was continuously reporting `running=15 missing=0`
 
 - Canonical Linux-side request attempted through backend API:
-  - endpoint: `POST https://spidersniff.com/api/v2/accounts/verify`
+  - endpoint: `POST https://cntxlabs.com/api/v2/accounts/verify`
   - request body: `{"account_id":27}`
   - account bundle confirmed through runner-facing backend contract:
     - `account_id=27`
@@ -443,7 +443,7 @@ Checks:
 - Live patch activation:
   - only the `node_control` child was restarted so watchdog could reload the patched code
   - old `node_control` PID `2112`, new PID `3224`, Session 0
-  - NSSM/SpiderRunnerCluster was not restarted as a whole
+  - NSSM/CntxRunnerCluster was not restarted as a whole
   - warm guard was not restarted
   - no runner-owned MT5 terminal was killed or restarted
 
@@ -552,7 +552,7 @@ Checks:
 ## 2026-04-24 Scheduler Sticky Fix Follow-Up And Canonical Rerun 28
 
 - Linux/control-plane source tree was not present in this Windows workspace:
-  - searched under `C:\hethongspider`
+  - searched under `C:\hatang`
   - only Windows runner/docs and bot packages were available locally
   - backend scheduler implementation remains outside this repo
 
@@ -816,7 +816,7 @@ Checks:
   - command:
     - `python -m runner.tools.launch_parking_seed_session --use-schtasks-fallback`
   - result:
-    - scheduled task `\HethongSpiderParkingSeedOnce` created and run
+    - scheduled task `\CntxParkingSeedOnce` created and run
     - task mode: `Interactive only`
     - command: `run_parking_seed_canary.ps1 -AllEligibleSlots -RelaunchSlot`
     - password prompt happened on the Session 2 desktop, not in Session 0 and not in command line
@@ -881,7 +881,7 @@ Checks:
 
 - Broker cache / parking rollout follow-up:
   - Root cause refinement:
-    - parking config was written, but the active `TEMPLATES_ROOT=C:\hethongspider\templates` carried a MetaQuotes-only/small `servers.dat`
+    - parking config was written, but the active `TEMPLATES_ROOT=C:\hatang\templates` carried a MetaQuotes-only/small `servers.dat`
     - MT5 terminals kept showing the `Open an Account / List of companies` wizard because Exness broker cache was not present in the slot profile
     - Exness broker cache exists at `engineer\templates\exness\config\servers.dat`
   - Patches/tools added:
@@ -1037,7 +1037,7 @@ This cleanup phase is complete only when:
   - one-time Session `2` launcher added: `runner/tools/launch_runtime_health_probe_session.py`
   - WTS launch failed closed with Windows privilege error `1314`
   - schtasks fallback was used once for `slot-03`
-  - temporary task `\HethongSpiderRuntimeHealthOnce_2e36a65c` was deleted after report creation
+  - temporary task `\CntxRuntimeHealthOnce_2e36a65c` was deleted after report creation
 - Report files:
   - `runner/logs/mt5_runtime_health_slot_03_probe.json`
   - `runner/logs/mt5_runtime_health_slot_03_probe.stdout.log`
@@ -1045,7 +1045,7 @@ This cleanup phase is complete only when:
 - Probe evidence:
   - `current_session_id=2`
   - `target_session_id=2`
-  - terminal path `C:\hethongspider\spider-windows\engineer\slots\slot_03\terminal64.exe`
+  - terminal path `C:\hatang\engineer\slots\slot_03\terminal64.exe`
   - terminal PID `21500`
   - terminal command line includes `/portable /config:config\config.ini /nobanner`
   - `terminal_running=true`
@@ -1100,7 +1100,7 @@ This cleanup phase is complete only when:
   - pre-kill PID `21500`
   - pre-kill Session `2`
   - pre-kill command line `/portable /config:config\config.ini /nobanner`
-  - portable root `C:\hethongspider\spider-windows\engineer\slots\slot_03`
+  - portable root `C:\hatang\engineer\slots\slot_03`
   - UI window detector found the main Exness demo account window
   - `Open an Account` / `List of companies` was not detected for PID `21500`
   - config/log backup root: `runner/app/storage/slot_ipc_backups/slot_03_20260424_224214`
@@ -1218,7 +1218,7 @@ This cleanup phase is complete only when:
   - `terminal_info()` and `account_info()` were not reached
 - Session 0 artifact cleanup:
   - after minimal package tests, warm pool detected out-of-policy slot-03 terminal PID `8084`
-  - PID `8084` path: `C:\hethongspider\spider-windows\engineer\slots\slot_03\terminal64.exe`
+  - PID `8084` path: `C:\hatang\engineer\slots\slot_03\terminal64.exe`
   - PID `8084` Session `0`
   - PID `8084` command line: bare `terminal64.exe`
   - it was killed explicitly because Session 0 MT5 is forbidden
@@ -1257,7 +1257,7 @@ This cleanup phase is complete only when:
   - `runner/tools/minimal_mt5_ipc_probe.py` now calls `mt5.initialize(path=..., timeout=5000, portable=True)`
   - `runner/tools/mt5_attach_probe.py` and `runner/tools/mt5_parking_seed.py` now label the phase as `mt5_initialize_path_portable`
   - `runner/tools/raw_mt5_initialize_probe.py` rejects `default` and `path_nonportable` modes unless `--allow-nonportable` is explicitly supplied
-  - `runner/tools/mt5_ipc_sandbox_probe.py` can create a temporary lab root under `C:\hethongspider\mt5_ipc_lab` from `C:\hethongspider\templates` and clean it after evidence capture
+  - `runner/tools/mt5_ipc_sandbox_probe.py` can create a temporary lab root under `C:\hatang\mt5_ipc_lab` from `C:\hatang\templates` and clean it after evidence capture
 - Runtime/bitness:
   - production Python: `C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe`
   - Python version: `3.12.3`, `64 bit (AMD64)`
@@ -1289,9 +1289,9 @@ This cleanup phase is complete only when:
   - parent phase: `child_timeout`
   - child phase: `mt5_initialize_path_portable`
   - direct `login/password/server` kwargs do not bypass the IPC hang
-- Matrix B, clean lab copy from `C:\hethongspider\templates` + build 5800 + `portable=True`:
+- Matrix B, clean lab copy from `C:\hatang\templates` + build 5800 + `portable=True`:
   - report with product config launch: `runner/logs/mt5_ipc_sandbox_probe_lab_build5800_portable_clean_template_20260424_230744.json`
-  - temporary lab root: `C:\hethongspider\mt5_ipc_lab\lab_build5800_portable_clean_template_20260424_230744`
+  - temporary lab root: `C:\hatang\mt5_ipc_lab\lab_build5800_portable_clean_template_20260424_230744`
   - terminal launched in Session `2` but exited before attach probe
   - attach result: `terminal_not_running`
   - MT5 log showed `exit with code 0`, `MQL5.community authorization failed`, `stopped with 10053`
@@ -1303,13 +1303,13 @@ This cleanup phase is complete only when:
   - temporary lab root was removed
 - Matrix B direct template root, no runner slot profile:
   - report: `runner/logs/minimal_mt5_ipc_lab_template_py312_portable_20260424_231115.json`
-  - terminal path: `C:\hethongspider\templates\terminal64.exe`
+  - terminal path: `C:\hatang\templates\terminal64.exe`
   - child stdout: `before initialize`, then `after initialize False (-10001, 'IPC send failed')`
   - elapsed: `1578 ms`
-  - package self-launched `C:\hethongspider\templates\terminal64.exe /portable`
+  - package self-launched `C:\hatang\templates\terminal64.exe /portable`
   - spawned template terminal exited after `MQL5.community authorization failed`; no template/lab terminal remains running
 - Matrix C:
-  - not run yet; no older stable MT5 terminal build is present inside `C:\hethongspider`
+  - not run yet; no older stable MT5 terminal build is present inside `C:\hatang`
   - needs an explicit build source/installer before testing an older build
 - Warm pool after matrix:
   - `running_slots=15`
@@ -1336,7 +1336,7 @@ This cleanup phase is complete only when:
   - no parking password was written to the tracker or command line
 - Tooling patch:
   - `runner/tools/slot_ipc_repair_probe.py` now supports `--rebuild-runtime`
-  - rebuild mode backs up config/runtime/log evidence, kills only the exact slot terminal, deletes mutable runtime directories, copies from `C:\hethongspider\templates`, writes warm parking config with password masked in reports, launches in Session `2`, waits for optional stability, then runs `mt5_attach_probe`
+  - rebuild mode backs up config/runtime/log evidence, kills only the exact slot terminal, deletes mutable runtime directories, copies from `C:\hatang\templates`, writes warm parking config with password masked in reports, launches in Session `2`, waits for optional stability, then runs `mt5_attach_probe`
   - `runner/tools/launch_slot_ipc_repair_session.py` now forwards `--rebuild-runtime`, `--template-root`, and `--stability-sec`
 - Backup:
   - backup root: `runner/app/storage/slot_ipc_backups/slot_03_20260424_232133`
@@ -1344,7 +1344,7 @@ This cleanup phase is complete only when:
   - no backup contents were pasted into this tracker
 - Rebuild action:
   - killed only slot-03 PID `10616`
-  - hard rebuild template: `C:\hethongspider\templates`
+  - hard rebuild template: `C:\hatang\templates`
   - removed mutable runtime paths under `engineer/slots/slot_03`
   - parking source: local `config/config.ini`
   - parking login/server: `415572012` / `Exness-MT5Trial14`
@@ -1381,7 +1381,7 @@ This cleanup phase is complete only when:
   - hard rebuilding slot-03 mutable runtime from the clean template did not resolve Python MT5 IPC
   - slot-03 is now clean, parked, stable, and popup-free, but Python still hangs inside `mt5.initialize(... portable=True)`
   - a fresh seeded sandbox from the same template does not stay live long enough to compare IPC
-  - next actionable isolation needs an older/stable MT5 terminal build source inside `C:\hethongspider` or a MetaQuotes/Exness terminal package known to work with the Python `MetaTrader5` IPC API
+  - next actionable isolation needs an older/stable MT5 terminal build source inside `C:\hatang` or a MetaQuotes/Exness terminal package known to work with the Python `MetaTrader5` IPC API
   - keep `slot-03` out of scheduler candidates until `terminal_info()` is reached
 
 ## Pre-Template Cleanup Snapshot - 2026-04-25
@@ -1428,7 +1428,7 @@ This cleanup phase is complete only when:
   - no password was written into tracker evidence
 - Cleanup actions:
   - deleted temporary lab root `C:\mt5_ipc_lab`
-  - deleted temporary workspace lab root `C:\hethongspider\mt5_ipc_lab`
+  - deleted temporary workspace lab root `C:\hatang\mt5_ipc_lab`
   - deleted temporary runner sandbox storage `runner/app/storage/mt5_ipc_sandbox`
   - deleted stale `runner/app/storage/pycache*` artifact directories
   - deleted Python/test caches such as `__pycache__`, `.pytest_cache`, and `.ruff_cache`
@@ -1469,7 +1469,7 @@ This cleanup phase is complete only when:
 - Post-cleanup verification:
   - lab roots removed:
     - `C:\mt5_ipc_lab`: absent
-    - `C:\hethongspider\mt5_ipc_lab`: absent
+    - `C:\hatang\mt5_ipc_lab`: absent
     - `runner/app/storage/mt5_ipc_sandbox`: absent
   - lab/sandbox process count: `0`
   - production slot terminal count: `0` because the user-requested kill happened before cleanup
@@ -1616,7 +1616,7 @@ This cleanup phase is complete only when:
   - delete/reset all 15 production slot folders under `engineer/slots`
   - clone the manually logged-in template from `engineer/templates/templates` into the first 10 slots
 - Scope control:
-  - filesystem operations stayed under `C:\hethongspider`
+  - filesystem operations stayed under `C:\hatang`
   - did not run Linux verification
   - did not run `START_BOT`
   - did not remove `logs/warm_guard.pause`
@@ -1676,7 +1676,7 @@ This cleanup phase is complete only when:
   - `terminal_info` was not reached
   - `account_info` was not reached
 - Slot-01 terminal log:
-  - `cannot load config "C:\hethongspider\spider-windows\engineer\slots\slot_01\config\config.ini" at start`
+  - `cannot load config "C:\hatang\engineer\slots\slot_01\config\config.ini" at start`
   - cloned template currently has no `config.ini` under either the template or slot folder
 - Conclusion:
   - 10-slot clone exists, but the exact production launch command still fails on `slot-01`
@@ -2282,7 +2282,7 @@ This cleanup phase is complete only when:
   - `POST /api/v2/runner/heartbeat`
   - `POST /api/v2/runner/events` for `slot-02` and `slot-03`
 - Transport target:
-  - backend URL: `https://spidersniff.com`
+  - backend URL: `https://cntxlabs.com`
   - runner id: `runner-win-01`
 - Payload strategy:
   - forced phase-10 env in-process only:
@@ -2543,7 +2543,7 @@ This cleanup phase is complete only when:
 
 ## Credential Matrix
 - generated_at: `2026-04-25 04:01:01`
-- report_json: `C:\hethongspider\spider-windows\runner\logs\account_credential_matrix_20260425_040057.json`
+- report_json: `C:\hatang\runner\logs\account_credential_matrix_20260425_040057.json`
 - valid_accounts: `none`
 - invalid_accounts: `63262242`
 - missing_password_accounts: `none`
@@ -2551,7 +2551,7 @@ This cleanup phase is complete only when:
 
 ## Credential Matrix
 - generated_at: `2026-04-25 04:02:31`
-- report_json: `C:\hethongspider\spider-windows\runner\logs\account_credential_matrix_20260425_040228.json`
+- report_json: `C:\hatang\runner\logs\account_credential_matrix_20260425_040228.json`
 - valid_accounts: `none`
 - invalid_accounts: `none`
 - missing_password_accounts: `none`
@@ -2559,7 +2559,7 @@ This cleanup phase is complete only when:
 
 ## Credential Matrix
 - generated_at: `2026-04-25 04:03:47`
-- report_json: `C:\hethongspider\spider-windows\runner\logs\account_credential_matrix_20260425_040333.json`
+- report_json: `C:\hatang\runner\logs\account_credential_matrix_20260425_040333.json`
 - valid_accounts: `415572012`
 - invalid_accounts: `none`
 - missing_password_accounts: `413654821, 413654825, 415553342, 433452933, 433452935, 433452937, 463256255, 463286358, 463298561`

@@ -45,7 +45,7 @@ from runner.models.slot_runtime import SlotFailureCategory, SlotRuntimeRecord, S
 from runner.slot_manager.state_store import SlotStateStore
 
 
-_IDLE_WARM_SLOT_STATES = frozenset({"", "READY", "EMPTY", "STOPPED", "DEGRADED", "BROKEN"})
+_IDLE_WARM_SLOT_STATES = frozenset({"", "READY", "EMPTY", "STOPPED", "DEGRADED", "BROKEN", "WARM_IDLE"})
 
 
 def _pause_path(report_suffix: str = "") -> Path:
@@ -774,9 +774,6 @@ def _ensure_interactive_runtime_worker(
         payload["force_spawn_terminal"] = True
         payload["force_cleanup_on_ipc_retry"] = True
         payload["mt5_recovery_mode"] = "terminal_missing"
-        golden_template = APP.parents[1] / "engineer" / "templates" / "exness_ipc_golden_5833"
-        if golden_template.is_dir():
-            payload["force_templates_root"] = str(golden_template)
     now = time.time()
     if existing_pid > 0 and _process_running(existing_pid) and not (is_recovery_request and not terminal_running):
         payload.update(

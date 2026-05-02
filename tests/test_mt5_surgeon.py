@@ -280,6 +280,38 @@ class MT5SurgeonTests(unittest.TestCase):
             self.assertIn("ExpertsEnable=0", config_ini)
             self.assertIn("AllowLiveTrading=0", config_ini)
 
+    def test_prepare_files_seeds_active_common_login_profile(self) -> None:
+        with runner_test_env() as (_env, root):
+            templates_root = root / "templates"
+            slot_dir = root / "instances" / "slot_12"
+            (templates_root / "config").mkdir(parents=True, exist_ok=True)
+            (templates_root / "terminal64.exe").write_text("template-binary", encoding="utf-8")
+            (templates_root / "config" / "servers.dat").write_text("server-cache", encoding="utf-8")
+            (templates_root / "config" / "common.ini").write_text(
+                "[Common]\r\nLogin=0\r\nServer=DBGMarkets-Live\r\nAutoConnect=0\r\n",
+                encoding="utf-16le",
+            )
+            (templates_root / "config" / "terminal.ini").write_text("[Common]\r\n", encoding="utf-16le")
+
+            prepare_files(
+                slot_dir=slot_dir,
+                login=100001,
+                password="unit-demo-password",
+                server="DBGMarkets-Live",
+                templates_root=templates_root,
+                warm_mode=False,
+            )
+
+            common_ini = (slot_dir / "config" / "common.ini").read_text(encoding="utf-16le")
+            config_ini = (slot_dir / "config" / "config.ini").read_text(encoding="utf-16le")
+
+            self.assertIn("Login=100001", common_ini)
+            self.assertIn("Password=unit-demo-password", common_ini)
+            self.assertIn("Server=DBGMarkets-Live", common_ini)
+            self.assertIn("AutoConnect=1", common_ini)
+            self.assertIn("Login=100001", config_ini)
+            self.assertIn("Server=DBGMarkets-Live", config_ini)
+
     def test_cleanup_stale_mt5_ipc_artifacts_removes_only_ephemeral_files(self) -> None:
         with runner_test_env() as (_env, root):
             slot_dir = root / "instances" / "slot_04"

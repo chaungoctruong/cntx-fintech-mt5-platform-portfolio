@@ -162,8 +162,8 @@ class CleanupPathTests(unittest.TestCase):
             ok = transition_terminal_to_parking_standby(
                 logging.getLogger("cleanup-test"),
                 cfg,
-                "C:/hethongspider/spider-windows/engineer/slots/slot_01/terminal64.exe",
-                "C:/hethongspider/spider-windows/engineer/slots/slot_01",
+                "C:/hatang/engineer/slots/slot_01/terminal64.exe",
+                "C:/hatang/engineer/slots/slot_01",
                 "profile-01",
                 "slot_01",
             )
@@ -236,8 +236,8 @@ class CleanupPathTests(unittest.TestCase):
                 ok = transition_terminal_to_parking_standby(
                     logging.getLogger("cleanup-test"),
                     cfg,
-                    "C:/hethongspider/spider-windows/engineer/slots/slot_01/terminal64.exe",
-                    "C:/hethongspider/spider-windows/engineer/slots/slot_01",
+                    "C:/hatang/engineer/slots/slot_01/terminal64.exe",
+                    "C:/hatang/engineer/slots/slot_01",
                     "profile-01",
                     "slot_01",
                 )

@@ -1,5 +1,5 @@
 param(
-    [string]$TaskName = "SpiderRunnerPrewarm",
+    [string]$TaskName = "CntxRunnerPrewarm",
     [int]$Slots = 15,
     [int]$WarmChartMaxBars = 500,
     [string]$SlotIds = "",
@@ -15,7 +15,7 @@ $user = $env:USERNAME
 $runnerRoot = (Resolve-Path (Join-Path $PSScriptRoot ".")).Path
 $repoRoot = (Resolve-Path (Join-Path $runnerRoot "..")).Path
 
-function Resolve-SpiderPath {
+function Resolve-CntxPath {
     param(
         [string[]]$Candidates
     )

@@ -1,6 +1,6 @@
-# spider-windows
+# CNTx labs Windows runner
 
-Windows snapshot of the Spider runner project for backup and source preservation.
+Windows snapshot of the CNTx labs runner project for backup and source preservation.
 
 Included:
 - `runner/`

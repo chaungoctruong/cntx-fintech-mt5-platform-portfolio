@@ -950,7 +950,7 @@ def main() -> int:
 
     p = sub.add_parser("make-golden")
     p.add_argument("--source-slot", default="slot_03")
-    p.add_argument("--template", default="exness_ipc_golden_5833")
+    p.add_argument("--template", default="mt5_runtime_golden")
 
     p = sub.add_parser("rebuild")
     p.add_argument("--slot", required=True)

@@ -70,7 +70,7 @@ class WorkerBootstrapTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with patch.object(strategy, "SPIDER_ROOT", str(root)), patch("os.getppid", return_value=999999):
+            with patch.object(strategy, "CNTX_ROOT", str(root)), patch("os.getppid", return_value=999999):
                 strategy._mark_active_job_running(
                     {"profile_id": "29", "slot_id": "slot_02", "terminal_path": "C:/slot/terminal64.exe"},
                     logging.getLogger("worker-bootstrap-test"),
@@ -102,7 +102,7 @@ class WorkerBootstrapTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with patch.object(strategy, "SPIDER_ROOT", str(root)), patch.object(strategy.os, "getpid", return_value=worker_pid):
+            with patch.object(strategy, "CNTX_ROOT", str(root)), patch.object(strategy.os, "getpid", return_value=worker_pid):
                 strategy._mark_active_job_running(
                     {"profile_id": "29", "slot_id": "slot_02", "terminal_path": "C:/slot/terminal64.exe"},
                     logging.getLogger("worker-bootstrap-test"),
@@ -137,7 +137,7 @@ class WorkerBootstrapTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with patch.object(strategy, "SPIDER_ROOT", str(root)), patch.object(strategy.os, "getpid", return_value=worker_pid):
+            with patch.object(strategy, "CNTX_ROOT", str(root)), patch.object(strategy.os, "getpid", return_value=worker_pid):
                 strategy._mark_active_job_running(
                     {
                         "profile_id": "29",

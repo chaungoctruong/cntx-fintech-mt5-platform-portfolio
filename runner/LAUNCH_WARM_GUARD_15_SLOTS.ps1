@@ -52,7 +52,7 @@ $effectiveSuffix = Get-EffectiveShardSuffix
 $launchLog = Get-SuffixedPath -BasePath (Join-Path $repoRoot "logs\\warm_guard_launch.log") -Suffix $effectiveSuffix
 $currentSessionId = (Get-Process -Id $PID).SessionId
 if ($currentSessionId -le 0) {
-    throw "hethongspider warm guard launcher must run in an interactive session. Current session: $currentSessionId"
+    throw "CNTx labs warm guard launcher must run in an interactive session. Current session: $currentSessionId"
 }
 
 $currentPid = $PID
@@ -63,6 +63,7 @@ $existing = Get-CimInstance Win32_Process |
         [int]$_.SessionId -eq [int]$currentSessionId -and
         $_.CommandLine -like "*$guardScript*" -and
         $_.CommandLine -notlike "*LAUNCH_WARM_GUARD*" -and
+        $_.CommandLine -like "*-Slots $Slots*" -and
         (
             [string]::IsNullOrWhiteSpace($ShardName) -or
             $_.CommandLine -like "*-ShardName $ShardName*"

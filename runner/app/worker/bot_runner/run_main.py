@@ -639,11 +639,6 @@ def run_bot(
     login_timeout_sec = float(os.getenv("MT5_LOGIN_TIMEOUT_SEC", "120"))
     templates_root = os.getenv("TEMPLATES_ROOT", "")
     recovery_templates_root = str(job.get("force_templates_root") or os.getenv("MT5_RECOVERY_TEMPLATES_ROOT", "")).strip()
-    if force_spawn_terminal and not recovery_templates_root:
-        golden_candidate = Path(slot_dir).parent.parent / "templates" / "exness_ipc_golden_5833"
-        if golden_candidate.is_dir():
-            recovery_templates_root = str(golden_candidate)
-
     log.info(
         "[MT5_RUNTIME] start cmd_id=%s cmd_type=%s profile_id=%s slot_id=%s telegram_id=%s server=%s path=%s initialized=%s prepared_session=%s",
         job.get("cmd_id"),
@@ -903,21 +898,33 @@ def run_bot(
             except Exception as exc:
                 log.warning("[MT5_INIT] force_spawn cleanup failed profile_id=%s slot_id=%s err=%s", profile_id, slot_id, exc)
             time.sleep(0.8)
-        recovery_path_only_init = bool(
+        requested_recovery_path_only_init = bool(
             force_spawn_terminal
             and not already_initialized
             and str(os.getenv("MT5_RECOVERY_PATH_ONLY_INITIALIZE", "0")).strip().lower()
             in ("1", "true", "yes", "on")
         )
-        if recovery_path_only_init:
-            log.info(
-                "[MT5_INIT] recovery_path_only_initialize profile_id=%s slot_id=%s reason=login_follows_after_ipc_attach",
+        if requested_recovery_path_only_init:
+            log.warning(
+                "[MT5_INIT] MT5_RECOVERY_PATH_ONLY_INITIALIZE ignored profile_id=%s slot_id=%s reason=credential_first_contract",
                 profile_id,
                 slot_id,
             )
         elif force_spawn_terminal and not already_initialized:
             log.info(
                 "[MT5_INIT] recovery_direct_credentials_initialize profile_id=%s slot_id=%s reason=avoid_path_only_ipc_stall",
+                profile_id,
+                slot_id,
+            )
+        spawn_terminal = not already_initialized and (force_spawn_terminal or not slot_always_on)
+        wait_for_terminal_log_ready = (
+            spawn_terminal
+            and str(os.getenv("MT5_RUNTIME_WAIT_TERMINAL_LOG_READY", "1")).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        if wait_for_terminal_log_ready:
+            log.info(
+                "[MT5_INIT] runtime_terminal_log_ready_gate profile_id=%s slot_id=%s reason=worker_owned_cold_start",
                 profile_id,
                 slot_id,
             )
@@ -933,12 +940,12 @@ def run_bot(
                 max_retries=init_retry_count,
                 kill_terminal_on_retry=force_spawn_terminal,
                 cleanup_on_ipc_retry=force_cleanup_on_ipc_retry or not slot_always_on,
-                spawn_terminal=(not already_initialized and (force_spawn_terminal or not slot_always_on)),
-                login=None if recovery_path_only_init else login,
-                password="" if recovery_path_only_init else password,
-                server="" if recovery_path_only_init else server,
-                log_ready_login=login if force_spawn_terminal and not already_initialized else None,
-                log_ready_server=server if force_spawn_terminal and not already_initialized else "",
+                spawn_terminal=spawn_terminal,
+                login=login,
+                password=password,
+                server=server,
+                log_ready_login=login if wait_for_terminal_log_ready else None,
+                log_ready_server=server if wait_for_terminal_log_ready else "",
             )
         if not init_ok:
             err = mt5.last_error() if mt5 else None

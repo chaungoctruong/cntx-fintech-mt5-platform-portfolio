@@ -1,6 +1,6 @@
 # Linux Backend Control Plane Contract
 
-Read [AGENTS.md](C:/hethongspider/spider-windows/AGENTS.md), [WINDOWS_RUNNER_CLUSTER_SPEC.md](C:/hethongspider/spider-windows/WINDOWS_RUNNER_CLUSTER_SPEC.md), and [ARCHITECTURE_RUNNER.md](C:/hethongspider/spider-windows/ARCHITECTURE_RUNNER.md) first.
+Read [AGENTS.md](C:/hatang/AGENTS.md), [WINDOWS_RUNNER_CLUSTER_SPEC.md](C:/hatang/WINDOWS_RUNNER_CLUSTER_SPEC.md), and [ARCHITECTURE_RUNNER.md](C:/hatang/ARCHITECTURE_RUNNER.md) first.
 
 ## Role Split
 
@@ -15,9 +15,9 @@ Read [AGENTS.md](C:/hethongspider/spider-windows/AGENTS.md), [WINDOWS_RUNNER_CLU
 
 Canonical schema files in this repo:
 
-- [runner/schemas/commands.py](C:/hethongspider/spider-windows/runner/schemas/commands.py)
-- [runner/schemas/events.py](C:/hethongspider/spider-windows/runner/schemas/events.py)
-- [runner/schemas/examples.py](C:/hethongspider/spider-windows/runner/schemas/examples.py)
+- [runner/schemas/commands.py](C:/hatang/runner/schemas/commands.py)
+- [runner/schemas/events.py](C:/hatang/runner/schemas/events.py)
+- [runner/schemas/examples.py](C:/hatang/runner/schemas/examples.py)
 
 Runner integrations must not drift from these models.
 

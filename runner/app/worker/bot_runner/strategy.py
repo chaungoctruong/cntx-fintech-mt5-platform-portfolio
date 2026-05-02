@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import contextlib
 import importlib
@@ -16,7 +16,7 @@ from typing import Any
 
 from dotenv import dotenv_values
 
-from . import SPIDER_ROOT, ensure_spider_root_on_path
+from . import CNTX_ROOT, ensure_cntx_root_on_path
 from ._deps import mt5
 from .active_job_owner import can_update_active_job_from_worker, preserve_launcher_pid_on_foreign_update
 from .context import StrategyContext, _StreamToLogger
@@ -115,7 +115,7 @@ def _merge_bot_cfg_preserving_runtime(cfg: Any, bot_cfg: Any) -> None:
 
 
 def _active_job_path(profile_id: str) -> Path:
-    return Path(SPIDER_ROOT) / "runner" / "app" / "storage" / "active_jobs" / f"{profile_id}.json"
+    return Path(CNTX_ROOT) / "runner" / "app" / "storage" / "active_jobs" / f"{profile_id}.json"
 
 
 def _mark_active_job_running(job: dict[str, Any], log: logging.Logger) -> None:
@@ -485,7 +485,7 @@ def _start_snapshot_loop(
 
 
 def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event | None = None) -> None:
-    root = str(Path(SPIDER_ROOT).resolve())
+    root = str(Path(CNTX_ROOT).resolve())
     if root not in sys.path:
         sys.path.insert(0, root)
 
@@ -502,7 +502,7 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
         if src_app.exists():
             sys.path.insert(0, str(src_app))
 
-        ensure_spider_root_on_path(root)
+        ensure_cntx_root_on_path(root)
 
         run_py = Path(src) / "app" / "runner_impl.py"
         if not run_py.exists():

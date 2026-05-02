@@ -27,7 +27,7 @@ from runner.slot_manager.state_store import SlotStateStore
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Read-only live status for the Windows runner cluster")
-    ap.add_argument("--service-name", default="SpiderRunnerCluster", help="NSSM Windows service name")
+    ap.add_argument("--service-name", default="CntxRunnerCluster", help="NSSM Windows service name")
     ap.add_argument("--include-slots", action="store_true", help="Include full slot inventory")
     ap.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
     return ap.parse_args()
@@ -171,7 +171,7 @@ def _infer_target_session_id(roots: list[Path] | None = None) -> int | None:
 
 
 def _policy_target_session_id(roots: list[Path] | None = None) -> int | None:
-    for name in ("HETHONGSPIDER_MT5_TARGET_SESSION_ID", "SPIDER_MT5_TARGET_SESSION_ID"):
+    for name in ("CNTX_MT5_TARGET_SESSION_ID",):
         value = _normalize_target_session_id(os.getenv(name))
         if value is not None:
             return value
@@ -312,7 +312,7 @@ def main() -> int:
 
     payload: dict[str, Any] = {
         "runner_id": env.node_id,
-        "service": _service_status(str(args.service_name or "SpiderRunnerCluster").strip()),
+        "service": _service_status(str(args.service_name or "CntxRunnerCluster").strip()),
         "ports": {
             "api": _probe_local_port(8811),
             "bridge": _probe_local_port(18811),

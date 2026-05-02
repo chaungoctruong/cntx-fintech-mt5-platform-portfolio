@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 try:
@@ -11,9 +12,37 @@ except ImportError:
     psutil = None
 
 from runner.app.runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
+from runner.app.shared.mt5_credential_state import (
+    MT5_CREDENTIAL_NEEDS_REVIEW,
+    detect_dirty_mt5_credential_state,
+)
 
 from ._deps import mt5
 from .slot_health import _mark_slot_unhealthy
+
+
+@dataclass(slots=True)
+class MT5IPCHealthResult:
+    status: str
+    ok: bool = False
+    error_code: object | None = None
+    message: str = ""
+    terminal_info_present: bool = False
+    account_info_present: bool = False
+    account_login: int = 0
+    expected_login: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "ok": self.ok,
+            "error_code": self.error_code,
+            "message": self.message,
+            "terminal_info_present": self.terminal_info_present,
+            "account_info_present": self.account_info_present,
+            "account_login": self.account_login,
+            "expected_login": self.expected_login,
+        }
 
 
 def _mt5_last_error() -> tuple[object | None, str]:
@@ -34,7 +63,7 @@ def _mt5_last_error() -> tuple[object | None, str]:
 
 def _is_ipc_error(code: object | None, message: str) -> bool:
     text = str(message or "").strip().lower()
-    return code in {-10001, -10005} or ("ipc" in text and any(token in text for token in ("failed", "timeout")))
+    return code in {-10001, -10003, -10005} or ("ipc" in text and any(token in text for token in ("failed", "timeout")))
 
 
 def _terminal_running(terminal_path: str) -> bool:
@@ -98,12 +127,12 @@ def _mt5_initialize_call(
         if direct_no_timeout != direct_kwargs:
             attempts.append(direct_no_timeout)
     # Path-only fallback is intentionally disabled when credentials are present.
-    # If a slot terminal is stuck on a modal Login dialog (common when warm pool
-    # left the previous account in a bad state), path-only mt5.initialize() will
-    # attach silently and time out 60s on the IPC handshake, masking the real
-    # auth failure. A direct-credentials attempt either succeeds, returns
-    # AUTHORIZATION_FAILED quickly, or surfaces the real IPC error so the
-    # caller can decide to recycle the slot terminal explicitly.
+    # Dirty templates can block on a password-empty Login modal; clean sanitized
+    # templates can block on MT5's first-run Open an Account wizard. Both cases
+    # can surface as IPC -10003/-10005. The smooth path is always worker-owned:
+    # prepare the slot copy, launch the exact terminal in that worker session,
+    # initialize/login with runtime credentials, then gate readiness on
+    # terminal_info() and account_info().login. Never click through MT5 UI.
     if not has_direct_credentials:
         fallback_kwargs = {"path": tp, "portable": True, "timeout": timeout_ms}
         if fallback_kwargs != direct_kwargs:
@@ -266,6 +295,308 @@ def _safe_mt5_init(
     return False
 
 
+def _health_status_from_error(code: object | None, message: str) -> str:
+    text = str(message or "").lower()
+    if str(code) == "-10003" or "-10003" in text:
+        return "IPC_10003"
+    if str(code) == "-10005" or "-10005" in text:
+        return "IPC_10005"
+    if _is_ipc_error(code, message):
+        return "IPC_FAILED"
+    if "timeout" in text:
+        return "TIMEOUT"
+    return "INITIALIZE_FAILED"
+
+
+def _mask_login_for_log(login: object) -> str:
+    text = str(login or "").strip()
+    if not text or text == "0":
+        return ""
+    if len(text) <= 4:
+        return "***"
+    return f"{text[:2]}***{text[-2:]}"
+
+
+def _write_transient_credential_config(
+    *,
+    slot_dir: str,
+    login: object,
+    password: str,
+    server: str,
+) -> Path:
+    """Write a temporary MT5 boot config used only by provisioning.
+
+    Clean MT5 slots can stop at the first-run "Open an Account" wizard before
+    Python IPC is ready. Launching the terminal once with this config lets MT5
+    consume runtime credentials without UI automation. The caller must remove
+    the file after the terminal has had time to read it.
+    """
+
+    cfg_dir = Path(slot_dir).resolve() / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    path = cfg_dir / "provisioning_login.ini"
+    lines = [
+        "[Common]",
+        f"Login={int(_coerce_login_value(login) or 0)}",
+        f"Password={str(password or '').strip()}",
+        f"Server={str(server or '').strip()}",
+        "AutoConnect=1",
+        "ProxyEnable=0",
+        "ProxyType=0",
+        "CertInstall=1",
+        "CertConfirm=0",
+        "NewsEnable=0",
+        "SoundEnable=0",
+        "NotificationsEnable=0",
+        "EnableOpenCL=0",
+        "Services=0",
+        "",
+        "[Charts]",
+        "MaxBars=1000",
+        "ChartHistory=0",
+        "ChartData=0",
+        "PreloadCharts=0",
+        "",
+        "[Experts]",
+        "AllowLiveTrading=0",
+        "AllowDllImport=0",
+        "AllowConfirms=0",
+        "ExpertsEnable=0",
+        "Enabled=0",
+        "",
+    ]
+    path.write_text("\r\n".join(lines), encoding="utf-16le")
+    return path
+
+
+def _cleanup_transient_credential_config(path: Path, log=None) -> None:
+    try:
+        if not path.exists():
+            return
+        sanitized = (
+            "[Common]\r\n"
+            "Login=0\r\n"
+            "Password=\r\n"
+            "Server=\r\n"
+            "AutoConnect=0\r\n"
+        )
+        try:
+            path.write_text(sanitized, encoding="utf-16le")
+        except Exception:
+            pass
+        path.unlink(missing_ok=True)
+    except Exception as exc:
+        if log:
+            log.warning("[MT5_PRELAUNCH] transient credential config cleanup skipped path=%s err=%s", path, exc)
+
+
+def cleanup_transient_mt5_provisioning_config(terminal_path: str, log=None) -> None:
+    if not terminal_path:
+        return
+    slot_dir = Path(terminal_path).resolve().parent
+    _cleanup_transient_credential_config(slot_dir / "config" / "provisioning_login.ini", log)
+
+
+def prelaunch_mt5_with_runtime_credentials(
+    *,
+    terminal_path: str,
+    login: object,
+    password: str,
+    server: str,
+    wait_sec: float | None = None,
+    cleanup_after_spawn: bool = True,
+    log=None,
+) -> tuple[bool, str]:
+    """Worker-owned prelaunch that bypasses MT5 first-run UI without clicks.
+
+    The password exists only in a transient config file long enough for MT5 to
+    read it. The path and masked login can be logged; the secret value cannot.
+    """
+
+    tp = str(Path(terminal_path).resolve()) if terminal_path else ""
+    if not tp or not Path(tp).is_file():
+        return False, "terminal_missing"
+    expected_login = _coerce_login_value(login) or 0
+    if expected_login <= 0 or not str(password or "").strip() or not str(server or "").strip():
+        return False, "missing_credentials"
+    slot_dir = str(Path(tp).resolve().parent)
+    cfg_path = _write_transient_credential_config(
+        slot_dir=slot_dir,
+        login=expected_login,
+        password=str(password or ""),
+        server=str(server or ""),
+    )
+    try:
+        if log:
+            log.info(
+                "[MT5_PRELAUNCH] credential_config_spawn slot_dir=%s login=%s server=%s config=%s",
+                slot_dir,
+                _mask_login_for_log(expected_login),
+                str(server or ""),
+                cfg_path,
+            )
+        spawned = _spawn_mt5_subprocess(tp, slot_dir, str(cfg_path), log)
+        if not spawned:
+            return False, "terminal_spawn_failed"
+        delay = wait_sec
+        if delay is None:
+            try:
+                delay = float(os.getenv("MT5_PROVISION_PRELAUNCH_WAIT_SEC", "8") or 8)
+            except Exception:
+                delay = 8.0
+        time.sleep(max(0.0, min(float(delay or 0.0), 20.0)))
+        return True, "terminal_prelaunched_with_runtime_credentials"
+    finally:
+        if cleanup_after_spawn:
+            _cleanup_transient_credential_config(cfg_path, log)
+
+
+def check_mt5_ipc_health(
+    *,
+    terminal_path: str,
+    login: object,
+    password: str,
+    server: str,
+    timeout_sec: float = 60.0,
+    max_retries: int = 1,
+    log=None,
+) -> MT5IPCHealthResult:
+    """Bounded credential-first MT5 IPC/account healthcheck.
+
+    This helper intentionally does not place orders and does not log password
+    values. It is used by provisioning gates to decide whether a runtime slot
+    can be marked IPC_READY.
+    """
+    expected_login = _coerce_login_value(login) or 0
+    if not mt5:
+        return MT5IPCHealthResult(status="MT5_PACKAGE_MISSING", expected_login=expected_login, message="MetaTrader5 package missing")
+    tp = str(Path(terminal_path).resolve()) if terminal_path else ""
+    if not tp or not Path(tp).is_file():
+        return MT5IPCHealthResult(status="TERMINAL_MISSING", expected_login=expected_login, message="terminal64.exe missing")
+    if expected_login <= 0 or not str(password or "").strip() or not str(server or "").strip():
+        return MT5IPCHealthResult(status="MISSING_CREDENTIALS", expected_login=expected_login, message="missing login/password/server")
+
+    attempts = max(1, int(max_retries or 0) + 1)
+    timeout_ms = max(1000, int(max(1.0, float(timeout_sec or 60.0)) * 1000))
+    last = MT5IPCHealthResult(status="INITIALIZE_FAILED", expected_login=expected_login)
+    for attempt in range(1, attempts + 1):
+        try:
+            mt5.shutdown()
+        except Exception:
+            pass
+        if log:
+            log.info(
+                "[IPC_HEALTH] attempt_start attempt=%s/%s terminal_path=%s login=%s server=%s",
+                attempt,
+                attempts,
+                tp,
+                _mask_login_for_log(expected_login),
+                str(server or ""),
+            )
+        try:
+            ok = bool(
+                mt5.initialize(
+                    path=tp,
+                    login=int(expected_login),
+                    password=str(password or ""),
+                    server=str(server or ""),
+                    timeout=timeout_ms,
+                    portable=True,
+                )
+            )
+        except Exception as exc:
+            last = MT5IPCHealthResult(
+                status="INITIALIZE_EXCEPTION",
+                expected_login=expected_login,
+                message=str(exc),
+            )
+            if log:
+                log.warning("[IPC_HEALTH] initialize_exception attempt=%s err=%s", attempt, exc)
+            continue
+
+        if not ok:
+            code, message = _mt5_last_error()
+            last = MT5IPCHealthResult(
+                status=_health_status_from_error(code, message),
+                expected_login=expected_login,
+                error_code=code,
+                message=message,
+            )
+            if log:
+                log.warning(
+                    "[IPC_HEALTH] initialize_failed attempt=%s status=%s error_code=%s message=%s",
+                    attempt,
+                    last.status,
+                    code,
+                    message,
+                )
+            continue
+
+        try:
+            terminal_info = mt5.terminal_info()
+        except Exception:
+            terminal_info = None
+        try:
+            account_info = mt5.account_info()
+        except Exception:
+            account_info = None
+        terminal_present = terminal_info is not None
+        account_present = account_info is not None
+        actual_login = int(getattr(account_info, "login", 0) or 0) if account_info is not None else 0
+        if not terminal_present:
+            last = MT5IPCHealthResult(
+                status="TERMINAL_INFO_NONE",
+                expected_login=expected_login,
+                terminal_info_present=False,
+                account_info_present=account_present,
+                account_login=actual_login,
+                message="terminal_info returned None",
+            )
+        elif not account_present:
+            last = MT5IPCHealthResult(
+                status="ACCOUNT_INFO_NONE",
+                expected_login=expected_login,
+                terminal_info_present=True,
+                account_info_present=False,
+                message="account_info returned None",
+            )
+        elif actual_login != expected_login:
+            last = MT5IPCHealthResult(
+                status="WRONG_ACCOUNT",
+                expected_login=expected_login,
+                terminal_info_present=True,
+                account_info_present=True,
+                account_login=actual_login,
+                message="account_info.login mismatch",
+            )
+        else:
+            last = MT5IPCHealthResult(
+                status="PASS",
+                ok=True,
+                expected_login=expected_login,
+                terminal_info_present=True,
+                account_info_present=True,
+                account_login=actual_login,
+            )
+        if log:
+            log.info(
+                "[IPC_HEALTH] attempt_end attempt=%s status=%s terminal_info=%s account_info=%s account_match=%s",
+                attempt,
+                last.status,
+                terminal_present,
+                account_present,
+                actual_login == expected_login,
+            )
+        if last.ok:
+            break
+        time.sleep(min(2.0, 0.5 * attempt))
+    try:
+        mt5.shutdown()
+    except Exception:
+        pass
+    return last
+
+
 def _mt5_init_error_code():
     code, _ = _mt5_last_error()
     return code
@@ -308,6 +639,41 @@ def _spawn_mt5_subprocess(
     if not Path(tp).is_file():
         log.error("[MT5_INIT] terminal64.exe missing: %s", tp)
         return False
+    credential_state = detect_dirty_mt5_credential_state(config_path or slot_dir)
+    if credential_state.is_dirty:
+        log.error(
+            "[MT5_INIT] blocked path-only terminal spawn reason=mt5_dirty_credential_state status=%s detail=%s source=%s login=%s accounts_dat=%s servers_dat=%s",
+            credential_state.status,
+            credential_state.reason,
+            credential_state.source_path,
+            credential_state.login_masked or "",
+            credential_state.accounts_dat_count,
+            credential_state.servers_dat_count,
+        )
+        try:
+            slot_name = Path(slot_dir).resolve().name
+            if slot_name.lower().startswith("slot_"):
+                _mark_slot_unhealthy(
+                    slot_name,
+                    "mt5_dirty_credential_state",
+                    log,
+                    terminal_path=tp,
+                    extra={
+                        "credential_state": credential_state.status,
+                        "credential_state_reason": credential_state.reason,
+                    },
+                )
+        except Exception:
+            pass
+        return False
+    if credential_state.status == MT5_CREDENTIAL_NEEDS_REVIEW:
+        log.warning(
+            "[MT5_INIT] path-only terminal spawn credential_state_needs_review detail=%s source=%s accounts_dat=%s servers_dat=%s",
+            credential_state.reason,
+            credential_state.source_path,
+            credential_state.accounts_dat_count,
+            credential_state.servers_dat_count,
+        )
     spawn_allowed, current_session_id, target_session_id, reason = _mt5_spawn_allowed(slot_dir)
     if not spawn_allowed:
         log.error(
@@ -319,11 +685,24 @@ def _spawn_mt5_subprocess(
             target_session_id,
         )
         return False
-    cmd = [tp, "/portable", f"/config:{cfg}", "/nobanner"]
+    cfg_arg = cfg
+    try:
+        slot_root = Path(slot_dir).resolve()
+        cfg_path = Path(cfg).resolve()
+        if cfg_path.is_relative_to(slot_root):
+            cfg_arg = str(cfg_path.relative_to(slot_root)).replace("/", "\\")
+    except Exception:
+        cfg_arg = cfg
+    cmd = [tp, "/portable", f"/config:{cfg_arg}", "/nobanner"]
     if os.getenv("MT5_SPAWN_ENABLE_EXPERTS", "0").strip().lower() in ("1", "true", "yes", "on"):
         cmd.insert(-1, "/enable_experts")
     try:
         flags = 0
+        startupinfo = None
+        if os.name == "nt":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 2  # SW_SHOWMINIMIZED
         if os.name == "nt" and os.getenv("MT5_POPEN_NEW_PROCESS_GROUP", "0").strip().lower() in (
             "1",
             "true",
@@ -337,6 +716,7 @@ def _spawn_mt5_subprocess(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=flags,
+            startupinfo=startupinfo,
         )
         log.info("[MT5_INIT] subprocess spawned cmd=%s cwd=%s", " ".join(cmd), slot_dir)
         return True
@@ -489,6 +869,13 @@ def _safe_mt5_init_with_retry(
     if skip_subprocess:
         log.info("[MT5_INIT] MT5_SKIP_SUBPROCESS_SPAWN=1 - only mt5.initialize (no Popen)")
 
+    require_log_ready = os.getenv("MT5_REQUIRE_TERMINAL_LOG_READY", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    retry_spawn_needed = False
     for attempt in range(max_retries + 1):
         _shutdown_mt5(log)
         if attempt > 0:
@@ -496,10 +883,15 @@ def _safe_mt5_init_with_retry(
 
         should_spawn = spawn_terminal and (
             (attempt == 0 and not skip_subprocess)
-            or (attempt > 0 and (spawn_on_retry or kill_terminal_on_retry) and not skip_subprocess)
+            or (
+                attempt > 0
+                and (spawn_on_retry or kill_terminal_on_retry or retry_spawn_needed)
+                and not skip_subprocess
+            )
         )
         log_cursor = _latest_terminal_log_cursor(slot_dir) if should_spawn else (None, 0)
         if should_spawn:
+            retry_spawn_needed = False
             spawned = _spawn_mt5_subprocess(terminal_path, slot_dir, config_path, log)
             if spawned:
                 if log_ready_login and log_ready_server:
@@ -508,13 +900,26 @@ def _safe_mt5_init_with_retry(
                         str(log_ready_login),
                         str(log_ready_server),
                     )
-                    _wait_for_terminal_log_ready(
+                    terminal_log_ready = _wait_for_terminal_log_ready(
                         slot_dir,
                         log,
                         login=log_ready_login,
                         server=log_ready_server,
                         cursor=log_cursor,
                     )
+                    if not terminal_log_ready and require_log_ready:
+                        log.warning(
+                            "[MT5_INIT] terminal_log_ready_required_failed slot_dir=%s attempt=%s/%s",
+                            slot_dir,
+                            attempt + 1,
+                            max_retries + 1,
+                        )
+                        if attempt < max_retries:
+                            if cleanup_on_ipc_retry or kill_terminal_on_retry:
+                                _cleanup_mt5_retry_state(slot_dir, log)
+                                retry_spawn_needed = bool(spawn_terminal and not skip_subprocess)
+                            continue
+                        return False
                 else:
                     time.sleep(boot_wait_sec)
 
@@ -533,6 +938,7 @@ def _safe_mt5_init_with_retry(
         if attempt < max_retries:
             if retry_needs_cleanup:
                 _cleanup_mt5_retry_state(slot_dir, log)
+                retry_spawn_needed = bool(spawn_terminal and not skip_subprocess)
                 time.sleep(min(2.0 + float(attempt), 6.0))
             log.warning(
                 "MT5 init retry attempt=%s/%s slot_dir=%s last_code=%s last_error=%s cleanup_retry=%s",

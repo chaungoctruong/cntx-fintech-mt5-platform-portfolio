@@ -253,7 +253,7 @@ def main() -> int:
         if not args.use_schtasks_fallback:
             print(json.dumps({"ok": False, "method": "WTSQueryUserToken/CreateProcessAsUserW", "session_id": session_id, "error": str(exc)}))
             return 1
-        task_name = str(args.task_name or "").strip() or (r"\HethongSpiderParkingSeedOnce_" + uuid.uuid4().hex[:8])
+        task_name = str(args.task_name or "").strip() or (r"\CntxParkingSeedOnce_" + uuid.uuid4().hex[:8])
         _launch_with_schtasks(command_line, task_name)
         print(json.dumps({"ok": True, "method": "schtasks", "session_id": session_id, "task_name": task_name}))
         return 0

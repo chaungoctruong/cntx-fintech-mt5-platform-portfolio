@@ -9,7 +9,7 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
 GLOBAL_CMD_STREAM = "stream:mt5:commands"
 NODE_CMD_STREAM = f"stream:mt5:commands:{os.getenv('NODE_ID', 'WIN_RUNNER_PROD_01')}"
 EVENT_STREAM = "stream:mt5:events"
-LOG_DIR = Path(r"C:\he_thong_spider\spider\spider\engineer") # Thay the bang base log dir
+LOG_DIR = Path(r"C:\hatang\engineer") # Thay the bang base log dir
 
 def get_evidence(cmd_id):
     print(f"=== BẮT ĐẦU TRÍCH XUẤT RAW EVIDENCE CHO CMD_ID: {cmd_id} ===\n")
@@ -67,7 +67,7 @@ def get_evidence(cmd_id):
         possible_log = LOG_DIR / f"worker_account_{profile_id}.log"
         if not possible_log.exists():
             # Thu map theo account_id hoac format khac neu project setup rieng
-            possible_log = Path(f"C:\\he_thong_spider\\logs\\worker_{profile_id}.log")
+            possible_log = Path(f"C:\\cntx_labs\\logs\\worker_{profile_id}.log")
             
         if possible_log.exists():
             print(f"  --- Trích xuất 15 dòng cuối từ {possible_log.name} ---")

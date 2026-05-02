@@ -13,8 +13,8 @@ class InteractivePrewarmTests(unittest.TestCase):
     def _fake_env(self) -> SimpleNamespace:
         return SimpleNamespace(
             max_slots=15,
-            mt5_instances_dir=str(Path("C:/hethongspider/spider-windows/engineer/slots")),
-            templates_root=str(Path("C:/hethongspider/spider-windows/engineer/templates")),
+            mt5_instances_dir=str(Path("C:/hatang/engineer/slots")),
+            templates_root=str(Path("C:/hatang/engineer/templates")),
             session_shard_slot_ids=[],
             no_parking_mode=False,
             parking_enabled=False,
@@ -32,7 +32,7 @@ class InteractivePrewarmTests(unittest.TestCase):
             patch.object(
                 interactive_prewarm,
                 "_default_slots_root",
-                return_value=Path("C:/hethongspider/spider-windows/engineer/slots"),
+                return_value=Path("C:/hatang/engineer/slots"),
             ),
             patch.object(interactive_prewarm, "_current_process_session_id", return_value=0),
             patch.object(interactive_prewarm, "_prepare_and_launch_slot") as launch_mock,
@@ -51,7 +51,7 @@ class InteractivePrewarmTests(unittest.TestCase):
             patch.object(
                 interactive_prewarm,
                 "_default_slots_root",
-                return_value=Path("C:/hethongspider/spider-windows/engineer/slots"),
+                return_value=Path("C:/hatang/engineer/slots"),
             ),
             patch.object(interactive_prewarm, "_current_process_session_id", return_value=3),
             patch.object(interactive_prewarm, "_policy_target_session_id", return_value=2),
@@ -130,6 +130,23 @@ class InteractivePrewarmTests(unittest.TestCase):
         kill_mock.assert_not_called()
         prepare_mock.assert_not_called()
         launch_mock.assert_not_called()
+
+    def test_launch_terminal_blocks_dirty_credential_state(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+            (config_dir / "config.ini").write_text(
+                "[Common]\r\nLogin=463298561\r\nPassword=\r\nServer=Exness-MT5Trial17\r\nAutoConnect=1\r\n",
+                encoding="utf-16le",
+            )
+
+            with patch.object(interactive_prewarm.subprocess, "Popen") as popen_mock:
+                with self.assertRaisesRegex(RuntimeError, "mt5_dirty_credential_state"):
+                    interactive_prewarm._launch_terminal(slot_dir)
+
+        popen_mock.assert_not_called()
 
     def test_prepare_and_launch_preserves_existing_slot_credentials_without_parking(self) -> None:
         with TemporaryDirectory() as tmpdir:

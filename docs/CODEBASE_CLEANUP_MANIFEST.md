@@ -1,8 +1,8 @@
 # Codebase Cleanup Manifest
 
 Snapshot date: 2026-04-25
-Workspace: `C:\hethongspider`
-Scope of this manifest: **Windows runner repository** (`spider-windows/`).
+Workspace: `C:\hatang`
+Scope of this manifest: **Windows runner repository** (`C:\hatang`).
 
 The Linux control-plane portion of the cleanup plan (commit 2 + the Linux
 parts of commit 3 and commit 4) is documented at the bottom of this file
@@ -197,7 +197,7 @@ Standard install path on a fresh Windows host:
 
 1. Install dependencies from `requirements.txt`.
 2. Stage credentials in `.env` (never committed; pinned by `.gitignore`).
-3. `cd C:\hethongspider\spider-windows`
+3. `cd C:\hatang`
 4. `python runner\app\check_connectivity.py` — preflight against backend +
    Redis. Run with `--write-probe` only when ready to publish a probe event.
 5. `runner\install_cluster_watchdog_nssm.ps1 -StartNow` — installs and
@@ -274,7 +274,7 @@ product approval before any further reduction:
 
 The following items from the original 4-commit plan touch `backend_ai/`,
 `frontend-v2/`, `hubbot/`, `ops/`, and other Linux-side repos that do not
-exist on the Windows host (`C:\hethongspider`). They must be applied by the
+exist on the Windows host (`C:\hatang`). They must be applied by the
 Linux owner using the same per-commit discipline.
 
 ### COMMIT 1 (Linux portion)
@@ -349,7 +349,7 @@ otherwise record as skipped.
   AND `PROJECT_ROOT` is not set, the upward walk for `engineer/` may match
   an unintended directory. The fallback `this_file.parents[2]` mitigates
   this by always returning a deterministic ancestor of `engine_loader.py`.
-  Mitigation: set `PROJECT_ROOT=C:\hethongspider\spider-windows` in the
+  Mitigation: set `PROJECT_ROOT=C:\hatang` in the
   service environment.
 - `runner/app/check_connectivity.py` and a few legacy modules still use the
   dual-import pattern `from shared.config import ...` / `from runner.app.shared.config import ...`.

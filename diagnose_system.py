@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-# Ghim runner/app (chua shared) vao sys.path; load .env tu C:\he_thong_spider\spider\spider\.env
+# Ghim runner/app (chua shared) vao sys.path; load .env tu C:\hatang\.env
 def _bootstrap():
     this = Path(__file__).resolve()
     app_dir = this.parent / "runner" / "app"
@@ -32,7 +32,7 @@ _bootstrap()
 
 def check_report():
     print("=" * 50)
-    print("HỆ THỐNG KIỂM TRA SỨC KHỎE SPIDER AI")
+    print("HỆ THỐNG KIỂM TRA SỨC KHỎE CNTx labs")
     print("=" * 50)
 
     # 1. Kiểm tra Môi trường (Environment)
@@ -105,6 +105,6 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception:
-        print("FATAL: Load .env that bai. Kiem tra C:\\he_thong_spider\\spider\\spider\\.env")
+        print("FATAL: Load .env that bai. Kiem tra C:\\hatang\\.env")
         sys.exit(1)
     check_report()

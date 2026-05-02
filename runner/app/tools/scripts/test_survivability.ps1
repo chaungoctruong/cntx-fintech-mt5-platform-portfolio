@@ -26,9 +26,9 @@ Write-Host "  -> Start   : $StartBefore"
 Write-Host "  -> CmdLine : $($Process.CommandLine)"
 
 # 2. Thực hiện Restart Service
-Write-Host "`n[2] TIẾN HÀNH RESTART SPIDER_CONSUMER VÀ SPIDER_MONITOR..." -ForegroundColor Yellow
-Restart-Service -Name "Spider_Consumer" -Force
-Restart-Service -Name "Spider_Monitor" -Force
+Write-Host "`n[2] TIẾN HÀNH RESTART CNTX_CONSUMER VÀ CNTX_MONITOR..." -ForegroundColor Yellow
+Restart-Service -Name "CntxConsumer" -Force
+Restart-Service -Name "CntxMonitor" -Force
 Write-Host "  -> Đã Restart thành công. Đợi 3 giây để hệ thống nhận diện lại slot..."
 Start-Sleep -Seconds 3
 

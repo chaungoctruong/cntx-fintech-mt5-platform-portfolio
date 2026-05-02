@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($ServiceName)) {
-    $ServiceName = if ($env:SPIDER_CLUSTER_SERVICE) { $env:SPIDER_CLUSTER_SERVICE } else { 'SpiderRunnerCluster' }
+    $ServiceName = if ($env:CNTX_CLUSTER_SERVICE) { $env:CNTX_CLUSTER_SERVICE } else { 'CntxRunnerCluster' }
 }
 if ([string]::IsNullOrWhiteSpace($RunnerProfile)) {
     $RunnerProfile = if ($env:RUNNER_PROFILE_CLASS) { $env:RUNNER_PROFILE_CLASS } else { 'normal' }
@@ -64,7 +64,7 @@ if ([string]::IsNullOrWhiteSpace($RunnerBuildTime)) {
     $RunnerBuildTime = if ($env:RUNNER_BUILD_TIME) { $env:RUNNER_BUILD_TIME } else { (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") }
 }
 
-function Resolve-SpiderPath {
+function Resolve-CntxPath {
     param(
         [string[]]$Candidates
     )
@@ -80,13 +80,13 @@ function Resolve-SpiderPath {
     return $null
 }
 
-function Resolve-SpiderPython {
+function Resolve-CntxPython {
     param(
         [string]$RepoRoot
     )
 
-    $resolved = Resolve-SpiderPath @(
-        $env:SPIDER_PYTHON,
+    $resolved = Resolve-CntxPath @(
+        $env:CNTX_PYTHON,
         (Join-Path $RepoRoot '.venv\Scripts\python.exe'),
         (Join-Path $RepoRoot 'venv\Scripts\python.exe'),
         (Join-Path (Split-Path $RepoRoot -Parent) 'venv\Scripts\python.exe')
@@ -100,16 +100,16 @@ function Resolve-SpiderPython {
         return $pythonCmd.Source
     }
 
-    throw 'Khong tim thay python.exe. Hay set SPIDER_PYTHON hoac cai Python vao PATH.'
+    throw 'Khong tim thay python.exe. Hay set CNTX_PYTHON hoac cai Python vao PATH.'
 }
 
-function Resolve-SpiderNssm {
+function Resolve-CntxNssm {
     param(
         [string]$RepoRoot
     )
 
-    $resolved = Resolve-SpiderPath @(
-        $env:SPIDER_NSSM,
+    $resolved = Resolve-CntxPath @(
+        $env:CNTX_NSSM,
         (Join-Path $RepoRoot 'nssm-2.24\win64\nssm.exe'),
         (Join-Path $RepoRoot 'nssm-2.24\win32\nssm.exe')
     )
@@ -122,7 +122,7 @@ function Resolve-SpiderNssm {
         return $nssmCmd.Source
     }
 
-    throw 'Khong tim thay nssm.exe. Hay set SPIDER_NSSM hoac dat nssm.exe vao PATH.'
+    throw 'Khong tim thay nssm.exe. Hay set CNTX_NSSM hoac dat nssm.exe vao PATH.'
 }
 
 function Get-WatchdogScriptPath {
@@ -130,8 +130,8 @@ function Get-WatchdogScriptPath {
         [string]$RunnerRoot
     )
 
-    $resolved = Resolve-SpiderPath @(
-        $env:SPIDER_WATCHDOG,
+    $resolved = Resolve-CntxPath @(
+        $env:CNTX_WATCHDOG,
         (Join-Path $RunnerRoot 'watchdog.py')
     )
     if ($resolved) {
@@ -179,8 +179,8 @@ function Stop-ServiceIfRunning {
     Start-Sleep -Seconds 2
 }
 
-$pythonPath = Resolve-SpiderPython -RepoRoot $repoRoot
-$nssmPath = Resolve-SpiderNssm -RepoRoot $repoRoot
+$pythonPath = Resolve-CntxPython -RepoRoot $repoRoot
+$nssmPath = Resolve-CntxNssm -RepoRoot $repoRoot
 $watchdogPath = Get-WatchdogScriptPath -RunnerRoot $runnerRoot
 
 if (-not (Test-Path $serviceLogDir)) {
@@ -244,9 +244,9 @@ Set-NssmValue -NssmPath $nssmPath -Arguments @(
     ("RUNNER_PROFILE_CLASS={0}" -f $RunnerProfile),
     ("RUNNER_API_PORT={0}" -f $ApiPort),
     ("RUNNER_BRIDGE_PORT={0}" -f $BridgePort),
-    ("SPIDER_CLUSTER_SERVICE={0}" -f $ServiceName),
-    ("SPIDER_WATCHDOG={0}" -f $watchdogPath),
-    ("SPIDER_PYTHON={0}" -f $pythonPath),
+    ("CNTX_CLUSTER_SERVICE={0}" -f $ServiceName),
+    ("CNTX_WATCHDOG={0}" -f $watchdogPath),
+    ("CNTX_PYTHON={0}" -f $pythonPath),
     ("RUNNER_VERSION={0}" -f $RunnerVersion),
     ("RUNNER_GIT_SHA={0}" -f $RunnerGitSha),
     ("RUNNER_BUILD_TIME={0}" -f $RunnerBuildTime)

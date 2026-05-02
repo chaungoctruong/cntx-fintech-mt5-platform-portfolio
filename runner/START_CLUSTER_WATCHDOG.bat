@@ -11,15 +11,15 @@ if not "%errorlevel%"=="0" (
 for %%I in ("%~dp0.") do set "ROOT=%%~fI"
 for %%I in ("%ROOT%\..") do set "REPO_ROOT=%%~fI"
 
-set "NSSM=%SPIDER_NSSM%"
+set "NSSM=%CNTX_NSSM%"
 if not defined NSSM set "NSSM=%REPO_ROOT%\nssm-2.24\win64\nssm.exe"
 if not exist "%NSSM%" set "NSSM=%REPO_ROOT%\nssm-2.24\win32\nssm.exe"
 if not exist "%NSSM%" (
   for /f "delims=" %%I in ('where nssm.exe 2^>nul') do if not defined NSSM_FOUND set "NSSM=%%~fI" & set "NSSM_FOUND=1"
 )
 
-set "SERVICE=%SPIDER_CLUSTER_SERVICE%"
-if not defined SERVICE set "SERVICE=SpiderRunnerCluster"
+set "SERVICE=%CNTX_CLUSTER_SERVICE%"
+if not defined SERVICE set "SERVICE=CntxRunnerCluster"
 set "INSTALLER=%ROOT%\install_cluster_watchdog_nssm.ps1"
 
 if not exist "%INSTALLER%" (

@@ -258,7 +258,7 @@ def main() -> int:
         "stdout_path": str(stdout_path),
         "script_path": str(script_path),
     }
-    task_name = str(args.task_name or "").strip() or (r"\HethongSpiderRuntimeHealthOnce_" + uuid.uuid4().hex[:8])
+    task_name = str(args.task_name or "").strip() or (r"\CntxRuntimeHealthOnce_" + uuid.uuid4().hex[:8])
     try:
         pid = _launch_with_wts(session_id, command_line, repo)
         result.update({"ok": True, "method": "WTSQueryUserToken/CreateProcessAsUserW", "pid": pid})

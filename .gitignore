@@ -66,7 +66,10 @@ engineer/templates/exness/Profiles/
 engineer/templates/exness/MQL5/Profiles/Tester/
 engineer/templates/exness/temp/
 engineer/templates/verify-worker-*/
+engineer/templates/verify-dbgmarkets-*/
 engineer/templates/exness_ipc_golden_*/
+engineer/runtime_bases/
+ops/
 bot-trading/
 
 # Archived runner/logs evidence (operator history, not for git tracking)

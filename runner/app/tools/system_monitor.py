@@ -40,7 +40,7 @@ except Exception:
 
 
 def _load_env_manual() -> dict:
-    env_path = Path(r"C:\he_thong_spider\.env")
+    env_path = Path(r"C:\hatang\.env")
     env_data = {}
     if env_path.exists():
         try:
@@ -129,7 +129,7 @@ def _collect_and_send() -> None:
     next_time_str = time.strftime("%H:%M:%S", time.localtime(next_ts))
 
     report = (
-        f"🤖 <b>[SPIDER MONITOR] - {node_id}</b>\n"
+        f"🤖 <b>[CNTX MONITOR] - {node_id}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"💻 <b>CPU VPS:</b> {cpu_pct:.1f}% {'⚠️' if is_cpu_high else ''}\n"
         f"🧠 <b>RAM VPS:</b> {ram_pct:.1f}% ({used_gb:.1f}/{total_gb:.1f}GB) {'⚠️' if is_ram_high else ''}\n"

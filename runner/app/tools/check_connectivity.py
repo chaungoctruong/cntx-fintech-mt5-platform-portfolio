@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """Chạy script này trên máy Windows (Runner) để kiểm tra kết nối tới Backend + Redis."""
 import os
 import sys
@@ -10,7 +10,7 @@ try:
 except ImportError:
     load_dotenv = None
 
-# Load .env từ project root (he_thong_spider): từ app/tools/ lên 4 cấp tới gốc repo workspace
+# Load .env từ project root (cntx_labs): từ app/tools/ lên 4 cấp tới gốc repo workspace
 _root_path = Path(__file__).resolve().parents[4]
 _root = str(_root_path)
 _env_file = _root_path / ".env"

@@ -735,6 +735,75 @@ def _reset_slot_startup_profile(
     return touched
 
 
+def _write_active_login_common_profile(
+    terminal_path: str,
+    *,
+    login: int | str | None,
+    password: str | None,
+    server: str | None,
+) -> list[str]:
+    """Seed active runtime common.ini so MT5 does not stop at first-run login UI."""
+    slot_dir = _slot_dir(terminal_path)
+    if not slot_dir.is_dir():
+        return []
+
+    try:
+        login_value = int(login) if str(login or "").strip() else 0
+    except (TypeError, ValueError):
+        login_value = 0
+    password_value = str(password or "").strip()
+    server_value = str(server or "").strip()
+    if login_value <= 0 or not password_value or not server_value:
+        return []
+
+    lines = [
+        "[Common]",
+        f"Login={login_value}",
+        f"Password={password_value}",
+        f"Server={server_value}",
+        "AutoConnect=1",
+        "ProxyEnable=0",
+        "ProxyType=0",
+        "CertInstall=1",
+        "CertConfirm=0",
+        "NewsEnable=0",
+        "SoundEnable=0",
+        "NotificationsEnable=0",
+        "EnableOpenCL=0",
+        "Services=0",
+        "Campaign=",
+        "Source=",
+        "",
+        "[Experts]",
+        "Enabled=1",
+        "ExpertsEnable=1",
+        "AllowLiveTrading=1",
+        "AllowDllImport=1",
+        "AllowConfirms=0",
+    ]
+
+    touched: list[str] = []
+    seen: set[str] = set()
+    for cfg_dir in (slot_dir / "config", slot_dir / "Config"):
+        try:
+            resolved_key = str(cfg_dir.resolve()).lower()
+        except Exception:
+            resolved_key = str(cfg_dir).lower()
+        if resolved_key in seen:
+            continue
+        seen.add(resolved_key)
+        try:
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            common_path = cfg_dir / "common.ini"
+            _write_utf16_ini(common_path, lines)
+            touched.append(str(common_path))
+        except OSError as exc:
+            log.debug("Could not seed active login common profile %s: %s", cfg_dir, exc)
+        except Exception:
+            continue
+    return touched
+
+
 def reset_verification_startup_profile(
     terminal_path: str,
     *,
@@ -1752,6 +1821,39 @@ def prepare_files(
                 step_to,
                 _reset_active_profile,
                 step="reset_active_startup_profile",
+            )
+
+        if (
+            not warm_mode
+            and not hot_swap_diskless
+            and not hot_swap_skip_config_write
+            and _env_flag("MT5_ACTIVE_COMMON_LOGIN_PROFILE", True)
+        ):
+
+            def _seed_active_common_login() -> None:
+                touched = _write_active_login_common_profile(
+                    terminal_path,
+                    login=login,
+                    password=password,
+                    server=server,
+                )
+                _prepare_files_runtime_log(
+                    runtime_log,
+                    "active_common_login_profile",
+                    profile_id,
+                    slot_id,
+                    step="files=%d" % len(touched),
+                )
+
+            _prepare_files_timed_block(
+                runtime_log,
+                profile_id,
+                slot_id,
+                "active_common_login_begin",
+                "active_common_login_end",
+                step_to,
+                _seed_active_common_login,
+                step="common.ini",
             )
 
         def _bases_and_patch() -> None:

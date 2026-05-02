@@ -42,8 +42,7 @@ def normalize_shard_name(raw: Any) -> str:
 def current_shard_name(explicit: str = "") -> str:
     for raw in (
         explicit,
-        os.getenv("HETHONGSPIDER_MT5_SHARD_NAME", ""),
-        os.getenv("SPIDER_MT5_SHARD_NAME", ""),
+        os.getenv("CNTX_MT5_SHARD_NAME", ""),
         os.getenv("SESSION_SHARD_ID", ""),
     ):
         value = normalize_shard_name(raw)
@@ -55,8 +54,7 @@ def current_shard_name(explicit: str = "") -> str:
 def current_report_suffix(explicit: str = "") -> str:
     for raw in (
         explicit,
-        os.getenv("HETHONGSPIDER_MT5_REPORT_SUFFIX", ""),
-        os.getenv("SPIDER_MT5_REPORT_SUFFIX", ""),
+        os.getenv("CNTX_MT5_REPORT_SUFFIX", ""),
         current_shard_name(""),
     ):
         value = normalize_shard_name(raw)

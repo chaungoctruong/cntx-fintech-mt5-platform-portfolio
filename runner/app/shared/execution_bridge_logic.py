@@ -125,7 +125,7 @@ def place_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[st
         "tp": float(payload.get("tp") or 0.0),
         "deviation": int(payload.get("deviation") or 20),
         "magic": int(payload.get("magic") or 0),
-        "comment": str(payload.get("comment") or "spider-runner"),
+        "comment": str(payload.get("comment") or "cntx-runner"),
         "type_time": int(payload.get("type_time") or getattr(mt5_module, "ORDER_TIME_GTC", 0)),
         "type_filling": int(payload.get("type_filling") or getattr(mt5_module, "ORDER_FILLING_IOC", 1)),
     }
@@ -146,7 +146,7 @@ def modify_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[s
         "position": target,
         "sl": float(payload.get("sl") or 0.0),
         "tp": float(payload.get("tp") or 0.0),
-        "comment": str(payload.get("comment") or "spider-runner-modify"),
+        "comment": str(payload.get("comment") or "cntx-runner-modify"),
     }
     result = mt5_module.order_send(request)
     if result is None:
@@ -179,7 +179,7 @@ def close_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[st
         "price": price,
         "deviation": int(payload.get("deviation") or 20),
         "magic": int(payload.get("magic") or 0),
-        "comment": str(payload.get("comment") or "spider-runner-close"),
+        "comment": str(payload.get("comment") or "cntx-runner-close"),
         "type_time": getattr(mt5_module, "ORDER_TIME_GTC", 0),
         "type_filling": getattr(mt5_module, "ORDER_FILLING_IOC", 1),
     }

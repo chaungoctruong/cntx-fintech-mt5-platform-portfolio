@@ -958,6 +958,8 @@ class RunnerControlPlaneService:
         phase = str(payload.get("phase") or "").strip().lower()
         mt5_last_error = str(payload.get("mt5_last_error") or "").strip().lower()
         reason = str(error_text or payload.get("reason") or "").strip().lower()
+        if "missing_mt5_credentials" in reason or "missing_mt5_credentials" in phase:
+            return True
         login_failed = phase == "mt5_login_failed" or "login_returned_false" in reason
         user_input_failed = any(
             token in " ".join([reason, mt5_last_error])
@@ -993,6 +995,8 @@ class RunnerControlPlaneService:
         ):
             return SlotFailureCategory.MT5.value
         if "verification_hard_timeout" in lowered or "interactive_verification_timeout" in lowered:
+            return SlotFailureCategory.MT5.value
+        if "mt5_dirty_credential_state" in lowered or "mt5_login_modal_blocked" in lowered:
             return SlotFailureCategory.MT5.value
         if "terminal_initialize_failed" in lowered or "ipc" in lowered or "broker_connection_timeout" in lowered:
             return SlotFailureCategory.MT5.value
@@ -1084,6 +1088,14 @@ class RunnerControlPlaneService:
                 "retryable": True,
                 "user_message_key": "runner_slot_unavailable_retry",
             }
+        if "mt5_dirty_credential_state" in text or "mt5_login_modal_blocked" in text:
+            return {
+                "failure_kind": "runner_mt5_template_dirty",
+                "failure_category": str(category or SlotFailureCategory.MT5.value),
+                "error_code": "MT5_DIRTY_CREDENTIAL_STATE",
+                "retryable": False,
+                "user_message_key": "mt5_template_dirty_credentials",
+            }
         if any(
             token in text
             for token in (
@@ -1093,6 +1105,8 @@ class RunnerControlPlaneService:
                 "interactive_verification_worker_timeout",
                 "template_verification_worker_timeout",
                 "terminal_initialize_failed",
+                "mt5_ipc_initialize_failed",
+                "mt5_ipc_timeout",
                 "verification_mt5_init_lock_timeout",
                 "warm_attach_failed",
                 "warm_attach_direct_credentials_failed",
@@ -1100,8 +1114,10 @@ class RunnerControlPlaneService:
                 "login_timeout",
                 "mt5_login_returned_false",
                 "account_info_none",
+                "mt5_account_info_none",
                 "account_info_failed",
                 "verify_login_mismatch",
+                "mt5_wrong_account",
                 "verify_server_mismatch",
                 "broker_connection_timeout",
             )
