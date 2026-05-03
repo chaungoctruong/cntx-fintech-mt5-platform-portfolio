@@ -109,7 +109,37 @@ def _reusable_ready_without_ipc(record: SlotRuntimeRecord) -> bool:
     return str(record.metadata.get("verification_recovered_reason") or "").strip() == "retryable_verification_failure_released"
 
 
-def _available_for_new_account(record: SlotRuntimeRecord, *, now: float | None = None) -> bool:
+def _resident_worker_block_reason(
+    record: SlotRuntimeRecord,
+    *,
+    now: float,
+    require_resident_worker_for_start: bool = True,
+    resident_worker_freshness_sec: float = 120.0,
+) -> str:
+    if not bool(record.metadata.get("ipc_ready", False)):
+        return ""
+    if not require_resident_worker_for_start:
+        return ""
+    if not bool(record.metadata.get("resident_worker_owner", False)):
+        return "slot_resident_worker_missing"
+    if int(record.metadata.get("resident_worker_pid") or 0) <= 0:
+        return "slot_resident_worker_missing"
+    freshness_sec = max(0.0, float(resident_worker_freshness_sec or 0.0))
+    if freshness_sec > 0.0:
+        heartbeat_at = _safe_float(record.metadata.get("resident_worker_heartbeat_at"))
+        if heartbeat_at <= 0.0 or (float(now) - heartbeat_at) > freshness_sec:
+            return "slot_resident_worker_stale"
+    return ""
+
+
+def _available_for_new_account(
+    record: SlotRuntimeRecord,
+    *,
+    now: float | None = None,
+    require_resident_worker_for_start: bool = True,
+    resident_worker_freshness_sec: float = 120.0,
+) -> bool:
+    observed_at = float(now if now is not None else time.time())
     if slot_control_plane_state(record.state) != "ready":
         return False
     if record.binding:
@@ -118,7 +148,14 @@ def _available_for_new_account(record: SlotRuntimeRecord, *, now: float | None =
         return False
     if "ipc_ready" in record.metadata and not bool(record.metadata.get("ipc_ready", False)):
         return False
-    if _safe_float(record.metadata.get("verification_retry_after")) > float(now if now is not None else time.time()):
+    if _safe_float(record.metadata.get("verification_retry_after")) > observed_at:
+        return False
+    if _resident_worker_block_reason(
+        record,
+        now=observed_at,
+        require_resident_worker_for_start=require_resident_worker_for_start,
+        resident_worker_freshness_sec=resident_worker_freshness_sec,
+    ):
         return False
     # Product safety: a Windows MT5 runtime slot is not available just because
     # the folder exists or MT5 can be opened. START_BOT for Python/MT5 runtimes
@@ -133,7 +170,13 @@ def _supported_runtime_adapters(record: SlotRuntimeRecord) -> list[str]:
     return supported
 
 
-def _start_block_reason(record: SlotRuntimeRecord, *, now: float | None = None) -> str:
+def _start_block_reason(
+    record: SlotRuntimeRecord,
+    *,
+    now: float | None = None,
+    require_resident_worker_for_start: bool = True,
+    resident_worker_freshness_sec: float = 120.0,
+) -> str:
     observed_at = float(now if now is not None else time.time())
     if slot_control_plane_state(record.state) != "ready":
         return f"slot_unavailable_state:{record.state.value}"
@@ -144,6 +187,14 @@ def _start_block_reason(record: SlotRuntimeRecord, *, now: float | None = None) 
     retry_after = _safe_float(record.metadata.get("verification_retry_after"))
     if retry_after > observed_at:
         return "slot_verification_cooldown"
+    resident_reason = _resident_worker_block_reason(
+        record,
+        now=observed_at,
+        require_resident_worker_for_start=require_resident_worker_for_start,
+        resident_worker_freshness_sec=resident_worker_freshness_sec,
+    )
+    if resident_reason:
+        return resident_reason
     if bool(record.metadata.get("ipc_ready", False)) or _reusable_ready_without_ipc(record):
         return ""
     return "slot_not_ipc_ready"
@@ -154,6 +205,8 @@ def slot_inventory_entry(
     *,
     now: float | None = None,
     recent_recovery_window_sec: float = 180.0,
+    require_resident_worker_for_start: bool = True,
+    resident_worker_freshness_sec: float = 120.0,
 ) -> dict[str, Any]:
     observed_at = float(now if now is not None else time.time())
     liveness = dict(record.metadata.get("mt5_liveness") or {})
@@ -197,8 +250,18 @@ def slot_inventory_entry(
     resident_worker_pid = int(record.metadata.get("resident_worker_pid") or 0)
     resident_worker_heartbeat_at = _safe_float(record.metadata.get("resident_worker_heartbeat_at"))
     supported_runtime_adapters = _supported_runtime_adapters(record)
-    start_block_reason = _start_block_reason(record, now=observed_at)
-    available_for_new_account = _available_for_new_account(record, now=observed_at)
+    start_block_reason = _start_block_reason(
+        record,
+        now=observed_at,
+        require_resident_worker_for_start=require_resident_worker_for_start,
+        resident_worker_freshness_sec=resident_worker_freshness_sec,
+    )
+    available_for_new_account = _available_for_new_account(
+        record,
+        now=observed_at,
+        require_resident_worker_for_start=require_resident_worker_for_start,
+        resident_worker_freshness_sec=resident_worker_freshness_sec,
+    )
     return {
         "slot_id": slot_contract_id(record.slot_id),
         "storage_slot_id": slot_storage_id(record.slot_id),

@@ -192,6 +192,8 @@ class SlotManager:
                 record,
                 now=observed_at,
                 recent_recovery_window_sec=recent_recovery_window_sec,
+                require_resident_worker_for_start=bool(getattr(self._env, "require_resident_worker_for_start", True)),
+                resident_worker_freshness_sec=float(getattr(self._env, "resident_worker_freshness_sec", 120.0) or 0.0),
             )
             for record in records
         ]
@@ -578,6 +580,19 @@ class SlotManager:
         if not bool(getattr(self._env, "require_ipc_ready_for_start", True)):
             return True, ""
         if bool(record.metadata.get("ipc_ready", False)):
+            if bool(getattr(self._env, "require_resident_worker_for_start", True)):
+                if not bool(record.metadata.get("resident_worker_owner", False)):
+                    return False, "slot_resident_worker_missing"
+                if int(record.metadata.get("resident_worker_pid") or 0) <= 0:
+                    return False, "slot_resident_worker_missing"
+                freshness_sec = float(getattr(self._env, "resident_worker_freshness_sec", 0.0) or 0.0)
+                if freshness_sec > 0.0:
+                    try:
+                        heartbeat_at = float(record.metadata.get("resident_worker_heartbeat_at") or 0.0)
+                    except Exception:
+                        heartbeat_at = 0.0
+                    if heartbeat_at <= 0.0 or (time.time() - heartbeat_at) > freshness_sec:
+                        return False, "slot_resident_worker_stale"
             return True, ""
         if record.state in {SlotState.IPC_READY, SlotState.WARM_IDLE}:
             return True, ""
@@ -991,9 +1006,50 @@ class SlotManager:
                     raise _StartBotFastFailure(error_text)
                 with self._lock:
                     current = self._record_for_slot(record.slot_id)
-                    if current.state != SlotState.PREPARING or not current.binding:
+                    if not current.binding and record.binding:
+                        active_job = {}
+                        try:
+                            load_active_job = getattr(self._runtime_launcher, "load_active_job", None)
+                            if callable(load_active_job):
+                                active_job = load_active_job(command.account_id)
+                        except Exception:
+                            active_job = {}
+                        active_slot_id = slot_storage_id(active_job.get("slot_id")) if active_job else ""
+                        active_deployment_id = str(active_job.get("deployment_id") or "").strip() if active_job else ""
+                        worker_pid = self._interactive_response_worker_pid(response)
+                        if (
+                            active_job
+                            and active_slot_id == slot_storage_id(record.slot_id)
+                            and active_deployment_id == str(command.deployment_id or "").strip()
+                            and worker_pid > 0
+                        ):
+                            current.set_binding(record.binding, resumed_launch.terminal_path or record.terminal_path)
+                            current.worker_pid = resumed_launch.worker_pid
+                            current.metadata["interactive_handoff_state_restored_from"] = f"{current.state.value}_binding_lost"
+                            self._state_store.save(current)
+                    binding_matches = bool(
+                        current.binding
+                        and str(current.binding.account_id or current.account_id or "").strip()
+                        == str(command.account_id or "").strip()
+                        and str(current.binding.deployment_id or current.deployment_id or "").strip()
+                        == str(command.deployment_id or "").strip()
+                    )
+                    state_matches = current.state == SlotState.PREPARING or (
+                        binding_matches
+                        and current.state in {SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.READY, SlotState.ACTIVE}
+                    )
+                    if not state_matches or not current.binding:
                         self._fail_start_interactive_handoff(current, "interactive_handoff_state_lost")
                         raise _StartBotFastFailure("interactive_handoff_state_lost")
+                    if current.state == SlotState.ACTIVE:
+                        current.worker_pid = resumed_launch.worker_pid
+                        if resumed_launch.adapter_pid:
+                            current.metadata["adapter_pid"] = resumed_launch.adapter_pid
+                        self._clear_interactive_handoff_metadata(current)
+                        self._state_store.save(current)
+                        return SlotCommandResult(record=current.clone(), message="bot_started")
+                    if current.state != SlotState.PREPARING:
+                        current.metadata["interactive_handoff_state_restored_from"] = current.state.value
                     current.worker_pid = resumed_launch.worker_pid
                     if resumed_launch.adapter_pid:
                         current.metadata["adapter_pid"] = resumed_launch.adapter_pid
@@ -1070,6 +1126,9 @@ class SlotManager:
         with self._lock:
             machine = self._machine(record)
             self._clear_interactive_handoff_metadata(record)
+            if record.state in {SlotState.IPC_READY, SlotState.WARM_IDLE}:
+                machine.transition(SlotState.PREPARING, reason="interactive_handoff_state_restored")
+                machine = self._machine(record)
             machine.transition(SlotState.READY, reason="terminal_attached")
             machine.transition(SlotState.ACTIVE, reason="bot_runtime_started")
             self._risk_guards[record.slot_id] = LocalRiskGuard(risk_policy)
@@ -1693,11 +1752,22 @@ class SlotManager:
             else:
                 self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
             with self._lock:
-                machine = self._machine(record)
+                record = self._record_for_slot(record.slot_id)
                 record.clear_binding(keep_sticky=True)
                 self._clear_interactive_handoff_metadata(record)
                 self._risk_guards.pop(record.slot_id, None)
-                if record.state != SlotState.READY:
+                if record.state == SlotState.BROKEN:
+                    machine = self._machine(record)
+                    machine.transition(
+                        SlotState.REBUILDING,
+                        reason="start_bot_command_failed_cleanup",
+                        error="",
+                        failure_category="",
+                    )
+                if record.state in {SlotState.IPC_READY, SlotState.WARM_IDLE}:
+                    pass
+                elif record.state != SlotState.READY:
+                    machine = self._machine(record)
                     machine.transition(
                         SlotState.READY,
                         reason="start_bot_command_failed",
@@ -1786,8 +1856,10 @@ class SlotManager:
                     if record.state != expected_state or not record.binding:
                         continue
                     response = load_launch_response(self._env, slot_id)
+                    response_is_current = bool(response)
                     deadline_at = float(record.metadata.get("interactive_handoff_deadline_at") or 0.0)
                     if response and not self._interactive_response_matches(record, response):
+                        response_is_current = False
                         response = {}
                     response_ready = bool(response.get("accepted")) and bool(response.get("ready"))
                     if response_ready and self._interactive_response_worker_pid(response) <= 0:

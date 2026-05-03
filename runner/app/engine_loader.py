@@ -48,8 +48,11 @@ def get_bot_trading_dir() -> Path:
     """Return the bot-trading repository root used for runtime bot packages."""
     env_root = os.getenv("BOT_TRADING_ROOT", "").strip()
     if env_root:
-        return Path(env_root).expanduser().resolve()
-    return (get_project_root().parent / "bot-trading").resolve()
+        path = Path(env_root).expanduser().resolve()
+        if path.is_dir():
+            return path
+        log.warning("BOT_TRADING_ROOT does not exist, falling back to project bot-trading: %s", path)
+    return (get_project_root() / "bot-trading").resolve()
 
 
 def _contract_app_dir(package_root: Path) -> Path | None:
@@ -69,6 +72,9 @@ def _resolve_bot_root(bot_trading_dir: Path, bot_code: str) -> Path | None:
     root = (Path(bot_trading_dir).resolve() / bot_code).resolve()
     if root.is_dir():
         return root
+    wrapper_root = (get_project_root() / "engineer" / bot_code).resolve()
+    if wrapper_root.is_dir():
+        return wrapper_root
     return None
 
 

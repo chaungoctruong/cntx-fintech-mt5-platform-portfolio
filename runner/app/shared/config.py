@@ -510,7 +510,7 @@ class RunnerEnv:
         )
         self.start_bot_attached_ready_timeout_sec = max(
             0.5,
-            _env_float("START_BOT_ATTACHED_READY_TIMEOUT_SEC", 3.0),
+            _env_float("START_BOT_ATTACHED_READY_TIMEOUT_SEC", 30.0),
         )
         self.start_bot_prepared_ready_timeout_sec = max(
             0.5,

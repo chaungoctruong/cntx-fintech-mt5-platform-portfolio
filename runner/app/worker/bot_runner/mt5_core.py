@@ -810,6 +810,8 @@ def _spawn_mt5_subprocess(
     login: object | None = None,
     password: str = "",
     server: str = "",
+    allow_runtime_credential_config: bool = False,
+    enable_experts: bool | None = None,
 ) -> bool:
     cfg = str(Path(config_path).resolve())
     tp = str(Path(terminal_path).resolve())
@@ -881,7 +883,14 @@ def _spawn_mt5_subprocess(
     if direct_server:
         cmd.append(f"/server:{direct_server}")
     cmd.append("/nobanner")
-    if os.getenv("MT5_SPAWN_ENABLE_EXPERTS", "0").strip().lower() in ("1", "true", "yes", "on"):
+    if enable_experts is None:
+        enable_experts = os.getenv("MT5_SPAWN_ENABLE_EXPERTS", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+    if enable_experts:
         cmd.insert(-1, "/enable_experts")
     try:
         flags = 0

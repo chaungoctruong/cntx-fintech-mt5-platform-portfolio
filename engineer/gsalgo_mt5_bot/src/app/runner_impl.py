@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -38,6 +39,46 @@ def _release_parent_mt5_ipc(log: Any) -> None:
     except Exception as exc:
         try:
             log.debug("[GSALGO_WRAPPER] parent_mt5_ipc_release_skipped err=%s", exc)
+        except Exception:
+            pass
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
+def _active_job_path(ctx: Any) -> Path | None:
+    job = getattr(ctx, "job", {}) or {}
+    profile_id = str(job.get("profile_id") or job.get("account_id") or "").strip()
+    if not profile_id:
+        return None
+    return _repo_root() / "runner" / "app" / "storage" / "active_jobs" / f"{profile_id}.json"
+
+
+def _mark_external_process(ctx: Any, process: subprocess.Popen[str], log: Any) -> None:
+    path = _active_job_path(ctx)
+    if path is None or not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        now = time.time()
+        data.setdefault("launcher_pid", os.getpid())
+        data["runtime_worker_pid"] = int(process.pid or 0)
+        data["external_bot_pid"] = int(process.pid or 0)
+        data["runtime_state"] = "running"
+        data["spawn_pending"] = False
+        data["external_runtime_owns_mt5"] = True
+        data["heartbeat_at"] = now
+        data["updated_at"] = now
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+        log.info("[GSALGO_WRAPPER] external_bot_pid=%s active_job_updated", process.pid)
+    except Exception as exc:
+        try:
+            log.debug("[GSALGO_WRAPPER] active_job_update_skipped err=%s", exc)
         except Exception:
             pass
 
@@ -109,6 +150,7 @@ def run(ctx: Any) -> None:
         encoding="utf-8",
         errors="replace",
     )
+    _mark_external_process(ctx, process, log)
     output_stop = threading.Event()
     output_thread = _pipe_output(process, log, output_stop)
     stop = _stop_event(ctx)

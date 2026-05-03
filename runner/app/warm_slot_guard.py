@@ -1016,7 +1016,8 @@ def _start_interactive_start_worker(env: RunnerEnv, slot_id: str, request: dict[
     log_path.parent.mkdir(parents=True, exist_ok=True)
     # This is the per-user bot worker/cmd process. It attaches to the existing slot MT5;
     # STOP_BOT terminates this worker so no bot can keep placing orders after the user turns it off.
-    cmd = [sys.executable, "-m", "runner.app.worker.bootstrap", str(slot_id), profile_id]
+    python = str(getattr(env, "worker_python", "") or sys.executable)
+    cmd = [python, "-m", "runner.app.worker.bootstrap", str(slot_id), profile_id]
     proc_env = os.environ.copy()
     proc_env["RUNNER_SLOT_ID"] = str(slot_id)
     proc_env["RUNNER_PROFILE_ID"] = profile_id
@@ -1056,6 +1057,42 @@ def _start_interactive_start_worker(env: RunnerEnv, slot_id: str, request: dict[
         if stream is not None:
             stream.close()
     worker_pid = int(proc.pid)
+    try:
+        confirm_sec = max(0.0, float(os.getenv("START_BOT_INTERACTIVE_WORKER_CONFIRM_SEC", "1.0") or 1.0))
+    except Exception:
+        confirm_sec = 1.0
+    exit_code = None
+    if confirm_sec > 0:
+        time.sleep(confirm_sec)
+        exit_code = proc.poll()
+    if exit_code is not None:
+        payload = _read_json(active_job_path)
+        if payload:
+            payload.update(
+                {
+                    "pid": worker_pid,
+                    "worker_pid": worker_pid,
+                    "spawn_pending": False,
+                    "runtime_state": "fatal_interactive_worker_exited_before_ready",
+                    "interactive_worker_error": "worker_exited_before_response",
+                    "interactive_worker_exit_code": int(exit_code),
+                    "updated_at": time.time(),
+                }
+            )
+            _write_json(active_job_path, payload)
+        update_launch_request(
+            env,
+            slot_id,
+            {
+                "worker_pid": worker_pid,
+                "worker_started_at": time.time(),
+                "worker_status": "exited",
+                "worker_exit_code": int(exit_code),
+                "worker_start_attempts": attempts + 1,
+                "active_job_path": active_job_path_text,
+            },
+        )
+        return 0, "worker_exited_before_response", "worker_exited_before_response", active_job_path_text
     update_launch_request(
         env,
         slot_id,

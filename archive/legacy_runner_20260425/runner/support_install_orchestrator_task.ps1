@@ -1,1 +1,0 @@
-# Archived legacy wrapper placeholder.

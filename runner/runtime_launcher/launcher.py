@@ -1039,7 +1039,7 @@ class RuntimeLauncher:
         except Exception:
             return max(self._interactive_handoff_timeout_sec(), 15.0)
 
-    def _interactive_request_expiry(self) -> float:
+    def _interactive_request_expiry(self, *, request_type: str = "") -> float:
         return time.time() + self._interactive_handoff_final_timeout_sec()
 
     def _pending_handoff_result(
@@ -1503,7 +1503,7 @@ class RuntimeLauncher:
             handoff_pending=False,
             attach_existing_terminal=True,
             target_session_id=response.get("target_session_id"),
-            ready_timeout_sec=self._attached_ready_timeout() or 3.0,
+            ready_timeout_sec=self._attached_ready_timeout() or 30.0,
         )
 
     def resume_interactive_start(self, record: SlotRuntimeRecord) -> RuntimeLaunchResult:
@@ -1613,6 +1613,29 @@ class RuntimeLauncher:
         self._stop_slot_terminal_if_configured(record)
         self.cleanup_slot(record)
         return stopped
+
+    def _stop_slot_terminal_if_configured(self, record: SlotRuntimeRecord) -> None:
+        if not bool(getattr(self._env, "kill_terminal_on_stop", False)):
+            return
+        checker = getattr(self._env, "slot_is_always_on", None)
+        if callable(checker):
+            try:
+                if bool(checker(record.slot_id)):
+                    if self._log is not None:
+                        self._log.info(
+                            "[RUNTIME_LAUNCH] terminal_stop_skipped slot_id=%s reason=always_on",
+                            record.slot_id,
+                        )
+                    return
+            except Exception:
+                pass
+        terminal_path = str(record.terminal_path or "").strip()
+        if self._log is not None:
+            self._log.warning(
+                "[RUNTIME_LAUNCH] terminal_stop_skipped slot_id=%s terminal=%s reason=explicit_terminal_kill_not_supported_on_stop",
+                record.slot_id,
+                terminal_path,
+            )
 
     def cleanup_slot(self, record: SlotRuntimeRecord, *, clear_runtime_snapshot: bool = False) -> None:
         binding = record.binding

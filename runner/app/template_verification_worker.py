@@ -512,7 +512,7 @@ def _recycle_worker_terminal_enabled(terminal_path: str) -> bool:
     if not _is_worker_owned_verify_terminal_path(terminal_path):
         return False
     no_kill = str(os.getenv("RUNNER_TEMPLATE_VERIFICATION_NO_KILL") or "").strip().lower()
-    if no_kill in {"1", "true", "yes", "on"} and not _terminal_log_template_enabled():
+    if no_kill in {"1", "true", "yes", "on"}:
         return False
     return True
 

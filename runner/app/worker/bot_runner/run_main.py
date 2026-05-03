@@ -741,6 +741,56 @@ def _ensure_start_bot_trade_ready(
         slot_id=slot_id,
     )
     ok, reason, terminal_allowed, account_allowed = _terminal_trade_ready_state()
+    if not ok and (
+        reason in {"terminal_info_none", "account_info_none"}
+        or reason.startswith("terminal_info_exception:")
+        or reason.startswith("account_info_exception:")
+    ):
+        try:
+            attach_timeout_sec = max(
+                1.0,
+                min(
+                    float(boot_timeout_sec),
+                    float(os.getenv("START_BOT_TRADE_READY_ATTACH_TIMEOUT_SEC", "8") or 8.0),
+                ),
+            )
+        except Exception:
+            attach_timeout_sec = min(float(boot_timeout_sec), 8.0)
+        log.info(
+            "[AUTOTRADING] attach before trade check profile_id=%s slot_id=%s reason=%s timeout_sec=%s",
+            profile_id,
+            slot_id,
+            reason,
+            attach_timeout_sec,
+        )
+        with _temporary_env({"MT5_SKIP_SUBPROCESS_SPAWN": "1"}):
+            if _safe_mt5_init_with_retry(
+                terminal_path=terminal_path,
+                slot_dir=slot_dir,
+                timeout_sec=attach_timeout_sec,
+                config_path=config_path,
+                log=log,
+                boot_wait_sec=0.0,
+                max_retries=0,
+                kill_terminal_on_retry=False,
+                cleanup_on_ipc_retry=False,
+                spawn_terminal=False,
+                login=login,
+                password=password,
+                server=server,
+            ):
+                ok_v, why_v = verify_login_session(mt5, int(login), server, log, slot_id, profile_id)
+                if not ok_v:
+                    log.error(
+                        "[AUTOTRADING] attach verify failed profile_id=%s slot_id=%s reason=%s",
+                        profile_id,
+                        slot_id,
+                        why_v,
+                    )
+                    _mark_active_job_fatal(profile_id, log, reason="mt5_verify_failed", message=why_v)
+                    _push_event(_make_error_event(job, "mt5_verify_failed", why_v, "start_bot"))
+                    return False
+                ok, reason, terminal_allowed, account_allowed = _terminal_trade_ready_state()
     if ok:
         _clear_runtime_mql_surface(terminal_path, log, profile_id, slot_id)
         log.info(
@@ -1636,6 +1686,41 @@ def run_bot(
             reason="prepared_session_expired",
         )
         return None
+
+    if runtime_start:
+        _ph("trade_ready_begin")
+        if not _ensure_start_bot_trade_ready(
+            job,
+            log,
+            cmd_type=cmd_type,
+            terminal_path=terminal_path,
+            slot_dir=slot_dir,
+            config_path=config_path,
+            profile_id=profile_id,
+            slot_id=slot_id,
+            login=login,
+            password=password,
+            server=server,
+            boot_timeout_sec=boot_timeout_sec,
+            boot_wait_sec=boot_wait_sec,
+            connect_timeout_sec=connect_timeout_sec,
+            init_retry_count=init_retry_count,
+            login_timeout_sec=login_timeout_sec,
+            recovery_depth=_recovery_depth,
+            max_recovery_depth=max_rec,
+        ):
+            _ph("trade_ready_end", "fail")
+            _cleanup_failed_mt5_session(
+                job,
+                log,
+                terminal_path,
+                slot_dir,
+                profile_id,
+                slot_id,
+                reason="trade_ready_failed",
+            )
+            return
+        _ph("trade_ready_end")
 
     stop_hb = threading.Event()
     worker_exec_bridge_thread: threading.Thread | None = None

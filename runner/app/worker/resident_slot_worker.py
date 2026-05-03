@@ -362,7 +362,18 @@ class ResidentSlotWorker:
 
     def run_forever(self, *, interval_sec: float = 30.0) -> None:
         while True:
-            self.run_once()
+            try:
+                self.run_once()
+            except TimeoutError as exc:
+                # START_BOT can hold the slot IPC lock while attaching the user
+                # runtime. A resident health refresh must back off, not exit.
+                self.log.warning(
+                    "[RESIDENT_SLOT] healthcheck_lock_busy slot_id=%s reason=%s",
+                    self.slot_id,
+                    exc,
+                )
+            except Exception:
+                self.log.exception("[RESIDENT_SLOT] healthcheck_loop_error slot_id=%s", self.slot_id)
             time.sleep(max(5.0, float(interval_sec or 30.0)))
 
 

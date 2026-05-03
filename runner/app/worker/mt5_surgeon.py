@@ -1840,6 +1840,7 @@ def prepare_files(
     hot_swap_skip_terminal_patch: bool = False,
     hot_swap_skip_config_write: bool = False,
     hot_swap_diskless: bool = False,
+    hard_reset_template: bool = False,
     warm_idle_template_mode: bool | None = None,
 ) -> None:
     step_to = float(os.getenv("PREPARE_FILES_STEP_TIMEOUT_SEC", "0") or 0)

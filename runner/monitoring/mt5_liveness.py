@@ -235,10 +235,14 @@ class MT5TerminalLivenessWatchdog:
         observed_account_id = str((active_job or {}).get("account_id") or account_id or "").strip()
         observed_deployment_id = str((active_job or {}).get("deployment_id") or deployment_id or "").strip()
         runtime_state = str((active_job or {}).get("runtime_state") or "").strip().lower()
-        resolved_worker_pid = self._int_or_none((active_job or {}).get("pid"), worker_pid)
+        external_runtime_owns_mt5 = self._truthy((active_job or {}).get("external_runtime_owns_mt5"))
+        resolved_worker_pid = self._resolve_worker_pid(
+            active_job or {},
+            worker_pid,
+            external_runtime=external_runtime_owns_mt5,
+        )
         resolved_adapter_pid = self._int_or_none((active_job or {}).get("adapter_pid"))
         resolved_terminal_path = str((active_job or {}).get("terminal_path") or terminal_path or "").strip()
-        external_runtime_owns_mt5 = self._truthy((active_job or {}).get("external_runtime_owns_mt5"))
 
         active_job_age_sec = self._payload_age_sec(active_job_path, active_job, now=now)
         snapshot_age_sec = self._payload_age_sec(snapshot_path, snapshot, now=now)
@@ -258,6 +262,9 @@ class MT5TerminalLivenessWatchdog:
             "record_state": str(record_state or "").strip(),
             "record_updated_at": float(record_updated_at or 0.0),
             "external_runtime_owns_mt5": external_runtime_owns_mt5,
+            "launcher_pid": self._int_or_none((active_job or {}).get("launcher_pid")),
+            "runtime_worker_pid": self._int_or_none((active_job or {}).get("runtime_worker_pid")),
+            "external_bot_pid": self._int_or_none((active_job or {}).get("external_bot_pid")),
         }
 
         reasons: list[str] = []
@@ -477,6 +484,34 @@ class MT5TerminalLivenessWatchdog:
             if result > 0:
                 return result
         return None
+
+    def _resolve_worker_pid(
+        self,
+        active_job: dict[str, Any],
+        fallback_pid: int | None,
+        *,
+        external_runtime: bool,
+    ) -> int | None:
+        primary_pid = self._int_or_none(active_job.get("pid"), fallback_pid)
+        if not external_runtime:
+            return primary_pid
+
+        candidates = [
+            self._int_or_none(active_job.get("runtime_worker_pid")),
+            self._int_or_none(active_job.get("external_bot_pid")),
+            primary_pid,
+        ]
+        seen: set[int] = set()
+        first_pid: int | None = None
+        for pid in candidates:
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            if first_pid is None:
+                first_pid = pid
+            if self._process_probe.pid_alive(pid):
+                return pid
+        return first_pid
 
     def _bool_or_none(self, value: Any) -> bool | None:
         if value is None:

@@ -43,16 +43,42 @@ def _is_mt5_terminal_process(proc: Any) -> bool:
     return exe_name == "terminal64.exe"
 
 
-def terminate_worker(pid: int) -> None:
+def _process_exe_key(proc: Any) -> str:
+    try:
+        return str(Path(str(proc.exe() or "")).expanduser().resolve()).lower()
+    except Exception:
+        return ""
+
+
+def terminate_worker(
+    pid: int,
+    *,
+    kill_tree: bool = True,
+    preserve_exe_paths: Iterable[str] | None = None,
+) -> None:
     if not pid:
         return
+    preserve_paths: set[str] = set()
+    for raw_path in preserve_exe_paths or []:
+        try:
+            preserve_paths.add(str(Path(str(raw_path)).expanduser().resolve()).lower())
+        except Exception:
+            continue
+
+    def should_preserve(proc: Any) -> bool:
+        if _is_mt5_terminal_process(proc):
+            return True
+        exe_key = _process_exe_key(proc)
+        return bool(exe_key and exe_key in preserve_paths)
 
     if psutil:
         try:
             proc = psutil.Process(pid)
-            if _is_mt5_terminal_process(proc):
+            if should_preserve(proc):
                 return
-            children = [child for child in proc.children(recursive=True) if not _is_mt5_terminal_process(child)]
+            children = []
+            if kill_tree:
+                children = [child for child in proc.children(recursive=True) if not should_preserve(child)]
             for child in children:
                 try:
                     child.terminate()
@@ -76,8 +102,11 @@ def terminate_worker(pid: int) -> None:
 
     if os.name == "nt":
         try:
+            cmd = ["taskkill", "/F", "/PID", str(pid)]
+            if kill_tree and not preserve_paths:
+                cmd.insert(2, "/T")
             subprocess.run(
-                ["taskkill", "/F", "/PID", str(pid)],
+                cmd,
                 capture_output=True,
                 timeout=5,
             )

@@ -314,11 +314,14 @@ def _wait_for_terminal_login_log(
     offset: int,
     timeout_sec: float,
     poll_sec: float = 0.2,
+    auth_failure_grace_sec: float = 2.0,
 ) -> tuple[str, str, int]:
     started = time.monotonic()
     deadline = started + max(0.5, float(timeout_sec))
     last_text = ""
     auth_failed_line = ""
+    auth_failed_seen_at = 0.0
+    auth_grace_sec = max(0.0, float(auth_failure_grace_sec or 0.0))
     while time.monotonic() < deadline:
         last_text = _read_terminal_log_since(slot_dir, offset)
         status, line = _classify_terminal_login_log(last_text, login=login, server=server)
@@ -326,6 +329,10 @@ def _wait_for_terminal_login_log(
             return status, line, int((time.monotonic() - started) * 1000)
         if status == "auth_failed":
             auth_failed_line = line or auth_failed_line
+            if auth_failed_seen_at <= 0.0:
+                auth_failed_seen_at = time.monotonic()
+            if time.monotonic() - auth_failed_seen_at >= auth_grace_sec:
+                return "auth_failed", auth_failed_line, int((time.monotonic() - started) * 1000)
         time.sleep(max(0.05, float(poll_sec)))
     # MT5 can flush terminal logs right at the edge of the wait window. Read
     # once more at the deadline instead of classifying a stale previous poll.
