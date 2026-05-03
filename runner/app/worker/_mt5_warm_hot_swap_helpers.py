@@ -28,16 +28,16 @@ def hot_swap_precheck(mt5_mod, job: dict[str, Any], target_server: str, log, slo
         log.warning("[HOT_SWAP_CHECK] account_info failed slot=%s err=%s", slot_id, e)
         return False, "account_info_error"
     if not ai:
-        return False, "no_parking_snapshot"
-    park_srv = norm_server(getattr(ai, "server", "") or "")
+        return False, "no_account_snapshot"
+    current_srv = norm_server(getattr(ai, "server", "") or "")
     tgt_srv = norm_server(target_server)
     if os.getenv("HOT_SWAP_REQUIRE_SERVER_MATCH", "1").strip().lower() in ("1", "true", "yes", "on"):
-        if park_srv and tgt_srv and park_srv != tgt_srv:
+        if current_srv and tgt_srv and current_srv != tgt_srv:
             log.info(
-                "[HOT_SWAP_CHECK] slot=%s profile_id=%s parking_server=%s target_server=%s -> cold",
+                "[HOT_SWAP_CHECK] slot=%s profile_id=%s current_server=%s target_server=%s -> cold",
                 slot_id,
                 profile_id,
-                park_srv,
+                current_srv,
                 tgt_srv,
             )
             return False, "server_mismatch"
@@ -49,30 +49,30 @@ def hot_swap_precheck(mt5_mod, job: dict[str, Any], target_server: str, log, slo
         try:
             if int(exp_m) != int(pm):
                 log.info(
-                    "[HOT_SWAP_CHECK] slot=%s profile_id=%s parking_margin_mode=%s expected_margin_mode=%s -> cold",
+                    "[HOT_SWAP_CHECK] slot=%s profile_id=%s current_margin_mode=%s expected_margin_mode=%s -> cold",
                     slot_id,
                     profile_id,
                     pm,
                     exp_m,
                 )
-                return False, "parking_vs_expected_margin_mode"
+                return False, "current_vs_expected_margin_mode"
         except (TypeError, ValueError):
             pass
     if exp_t is not None and pt is not None:
         try:
             if int(exp_t) != int(pt):
                 log.info(
-                    "[HOT_SWAP_CHECK] slot=%s profile_id=%s parking_trade_mode=%s expected_trade_mode=%s -> cold",
+                    "[HOT_SWAP_CHECK] slot=%s profile_id=%s current_trade_mode=%s expected_trade_mode=%s -> cold",
                     slot_id,
                     profile_id,
                     pt,
                     exp_t,
                 )
-                return False, "parking_vs_expected_trade_mode"
+                return False, "current_vs_expected_trade_mode"
         except (TypeError, ValueError):
             pass
     log.info(
-        "[HOT_SWAP_CHECK] slot=%s profile_id=%s ok parking_login=%s target_server=%s",
+        "[HOT_SWAP_CHECK] slot=%s profile_id=%s ok current_login=%s target_server=%s",
         slot_id,
         profile_id,
         getattr(ai, "login", None),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import ast
 import importlib
 import importlib.util
 import json
@@ -112,6 +113,87 @@ def _merge_bot_cfg_preserving_runtime(cfg: Any, bot_cfg: Any) -> None:
         if k in protected_keys:
             continue
         _set_attr_safe(cfg, k, v)
+
+
+def _coerce_symbol_list(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        items = [value]
+
+    symbols: list[str] = []
+    for item in items:
+        text = str(item or "").strip()
+        if text and text not in symbols:
+            symbols.append(text)
+    return symbols
+
+
+def _symbol_sources_from_hints(prefix: str, hints: Any) -> list[tuple[str, Any]]:
+    if not isinstance(hints, dict):
+        return []
+    return [
+        (f"{prefix}.symbols", hints.get("symbols")),
+        (f"{prefix}.symbol", hints.get("symbol")),
+        (f"{prefix}.default_symbols", hints.get("default_symbols")),
+        (f"{prefix}.default_symbol", hints.get("default_symbol")),
+    ]
+
+
+def _read_bootstrap_resource_hints(package_root: Path) -> dict[str, Any]:
+    for bootstrap_path in (
+        package_root / "app" / "bootstrap.py",
+        package_root / "src" / "app" / "bootstrap.py",
+    ):
+        if not bootstrap_path.is_file():
+            continue
+        try:
+            tree = ast.parse(bootstrap_path.read_text(encoding="utf-8"), filename=str(bootstrap_path))
+        except Exception:
+            continue
+        for node in tree.body:
+            target_name = ""
+            value_node: ast.AST | None = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                target_name = node.targets[0].id
+                value_node = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                target_name = node.target.id
+                value_node = node.value
+            if target_name != "RESOURCE_HINTS" or value_node is None:
+                continue
+            try:
+                value = ast.literal_eval(value_node)
+            except Exception:
+                return {}
+            return dict(value) if isinstance(value, dict) else {}
+    return {}
+
+
+def _resolve_strategy_symbol(job: dict[str, Any], package_root: Path) -> tuple[str, str]:
+    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    strategy_params = job.get("strategy_params") if isinstance(job.get("strategy_params"), dict) else {}
+    config = job.get("config") if isinstance(job.get("config"), dict) else {}
+
+    sources: list[tuple[str, Any]] = [
+        ("job.symbol", job.get("symbol")),
+        ("job.symbols", job.get("symbols")),
+        ("strategy_params.symbol", strategy_params.get("symbol")),
+        ("strategy_params.symbols", strategy_params.get("symbols")),
+        ("config.symbol", config.get("symbol")),
+        ("config.symbols", config.get("symbols")),
+        ("payload.symbol", payload.get("symbol")),
+        ("payload.symbols", payload.get("symbols")),
+    ]
+    sources.extend(_symbol_sources_from_hints("job.resource_hints", job.get("resource_hints")))
+    sources.extend(_symbol_sources_from_hints("payload.resource_hints", payload.get("resource_hints")))
+    sources.extend(_symbol_sources_from_hints("bootstrap.resource_hints", _read_bootstrap_resource_hints(package_root)))
+
+    for source_name, source_value in sources:
+        symbols = _coerce_symbol_list(source_value)
+        if symbols:
+            return symbols[0], source_name
+    return "", ""
 
 
 def _active_job_path(profile_id: str) -> Path:
@@ -490,7 +572,7 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
         sys.path.insert(0, root)
 
     try:
-        from runner.app.engine_loader import add_engine_to_syspath, get_engine_src_path, get_engineer_dir
+        from runner.app.engine_loader import add_engine_to_syspath, get_bot_trading_dir, get_engine_src_path
 
         add_engine_to_syspath(strategy_id)
         src = get_engine_src_path(strategy_id)
@@ -541,11 +623,11 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
             strategy_id,
         )
 
-        engineer_root = get_engineer_dir()
-        eng_root = engineer_root.resolve()
-        eng_root_str = str(eng_root)
-        if eng_root_str not in sys.path:
-            sys.path.insert(0, eng_root_str)
+        bot_trading_root = get_bot_trading_dir()
+        bot_root = bot_trading_root.resolve()
+        bot_root_str = str(bot_root)
+        if bot_root_str not in sys.path:
+            sys.path.insert(0, bot_root_str)
 
         mod_name = "bot_run_%s_%s" % (
             (strategy_id or "default").replace("-", "_").replace(".", "_")[:32],
@@ -583,6 +665,29 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
                 job.get("slot_id"),
                 os.getpid(),
             )
+
+            symbol, symbol_source = _resolve_strategy_symbol(job, Path(src))
+            if not symbol:
+                log.error(
+                    "[STRATEGY] job missing symbol profile_id=%s strategy_id=%s",
+                    job.get("profile_id"),
+                    strategy_id,
+                )
+                _mark_active_job_fatal(job, log, reason="missing_symbol", message="job missing symbol")
+                _push_event(_make_error_event(job, "missing_symbol", "job missing symbol", "start_bot"))
+                return
+            if symbol_source != "job.symbol":
+                log.info(
+                    "[STRATEGY] resolved symbol from %s symbol=%s profile_id=%s strategy_id=%s",
+                    symbol_source,
+                    symbol,
+                    job.get("profile_id"),
+                    strategy_id,
+                )
+            job["symbol"] = symbol
+            if not _coerce_symbol_list(job.get("symbols")):
+                job["symbols"] = [symbol]
+
             _emit_bot_event(job, event="bot_started", status="running")
             log.info(
                 "[RUNTIME] phase=emit_bot_started_dispatched profile_id=%s slot_id=%s pid=%s",
@@ -597,17 +702,6 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
             else:
                 stop_evt = threading.Event()
                 log.debug("[STRATEGY] using new stop_event (none provided by caller)")
-
-            symbol = str(job.get("symbol") or "").strip()
-            if not symbol:
-                log.error(
-                    "[STRATEGY] job missing symbol profile_id=%s strategy_id=%s",
-                    job.get("profile_id"),
-                    strategy_id,
-                )
-                _mark_active_job_fatal(job, log, reason="missing_symbol", message="job missing symbol")
-                _push_event(_make_error_event(job, "missing_symbol", "job missing symbol", "start_bot"))
-                return
 
             sleep_sec = float(job.get("sleep_sec", 0.05)) if job.get("sleep_sec") is not None else 0.05
             cfg = SimpleNamespace(balance=0.0, equity=0.0, sleep_sec=sleep_sec)

@@ -62,6 +62,21 @@ class InteractiveMT5HandoffTests(unittest.TestCase):
 
             self.assertNotIn("slot_06", interactive_ready_slots(env))
 
+    def test_new_launch_request_clears_stale_ready_response(self) -> None:
+        with runner_test_env() as (env, _root):
+            write_launch_response(env, "slot_01", accepted=True, ready=True, worker_pid=1234)
+            self.assertTrue(load_launch_response(env, "slot_01"))
+
+            write_launch_request(
+                env,
+                "slot_01",
+                profile_id="acc-01",
+                command_id="cmd-new",
+                trace_id="trace-new",
+            )
+
+            self.assertEqual(load_launch_response(env, "slot_01"), {})
+
 
 if __name__ == "__main__":
     unittest.main()

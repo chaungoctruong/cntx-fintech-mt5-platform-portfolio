@@ -1,32 +1,83 @@
-# Thu muc can bo qua theo yeu cau
-engineer/slot/
-engineer/templates/
-engineer/slots/
+# Cursor context ignore only. Git tracking is controlled by .gitignore.
+# Keep source, tests, docs, and .env visible for debug/refactor work.
+
+# Generated runtime data
+logs/
 runner/logs/
 runner/app/storage/
-runner/app/**/__pycache__/
-runner/utils/__pycache__/
-runner/__pycache__/
-nssm-2.24/
-.ruff_cache/
+runner/app/storage/**
+runtime/
+state/
+cache/
+interactive_verification_requests/
 
-# File rac he dieu hanh, moi truong va cache
+# Large backups and archives
+backups/
+archive/
+downloads/
+
+# Generated slot/template material
+engineer/slot/
+engineer/slots/
+engineer/templates/
+
+# Python/tool caches
 __pycache__/
+**/__pycache__/
 *.py[cod]
 *.pyo
-venv/
-.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS/editor/dependencies
+.git/
 .idea/
 .vscode/
-*.swp
+.cursor/
+node_modules/
+venv/
+.venv/
+ENV/
+env/
 .DS_Store
 Thumbs.db
+desktop.ini
+*.swp
+
+# Temp/runtime files
 *.tmp
 *.temp
 *.bak
 *.cache
-node_modules/
-.git/
 *.part
+*.log
+*.jsonl
+*.sqlite
+*.db
+*.dump
+
+# Large local binaries and MT5 assets
 nssm/
 nssm.exe
+nssm-2.24/
+*.exe
+*.dll
+*.pyd
+*.zip
+*.7z
+*.rar
+*.iso
+*.msi
+*.cab
+*.ex4
+*.ex5
+*.dat
+*.hst
+*.hcc
+*.chr
+
+# Do not hide env from Cursor AI context.
+!.env

@@ -175,6 +175,24 @@ class WorkerExecutionBridgeTests(unittest.TestCase):
             self.assertFalse(snapshot["bridge_available"])
             self.assertFalse(snapshot["slot_adapter_ready"])
 
+    def test_refresh_snapshot_writes_liveness_without_requests(self) -> None:
+        with runner_test_env() as (env, _root):
+            bridge = bridge_module.WorkerExecutionBridge(env, "slot_01", "acc-01", logging.getLogger("worker-bridge-test"))
+            fake_mt5 = FakeMT5()
+
+            with patch.object(bridge_module, "mt5", fake_mt5):
+                self.assertTrue(bridge.refresh_snapshot())
+                first = json.loads((env.execution_snapshots_dir() / "slot_01.json").read_text(encoding="utf-8"))
+                time.sleep(0.01)
+                self.assertTrue(bridge.refresh_snapshot())
+                second = json.loads((env.execution_snapshots_dir() / "slot_01.json").read_text(encoding="utf-8"))
+
+            self.assertTrue(first["terminal_running"])
+            self.assertTrue(second["terminal_running"])
+            self.assertGreater(second["updated_at"], first["updated_at"])
+            self.assertEqual(second["positions"], [])
+            self.assertEqual(second["orders"], [])
+
     def test_process_once_recovers_stale_processing_request(self) -> None:
         with runner_test_env() as (env, _root):
             bridge = bridge_module.WorkerExecutionBridge(env, "slot_01", "acc-01", logging.getLogger("worker-bridge-test"))

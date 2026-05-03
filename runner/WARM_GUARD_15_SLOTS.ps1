@@ -4,11 +4,8 @@ param(
     [double]$PollSec = 2,
     [double]$RepairCooldownSec = 5,
     [int]$RepairBatch = 1,
-    [double]$StaggerSec = 1,
-    [double]$SettleSec = 2,
-    [double]$StableSec = 5,
-    [double]$FinalSettleSec = 2,
-    [double]$VerificationWakePollSec = 0.5,
+    [double]$StableSec = 20,
+    [double]$VerificationWakePollSec = 0.1,
     [string]$SlotIds = "",
     [string]$ShardName = "",
     [string]$ReportSuffix = "",
@@ -138,56 +135,10 @@ function Set-MT5SessionPolicy {
     Set-Content -LiteralPath $sessionPolicyPath -Value $payload -Encoding UTF8
 }
 
-function Test-TemplateVerificationWorkerEnabled {
-    $envFile = Join-Path $repoRoot ".env"
-    if (-not (Test-Path $envFile)) {
-        return $true
-    }
-    $line = Get-Content -LiteralPath $envFile -ErrorAction SilentlyContinue |
-        Where-Object { $_ -match "^\s*RUNNER_TEMPLATE_VERIFICATION_WORKER_ENABLED\s*=" } |
-        Select-Object -Last 1
-    if ([string]::IsNullOrWhiteSpace($line)) {
-        return $true
-    }
-    $value = (($line -split "=", 2)[1]).Trim().ToLowerInvariant()
-    return -not ($value -in @("0", "false", "no", "off"))
-}
-
-function Start-TemplateVerificationWorker {
-    if (-not (Test-TemplateVerificationWorkerEnabled)) {
-        Write-GuardLog "template_verification_worker disabled"
-        return
-    }
-
-    $existing = Get-CimInstance Win32_Process |
-        Where-Object {
-            ($_.Name -in @("python.exe", "pythonw.exe")) -and
-            ($_.CommandLine -like "*runner.app.template_verification_worker*")
-        } |
-        Select-Object -First 1
-    if ($existing) {
-        Write-GuardLog ("template_verification_worker already_running pid={0}" -f $existing.ProcessId)
-        return
-    }
-
-    $stdoutPath = Join-Path $repoRoot "logs\template_verification_worker.stdout.log"
-    $stderrPath = Join-Path $repoRoot "logs\template_verification_worker.stderr.log"
-    $logsParent = Split-Path $stdoutPath -Parent
-    if (-not (Test-Path $logsParent)) {
-        New-Item -ItemType Directory -Path $logsParent -Force | Out-Null
-    }
-    $proc = Start-Process `
-        -FilePath $python `
-        -ArgumentList @("-m", "runner.app.template_verification_worker", "--poll-sec", "0.1", "--idle-exit-sec", "0") `
-        -WorkingDirectory $repoRoot `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $stdoutPath `
-        -RedirectStandardError $stderrPath `
-        -PassThru
-    Write-GuardLog ("template_verification_worker started pid={0}" -f $proc.Id)
-}
-
-$python = Resolve-CntxPython -RepoRoot $repoRoot
+$python = Resolve-SpiderPython -RepoRoot $repoRoot
+$env:MT5_WARM_SEED_ACCOUNT_ENABLED = "1"
+$env:MT5_DEMO_TEMPLATE_LOGIN_MODE = "1"
+$env:MT5_WARM_REJECT_NETTING_ACCOUNT = "1"
 $env:MT5_WARM_MINIMAL_UI_ENABLED = "1"
 $env:MT5_WARM_CHART_MAX_BARS = [string]$WarmChartMaxBars
 $env:MT5_WARM_OBSERVATION_UI_ENABLED = "0"

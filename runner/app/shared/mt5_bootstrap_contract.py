@@ -8,13 +8,16 @@ from runner.app.worker.bot_runner._deps import prepare_files
 from runner.app.worker.bot_runner.mt5_core import (
     _spawn_mt5_subprocess as _core_spawn_mt5_subprocess,
     _safe_mt5_init_with_retry as initialize_mt5_with_retry,
+    _spawn_mt5_subprocess as spawn_mt5_subprocess,
     _terminal_running as terminal_running,
     _wait_for_broker_connection as wait_for_broker_connection,
 )
 from runner.app.worker.mt5_surgeon import (
     kill_existing_terminal,
+    prepare_terminal_log_verification_slot,
     sanitize_slot_for_verification,
     sanitize_slot_for_warm_prewarm,
+    write_common_login_ini,
 )
 
 __all__ = [

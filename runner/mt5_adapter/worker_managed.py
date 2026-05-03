@@ -76,7 +76,7 @@ class WorkerManagedMT5Adapter:
     def start_or_attach(self, record: SlotRuntimeRecord, timeout_sec: float) -> MT5SlotSession:
         profile_id = record.account_id
         path = self._active_job_path(profile_id)
-        deadline = time.time() + max(3.0, timeout_sec)
+        deadline = time.time() + max(0.5, timeout_sec)
         last_state = ""
         while time.time() < deadline:
             if path.is_file():

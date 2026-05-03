@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import multiprocessing as mp
 import queue
@@ -80,6 +81,14 @@ def _terminal_running(terminal_path: str) -> bool:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return False
+
+
+def _slot_skipupdate_token(slot_dir: str) -> str:
+    try:
+        normalized = str(Path(slot_dir).resolve()).lower().replace("\\", "/")
+    except Exception:
+        normalized = str(slot_dir or "").lower().replace("\\", "/")
+    return hashlib.sha256(f"spider-windows-mt5-skipupdate:{normalized}".encode("utf-8")).hexdigest().upper()
 
 
 def _coerce_login_value(login: object | None) -> int | None:
@@ -798,8 +807,9 @@ def _spawn_mt5_subprocess(
     config_path: str,
     log,
     *,
-    allow_runtime_credential_config: bool = False,
-    enable_experts: bool | None = None,
+    login: object | None = None,
+    password: str = "",
+    server: str = "",
 ) -> bool:
     cfg = str(Path(config_path).resolve())
     tp = str(Path(terminal_path).resolve())
@@ -860,21 +870,18 @@ def _spawn_mt5_subprocess(
             target_session_id,
         )
         return False
-    cfg_arg = cfg
-    try:
-        slot_root = Path(slot_dir).resolve()
-        cfg_path = Path(cfg).resolve()
-        if cfg_path.is_relative_to(slot_root):
-            cfg_arg = str(cfg_path.relative_to(slot_root)).replace("/", "\\")
-    except Exception:
-        cfg_arg = cfg
-    cmd = [tp, "/portable", f"/config:{cfg_arg}", "/nobanner"]
-    experts_enabled = (
-        os.getenv("MT5_SPAWN_ENABLE_EXPERTS", "0").strip().lower() in ("1", "true", "yes", "on")
-        if enable_experts is None
-        else bool(enable_experts)
-    )
-    if experts_enabled:
+    direct_login = _coerce_login_value(login)
+    direct_password = str(password or "").strip()
+    direct_server = str(server or "").strip()
+    cmd = [tp, f"/skipupdate:{_slot_skipupdate_token(slot_dir)}", "/portable", f"/config:{cfg}"]
+    if direct_login is not None:
+        cmd.append(f"/login:{direct_login}")
+    if direct_password:
+        cmd.append(f"/password:{direct_password}")
+    if direct_server:
+        cmd.append(f"/server:{direct_server}")
+    cmd.append("/nobanner")
+    if os.getenv("MT5_SPAWN_ENABLE_EXPERTS", "0").strip().lower() in ("1", "true", "yes", "on"):
         cmd.insert(-1, "/enable_experts")
     try:
         flags = 0
@@ -898,7 +905,8 @@ def _spawn_mt5_subprocess(
             creationflags=flags,
             startupinfo=startupinfo,
         )
-        log.info("[MT5_INIT] subprocess spawned cmd=%s cwd=%s", " ".join(cmd), slot_dir)
+        log_cmd = ["***redacted-password***" if part.lower().startswith("/password:") else part for part in cmd]
+        log.info("[MT5_INIT] subprocess spawned cmd=%s cwd=%s", " ".join(log_cmd), slot_dir)
         return True
     except Exception as exc:
         log.exception("[MT5_INIT] subprocess Popen failed (will still try mt5.initialize): %s", exc)
@@ -1071,8 +1079,15 @@ def _safe_mt5_init_with_retry(
         )
         log_cursor = _latest_terminal_log_cursor(slot_dir) if should_spawn else (None, 0)
         if should_spawn:
-            retry_spawn_needed = False
-            spawned = _spawn_mt5_subprocess(terminal_path, slot_dir, config_path, log)
+            spawned = _spawn_mt5_subprocess(
+                terminal_path,
+                slot_dir,
+                config_path,
+                log,
+                login=login,
+                password=password,
+                server=server,
+            )
             if spawned:
                 if log_ready_login and log_ready_server:
                     log.info(

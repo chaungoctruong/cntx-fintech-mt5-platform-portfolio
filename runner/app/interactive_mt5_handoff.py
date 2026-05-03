@@ -78,14 +78,8 @@ def write_launch_request(
     now = time.time()
     path = request_path(env, slot_key)
     payload = _read_json(path)
-    request_type_value = str(request_type or "ensure_warm_slots")
-    reset_requested_at = (
-        request_type_value.strip().lower() == "recover_mt5_slot"
-        or str(payload.get("request_type") or "").strip() != request_type_value.strip()
-        or (profile_id and str(payload.get("profile_id") or "").strip() != str(profile_id).strip())
-        or (command_id and str(payload.get("command_id") or "").strip() != str(command_id).strip())
-    )
-    requested_at = now if reset_requested_at else float(payload.get("requested_at") or now)
+    requested_at = float(payload.get("requested_at") or now)
+    response_path(env, slot_key).unlink(missing_ok=True)
     payload.update(
         {
             "slot_id": slot_key,
@@ -115,6 +109,19 @@ def write_launch_request(
         payload["stable_sec"] = float(stable_sec)
     if final_settle_sec is not None:
         payload["final_settle_sec"] = float(final_settle_sec)
+    _write_json(path, payload)
+    return payload
+
+
+def update_launch_request(env, slot_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+    slot_key = _slot_key(slot_id)
+    path = request_path(env, slot_key)
+    payload = _read_json(path)
+    if not payload:
+        payload = {"slot_id": slot_key, "request_type": "ensure_warm_slots", "requested_at": time.time()}
+    payload["slot_id"] = slot_key
+    payload.update(dict(updates or {}))
+    payload["updated_at"] = time.time()
     _write_json(path, payload)
     return payload
 
@@ -160,8 +167,8 @@ def write_launch_response(
     target_session_id: int | None = None,
     request: dict[str, Any] | None = None,
     worker_pid: int | None = None,
+    worker_status: str = "",
     active_job_path: str = "",
-    runtime_state: str = "",
 ) -> dict[str, Any]:
     slot_key = _slot_key(slot_id)
     payload = {
@@ -175,6 +182,9 @@ def write_launch_response(
         "error": str(error or ""),
         "current_session_id": current_session_id,
         "target_session_id": target_session_id,
+        "worker_pid": int(worker_pid or 0),
+        "worker_status": str(worker_status or "").strip(),
+        "active_job_path": str(active_job_path or "").strip(),
     }
     if worker_pid is not None:
         payload["worker_pid"] = int(worker_pid)

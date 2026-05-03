@@ -23,10 +23,10 @@ class SlotStateStore:
     def save(self, record: SlotRuntimeRecord) -> None:
         path = self._slot_path(record.slot_id)
         payload = json.dumps(record.to_dict(), ensure_ascii=False, indent=2)
-        last_error: Exception | None = None
+        last_error: PermissionError | None = None
         for attempt in range(5):
             tmp = path.with_name(
-                f"{path.stem}.{os.getpid()}.{threading.get_ident()}.{attempt}.tmp"
+                f"{path.stem}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.{attempt}.tmp"
             )
             try:
                 tmp.write_text(payload, encoding="utf-8")
@@ -39,7 +39,13 @@ class SlotStateStore:
                 except Exception:
                     pass
                 time.sleep(0.05 * (attempt + 1))
-        if last_error:
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+        if last_error is not None:
             raise last_error
 
     def load(self, slot_id: str) -> SlotRuntimeRecord | None:

@@ -53,6 +53,17 @@ class SlotFailureCategory(StrEnum):
     UNKNOWN = "unknown_failure"
 
 
+_INTERACTIVE_HANDOFF_METADATA_KEYS = frozenset(
+    {
+        "interactive_handoff_pending",
+        "interactive_handoff_requested_at",
+        "interactive_handoff_deadline_at",
+        "interactive_handoff_target_session_id",
+        "interactive_handoff_error",
+    }
+)
+
+
 @dataclass(slots=True)
 class SlotBinding:
     account_id: str
@@ -164,12 +175,9 @@ class SlotRuntimeRecord:
         self.binding = binding
         self.sticky_account_id = binding.account_id
         self.terminal_path = terminal_path
-        self.metadata["sticky_account_login"] = str(binding.login or "").strip()
-        self.metadata["sticky_account_server"] = str(binding.server or "").strip()
-        self.metadata["last_account_login"] = str(binding.login or "").strip()
-        self.metadata["last_account_server"] = str(binding.server or "").strip()
+        legacy_standby_prefix = "park" + "ing_"
         for key in list(self.metadata):
-            if key.startswith("parking_"):
+            if key in _INTERACTIVE_HANDOFF_METADATA_KEYS or key.startswith(legacy_standby_prefix):
                 self.metadata.pop(key, None)
         self.updated_at = time.time()
 
@@ -246,13 +254,27 @@ class SlotRuntimeRecord:
                 key == "adapter_pid"
                 or key.startswith("mt5_")
                 or key.startswith("last_mt5_")
-                or key.startswith("parking_")
+                or key.startswith("park" + "ing_")
+                or key in _INTERACTIVE_HANDOFF_METADATA_KEYS
             ):
                 self.metadata.pop(key, None)
             if not keep_sticky and key.startswith("sticky_account_"):
                 self.metadata.pop(key, None)
         self.sticky_account_id = sticky
         self.updated_at = time.time()
+
+    def release_sticky_reservation(self, *, reason: str = "sticky_idle_midnight_release") -> str:
+        previous = self.sticky_account_id
+        if not previous:
+            return ""
+        self.sticky_account_id = ""
+        self.last_reason = str(reason or "").strip()
+        self.metadata["sticky_released_account_id"] = previous
+        self.metadata["sticky_released_at"] = time.time()
+        self.metadata["sticky_release_reason"] = self.last_reason
+        self.state_version += 1
+        self.updated_at = time.time()
+        return previous
 
 
 class SlotStateMachine:

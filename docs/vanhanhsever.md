@@ -473,4 +473,3 @@ Phải escalate trước khi làm nếu:
 | backend không nhận heartbeat | không mở go-live mới đến khi backend path khỏe |
 | nghi ngờ secret leak | dừng rollout, giữ evidence, escalate |
 | có real order trong smoke/dry-run | critical fail, escalate ngay |
-

@@ -103,154 +103,41 @@ class InteractivePrewarmTests(unittest.TestCase):
         self.assertIsNone(sanitize_calls[0].get("templates_root"))
         self.assertEqual(sanitize_calls[1].get("templates_root"), str(templates_root))
 
-    def test_prepare_and_launch_uses_path_only_idle_warm_when_parking_disabled(self) -> None:
+    def test_prepare_and_launch_slot_uses_template_server_when_env_is_blank(self) -> None:
         with TemporaryDirectory() as tmpdir:
             slot_dir = Path(tmpdir) / "slot_01"
+            templates_root = Path(tmpdir) / "templates"
             slot_dir.mkdir(parents=True, exist_ok=True)
-            (slot_dir / "config").mkdir(parents=True, exist_ok=True)
+            (templates_root / "config").mkdir(parents=True, exist_ok=True)
             (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
-            (slot_dir / "config" / "servers.dat").write_text("server-cache", encoding="utf-8")
-
-            with (
-                patch.object(interactive_prewarm, "kill_existing_terminal") as kill_mock,
-                patch.object(interactive_prewarm, "sanitize_slot_for_warm_prewarm") as sanitize_mock,
-                patch.object(interactive_prewarm, "prepare_files") as prepare_mock,
-                patch.object(interactive_prewarm, "_launch_terminal") as launch_mock,
-                patch.object(interactive_prewarm, "_find_running_pid", return_value=1234),
-                patch.object(interactive_prewarm.time, "sleep"),
-            ):
-                result = interactive_prewarm._prepare_and_launch_slot(
-                    slot_dir,
-                    templates_root=None,
-                    env=self._fake_env(),
-                    stagger_sec=0.0,
-                    settle_sec=0.0,
-                    stable_sec=0.0,
-                    max_attempts=1,
-                )
-
-        self.assertTrue(result.running)
-        self.assertEqual(result.pid, 1234)
-        self.assertEqual(result.parking_state, "path_only_idle_warm")
-        self.assertEqual(result.attempt_count, 1)
-        kill_mock.assert_called_once()
-        sanitize_mock.assert_not_called()
-        prepare_mock.assert_not_called()
-        launch_mock.assert_called_once_with(slot_dir, use_start_config=False)
-
-    def test_launch_terminal_blocks_dirty_credential_state(self) -> None:
-        with TemporaryDirectory() as tmpdir:
-            slot_dir = Path(tmpdir) / "slot_01"
-            config_dir = slot_dir / "config"
-            config_dir.mkdir(parents=True)
-            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
-            (config_dir / "config.ini").write_text(
-                "[Common]\r\nLogin=463298561\r\nPassword=\r\nServer=Exness-MT5Trial17\r\nAutoConnect=1\r\n",
+            (templates_root / "config" / "config.ini").write_text(
+                "[Common]\r\nServer=Exness-MT5Trial14\r\n",
                 encoding="utf-16le",
             )
 
-            with patch.object(interactive_prewarm.subprocess, "Popen") as popen_mock:
-                with self.assertRaisesRegex(RuntimeError, "mt5_dirty_credential_state"):
-                    interactive_prewarm._launch_terminal(slot_dir)
-
-        popen_mock.assert_not_called()
-
-    def test_launch_terminal_can_skip_start_config_for_manual_warm_slots(self) -> None:
-        with TemporaryDirectory() as tmpdir:
-            slot_dir = Path(tmpdir) / "slot_01"
-            config_dir = slot_dir / "config"
-            config_dir.mkdir(parents=True)
-            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
-            (config_dir / "common.ini").write_text("[Common]\r\n", encoding="utf-16le")
-
-            with patch.object(interactive_prewarm.subprocess, "Popen") as popen_mock:
-                interactive_prewarm._launch_terminal(slot_dir, use_start_config=False)
-
-        cmd = popen_mock.call_args.args[0]
-        self.assertIn("/portable", cmd)
-        self.assertIn("/nobanner", cmd)
-        self.assertNotIn(r"/config:config\config.ini", cmd)
-
-    def test_launch_terminal_blocks_stale_runtime_autologin_credentials(self) -> None:
-        with TemporaryDirectory() as tmpdir:
-            slot_dir = Path(tmpdir) / "slot_01"
-            config_dir = slot_dir / "config"
-            config_dir.mkdir(parents=True)
-            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
-            (config_dir / "config.ini").write_text(
-                "[Common]\r\nLogin=5205028\r\nPassword=secret-value\r\nServer=DBGMarkets-Live\r\nAutoConnect=1\r\n",
-                encoding="utf-16le",
-            )
-
-            with patch.object(interactive_prewarm.subprocess, "Popen") as popen_mock:
-                with self.assertRaisesRegex(RuntimeError, "runtime_slot_contains_autologin_credentials"):
-                    interactive_prewarm._launch_terminal(slot_dir)
-
-        popen_mock.assert_not_called()
-
-    def test_prepare_and_launch_refuses_preserved_slot_credentials_by_default(self) -> None:
-        with TemporaryDirectory() as tmpdir:
-            slot_dir = Path(tmpdir) / "slot_02"
-            config_dir = slot_dir / "config"
-            config_dir.mkdir(parents=True, exist_ok=True)
-            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
-            (config_dir / "config.ini").write_text(
-                "[Common]\r\nLogin=415572012\r\nPassword=test-secret\r\nServer=Exness-MT5Trial14\r\n",
-                encoding="utf-16le",
-            )
-
-            with (
-                patch.object(interactive_prewarm, "kill_existing_terminal") as kill_mock,
-                patch.object(interactive_prewarm, "prepare_files") as prepare_mock,
-                patch.object(interactive_prewarm, "_launch_terminal") as launch_mock,
-            ):
-                result = interactive_prewarm._prepare_and_launch_slot(
-                    slot_dir,
-                    templates_root=None,
-                    env=self._fake_env(),
-                    stagger_sec=0.0,
-                    settle_sec=0.0,
-                    stable_sec=0.0,
-                    max_attempts=1,
-                )
-
-        self.assertEqual(result.error, "preserved_slot_credentials_disabled")
-        self.assertEqual(result.parking_state, "blocked_preserved_slot_credentials")
-        kill_mock.assert_not_called()
-        prepare_mock.assert_not_called()
-        launch_mock.assert_not_called()
-
-    def test_prepare_and_launch_preserves_existing_slot_credentials_only_with_legacy_flag(self) -> None:
-        with TemporaryDirectory() as tmpdir:
-            slot_dir = Path(tmpdir) / "slot_02"
-            config_dir = slot_dir / "config"
-            config_dir.mkdir(parents=True, exist_ok=True)
-            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
-            (config_dir / "config.ini").write_text(
-                "[Common]\r\nLogin=415572012\r\nPassword=test-secret\r\nServer=Exness-MT5Trial14\r\n",
-                encoding="utf-16le",
-            )
-
+            sanitize_calls: list[dict[str, object]] = []
             prepare_calls: list[dict[str, object]] = []
-            env = self._fake_env()
-            env.allow_preserve_slot_warm_credentials = True
+
+            def _capture_sanitize(*args, **kwargs):
+                sanitize_calls.append(dict(kwargs))
 
             def _capture_prepare(*args, **kwargs):
                 prepare_calls.append(dict(kwargs))
 
             with (
+                patch.dict(interactive_prewarm.os.environ, {"MT5_WARM_SERVER": ""}, clear=False),
                 patch.object(interactive_prewarm, "kill_existing_terminal"),
                 patch.object(interactive_prewarm, "_slot_has_core_runtime", return_value=True),
-                patch.object(interactive_prewarm, "sanitize_slot_for_warm_prewarm"),
+                patch.object(interactive_prewarm, "sanitize_slot_for_warm_prewarm", side_effect=_capture_sanitize),
                 patch.object(interactive_prewarm, "prepare_files", side_effect=_capture_prepare),
                 patch.object(interactive_prewarm, "_launch_terminal"),
-                patch.object(interactive_prewarm, "_find_running_pid", return_value=4321),
+                patch.object(interactive_prewarm, "_find_running_pid", return_value=1234),
                 patch.object(interactive_prewarm.time, "sleep"),
             ):
                 result = interactive_prewarm._prepare_and_launch_slot(
                     slot_dir,
-                    templates_root=None,
-                    env=env,
+                    templates_root,
+                    env=SimpleNamespace(mt5_warm_server=""),
                     stagger_sec=0.0,
                     settle_sec=0.0,
                     stable_sec=0.0,
@@ -258,15 +145,256 @@ class InteractivePrewarmTests(unittest.TestCase):
                 )
 
         self.assertTrue(result.running)
-        self.assertEqual(result.pid, 4321)
-        self.assertEqual(result.parking_state, "preserved_slot_login")
-        self.assertEqual(result.parking_login, "415572012")
-        self.assertEqual(result.parking_server, "Exness-MT5Trial14")
-        self.assertEqual(len(prepare_calls), 1)
-        self.assertEqual(prepare_calls[0]["login"], 415572012)
-        self.assertEqual(prepare_calls[0]["password"], "test-secret")
-        self.assertEqual(prepare_calls[0]["server"], "Exness-MT5Trial14")
-        self.assertIs(prepare_calls[0]["warm_parking_mode"], False)
+        self.assertEqual(sanitize_calls[0].get("server"), "Exness-MT5Trial14")
+        self.assertEqual(prepare_calls[0].get("server"), "Exness-MT5Trial14")
+
+    def test_prepare_and_launch_slot_can_preserve_demo_template_login_when_enabled(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            templates_root = Path(tmpdir) / "templates"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            (templates_root / "config").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+            (templates_root / "config" / "config.ini").write_text(
+                "[Common]\r\nLogin=415572012\r\nPassword=demo-secret\r\nServer=Exness-MT5Trial14\r\n",
+                encoding="utf-16le",
+            )
+
+            prepare_calls: list[dict[str, object]] = []
+
+            def _capture_prepare(*args, **kwargs):
+                prepare_calls.append(dict(kwargs))
+
+            with (
+                patch.dict(
+                    interactive_prewarm.os.environ,
+                    {"MT5_DEMO_TEMPLATE_LOGIN_MODE": "1", "CONFIG_INI_EXPERTS_ENABLE": "1"},
+                    clear=False,
+                ),
+                patch.object(interactive_prewarm, "kill_existing_terminal"),
+                patch.object(interactive_prewarm, "_slot_has_core_runtime", return_value=True),
+                patch.object(interactive_prewarm, "sanitize_slot_for_warm_prewarm"),
+                patch.object(interactive_prewarm, "prepare_files", side_effect=_capture_prepare),
+                patch.object(interactive_prewarm, "_launch_terminal"),
+                patch.object(interactive_prewarm, "_find_running_pid", return_value=1234),
+                patch.object(interactive_prewarm.time, "sleep"),
+            ):
+                result = interactive_prewarm._prepare_and_launch_slot(
+                    slot_dir,
+                    templates_root,
+                    env=SimpleNamespace(mt5_warm_server=""),
+                    stagger_sec=0.0,
+                    settle_sec=0.0,
+                    stable_sec=0.0,
+                    max_attempts=1,
+                )
+
+        self.assertTrue(result.running)
+        self.assertEqual(prepare_calls[0].get("login"), 415572012)
+        self.assertEqual(prepare_calls[0].get("password"), "demo-secret")
+        self.assertEqual(prepare_calls[0].get("server"), "Exness-MT5Trial14")
+        self.assertFalse(prepare_calls[0].get("warm_mode"))
+
+    def test_template_seed_account_is_used_by_default(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            templates_root = Path(tmpdir) / "templates"
+            (templates_root / "config").mkdir(parents=True, exist_ok=True)
+            (templates_root / "config" / "config.ini").write_text(
+                "[Common]\r\nLogin=415572012\r\nPassword=demo-secret\r\nServer=Exness-MT5Trial14\r\n",
+                encoding="utf-16le",
+            )
+
+            with patch.dict(
+                interactive_prewarm.os.environ,
+                {
+                    "MT5_WARM_SEED_ACCOUNT_ENABLED": "",
+                    "MT5_DEMO_TEMPLATE_LOGIN_MODE": "",
+                    "MT5_WARM_SEED_LOGIN": "",
+                    "MT5_WARM_SEED_PASSWORD": "",
+                    "MT5_WARM_SEED_SERVER": "",
+                },
+                clear=False,
+            ):
+                profile = interactive_prewarm._template_demo_login_profile(templates_root)
+
+        self.assertEqual(profile["login"], "415572012")
+        self.assertEqual(profile["password"], "demo-secret")
+        self.assertEqual(profile["server"], "Exness-MT5Trial14")
+
+    def test_env_seed_account_overrides_template_profile(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            templates_root = Path(tmpdir) / "templates"
+            (templates_root / "config").mkdir(parents=True, exist_ok=True)
+            (templates_root / "config" / "config.ini").write_text(
+                "[Common]\r\nLogin=415572012\r\nPassword=demo-secret\r\nServer=Exness-MT5Trial14\r\n",
+                encoding="utf-16le",
+            )
+
+            with patch.dict(
+                interactive_prewarm.os.environ,
+                {
+                    "MT5_WARM_SEED_ACCOUNT_ENABLED": "1",
+                    "MT5_DEMO_TEMPLATE_LOGIN_MODE": "1",
+                    "MT5_WARM_SEED_LOGIN": "900001",
+                    "MT5_WARM_SEED_PASSWORD": "seed-secret",
+                    "MT5_WARM_SEED_SERVER": "Exness-MT5Trial-Hedge",
+                },
+                clear=False,
+            ):
+                profile = interactive_prewarm._template_demo_login_profile(templates_root)
+
+        self.assertEqual(profile["login"], "900001")
+        self.assertEqual(profile["password"], "seed-secret")
+        self.assertEqual(profile["server"], "Exness-MT5Trial-Hedge")
+
+    def test_launch_terminal_includes_skipupdate_token(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+
+            with patch.object(interactive_prewarm.subprocess, "Popen") as popen_mock:
+                interactive_prewarm._launch_terminal(slot_dir)
+
+        cmd = popen_mock.call_args.args[0]
+        self.assertTrue(any(str(part).startswith("/skipupdate:") for part in cmd))
+        self.assertIn("/portable", cmd)
+        self.assertIn(r"/config:config\config.ini", cmd)
+
+    def test_prepare_and_launch_slot_closes_blocking_account_wizard(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            templates_root = Path(tmpdir) / "templates"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            templates_root.mkdir(parents=True, exist_ok=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+
+            with (
+                patch.object(interactive_prewarm, "kill_existing_terminal"),
+                patch.object(interactive_prewarm, "_slot_has_core_runtime", return_value=True),
+                patch.object(interactive_prewarm, "sanitize_slot_for_warm_prewarm"),
+                patch.object(interactive_prewarm, "prepare_files"),
+                patch.object(interactive_prewarm, "_launch_terminal"),
+                patch.object(interactive_prewarm, "_find_running_pid", return_value=1234),
+                patch.object(
+                    interactive_prewarm,
+                    "_close_blocking_ui_for_pid_until_clear",
+                    return_value=(1, "Open an Account", False),
+                ) as close_mock,
+                patch.object(interactive_prewarm.time, "sleep"),
+            ):
+                result = interactive_prewarm._prepare_and_launch_slot(
+                    slot_dir,
+                    templates_root,
+                    stagger_sec=0.0,
+                    settle_sec=0.0,
+                    stable_sec=0.0,
+                    max_attempts=1,
+                )
+
+        self.assertTrue(result.running)
+        self.assertEqual(result.closed_blocking_ui_count, 1)
+        self.assertEqual(result.blocking_ui_title, "Open an Account")
+        close_mock.assert_called_once_with(1234)
+
+    def test_prepare_and_launch_slot_rejects_netting_seed_account(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            templates_root = Path(tmpdir) / "templates"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            templates_root.mkdir(parents=True, exist_ok=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+
+            with (
+                patch.object(interactive_prewarm, "kill_existing_terminal") as kill_mock,
+                patch.object(interactive_prewarm, "_slot_has_core_runtime", return_value=True),
+                patch.object(interactive_prewarm, "sanitize_slot_for_warm_prewarm"),
+                patch.object(interactive_prewarm, "prepare_files"),
+                patch.object(interactive_prewarm, "_launch_terminal"),
+                patch.object(interactive_prewarm, "_find_running_pid", return_value=1234),
+                patch.object(
+                    interactive_prewarm,
+                    "_close_blocking_ui_for_pid_until_clear",
+                    return_value=(0, "", False),
+                ),
+                patch.object(
+                    interactive_prewarm,
+                    "_netting_account_title_for_pid",
+                    return_value="MetaTrader 5 EXNESS - Netting - XAUUSD,H1",
+                ),
+                patch.object(interactive_prewarm.time, "sleep"),
+            ):
+                result = interactive_prewarm._prepare_and_launch_slot(
+                    slot_dir,
+                    templates_root,
+                    stagger_sec=0.0,
+                    settle_sec=0.0,
+                    stable_sec=0.0,
+                    max_attempts=1,
+                )
+
+        self.assertFalse(result.running)
+        self.assertEqual(result.error, "warm_seed_account_netting")
+        self.assertEqual(result.blocking_ui_title, "MetaTrader 5 EXNESS - Netting - XAUUSD,H1")
+        self.assertEqual(kill_mock.call_count, 2)
+
+    def test_close_blocking_ui_retries_until_clear(self) -> None:
+        with (
+            patch.object(
+                interactive_prewarm,
+                "_blocking_window_handles_for_pid",
+                side_effect=[
+                    [(111, "Open an Account")],
+                    [(111, "Open an Account")],
+                    [],
+                ],
+            ) as handles_mock,
+            patch.object(
+                interactive_prewarm,
+                "_close_blocking_ui_for_pid",
+                side_effect=[(1, "Open an Account"), (1, "Open an Account")],
+            ) as close_mock,
+            patch.object(interactive_prewarm.time, "sleep") as sleep_mock,
+        ):
+            closed_count, title, still_blocked = interactive_prewarm._close_blocking_ui_for_pid_until_clear(
+                1234,
+                attempts=3,
+                wait_sec=0.1,
+            )
+
+        self.assertEqual(closed_count, 2)
+        self.assertEqual(title, "Open an Account")
+        self.assertFalse(still_blocked)
+        self.assertEqual(handles_mock.call_count, 3)
+        self.assertEqual(close_mock.call_count, 2)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+    def test_close_blocking_ui_reports_still_blocked(self) -> None:
+        with (
+            patch.object(
+                interactive_prewarm,
+                "_blocking_window_handles_for_pid",
+                return_value=[(111, "Open an Account")],
+            ) as handles_mock,
+            patch.object(
+                interactive_prewarm,
+                "_close_blocking_ui_for_pid",
+                return_value=(0, "Open an Account"),
+            ) as close_mock,
+            patch.object(interactive_prewarm.time, "sleep") as sleep_mock,
+        ):
+            closed_count, title, still_blocked = interactive_prewarm._close_blocking_ui_for_pid_until_clear(
+                1234,
+                attempts=2,
+                wait_sec=0.1,
+            )
+
+        self.assertEqual(closed_count, 0)
+        self.assertEqual(title, "Open an Account")
+        self.assertTrue(still_blocked)
+        self.assertEqual(handles_mock.call_count, 3)
+        self.assertEqual(close_mock.call_count, 2)
+        self.assertEqual(sleep_mock.call_count, 1)
 
 
 if __name__ == "__main__":

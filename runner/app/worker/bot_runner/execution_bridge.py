@@ -79,6 +79,12 @@ class WorkerExecutionBridge:
     def _unavailable_snapshot(self, reason: str) -> dict[str, Any]:
         return build_unavailable_snapshot(self.account_id, reason)
 
+    def refresh_snapshot(self) -> bool:
+        ready, reason = self._ensure_mt5_ready()
+        snapshot = self._sync_state() if ready else self._unavailable_snapshot(reason)
+        self._write_snapshot(snapshot)
+        return ready
+
     def _ensure_mt5_ready(self) -> tuple[bool, str]:
         if mt5 is None:
             return False, "metatrader5_python_missing"
@@ -140,8 +146,23 @@ class WorkerExecutionBridge:
 
     def run(self, stop_event: threading.Event) -> None:
         self.log.info("[WORKER_EXEC_BRIDGE] start slot_id=%s account_id=%s", self.slot_id, self.account_id)
+        try:
+            snapshot_interval = float(getattr(self.env, "worker_telemetry_sec", 15.0) or 15.0)
+        except Exception:
+            snapshot_interval = 15.0
+        snapshot_interval = max(5.0, snapshot_interval)
+        last_snapshot_at = 0.0
         while not stop_event.is_set():
             processed = self.process_once()
+            now = time.time()
+            if processed > 0:
+                last_snapshot_at = now
+            elif now - last_snapshot_at >= snapshot_interval:
+                try:
+                    self.refresh_snapshot()
+                    last_snapshot_at = now
+                except Exception as exc:
+                    self.log.debug("[WORKER_EXEC_BRIDGE] heartbeat snapshot failed slot_id=%s err=%s", self.slot_id, exc)
             if processed <= 0:
                 stop_event.wait(0.1)
         self.log.info("[WORKER_EXEC_BRIDGE] stop slot_id=%s account_id=%s", self.slot_id, self.account_id)
@@ -157,9 +178,7 @@ def start_worker_execution_bridge(
 ) -> tuple[WorkerExecutionBridge, threading.Thread]:
     bridge = WorkerExecutionBridge(env, slot_id, account_id, log)
     try:
-        ready, reason = bridge._ensure_mt5_ready()
-        snapshot = bridge._sync_state() if ready else bridge._unavailable_snapshot(reason)
-        bridge._write_snapshot(snapshot)
+        bridge.refresh_snapshot()
     except Exception as exc:
         log.debug("[WORKER_EXEC_BRIDGE] initial snapshot skipped slot_id=%s err=%s", slot_id, exc)
     thread = threading.Thread(

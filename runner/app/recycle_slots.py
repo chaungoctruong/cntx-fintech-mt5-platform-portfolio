@@ -37,6 +37,8 @@ class SlotRecycleResult:
     slot_id: str
     terminal_path: str
     killed: bool = False
+    skipped: bool = False
+    skip_reason: str = ""
     runtime_removed: int = 0
     stale_removed: int = 0
     error: str = ""
@@ -58,12 +60,58 @@ def _write_report(report_path: Path, payload: dict) -> None:
     report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _recycle_one(slot_dir: Path) -> SlotRecycleResult:
+def _slot_key(value: object) -> str:
+    raw = str(value or "").strip().lower().replace("-", "_")
+    if raw.isdigit():
+        return f"slot_{int(raw):02d}"
+    if raw.startswith("slot_"):
+        tail = raw.split("slot_", 1)[1]
+        if tail.isdigit():
+            return f"slot_{int(tail):02d}"
+    return raw
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _slot_has_live_work(env: RunnerEnv, slot_id: str) -> tuple[bool, str]:
+    target = _slot_key(slot_id)
+    checks = (
+        ("active_job_present", env.active_jobs_dir()),
+        ("pending_job_present", env.pending_jobs_dir()),
+        ("pending_verification_present", env.interactive_verification_requests_dir()),
+    )
+    for reason, directory in checks:
+        if not directory.is_dir():
+            continue
+        for path in directory.glob("*.json"):
+            payload = _read_json(path)
+            payload_slot = _slot_key(payload.get("slot_id") or payload.get("assigned_slot_id") or "")
+            # Maintenance recycle must fail closed when a live-work record cannot be tied to a slot.
+            if not payload_slot and reason in {"active_job_present", "pending_job_present"}:
+                return True, f"{reason}:unknown_slot:{path.name}"
+            if payload_slot == target:
+                return True, f"{reason}:{path.name}"
+    return False, ""
+
+
+def _recycle_one(slot_dir: Path, env: RunnerEnv) -> SlotRecycleResult:
     terminal = slot_dir / "terminal64.exe"
     result = SlotRecycleResult(slot_id=slot_dir.name, terminal_path=str(terminal))
 
     if not terminal.is_file():
         result.error = "missing_terminal"
+        return result
+
+    has_work, reason = _slot_has_live_work(env, slot_dir.name)
+    if has_work:
+        result.skipped = True
+        result.skip_reason = reason
         return result
 
     try:
@@ -126,9 +174,11 @@ def main() -> int:
                 error="missing_slot_dir",
             )
         else:
-            result = _recycle_one(slot_dir)
+            result = _recycle_one(slot_dir, env)
         results.append(result)
-        if result.error:
+        if result.skipped:
+            print(f"[skip] {result.slot_id} reason={result.skip_reason}")
+        elif result.error:
             print(f"[warn] {result.slot_id} error={result.error}")
         else:
             print(

@@ -146,9 +146,6 @@ def slot_inventory_entry(
     bound_account_id = record.binding.account_id if record.binding else ""
     bound_deployment_id = record.binding.deployment_id if record.binding else ""
     active_account_id = bound_account_id if record.binding and record.state == SlotState.ACTIVE else ""
-    parking_state = str(record.metadata.get("parking_state") or "").strip()
-    parking_login = str(record.metadata.get("parking_login") or "").strip()
-    parking_server = str(record.metadata.get("parking_server") or "").strip()
     verification_account_id = str(record.metadata.get("verification_account_id") or "").strip()
     verification_job_id = str(record.metadata.get("verification_job_id") or "").strip()
     verification_trace_id = str(record.metadata.get("verification_trace_id") or "").strip()
@@ -188,11 +185,6 @@ def slot_inventory_entry(
         "active_account_id": active_account_id,
         "deployment_id": bound_deployment_id,
         "sticky_account_id": record.sticky_account_id,
-        "parking_login": parking_login,
-        "parking_server": parking_server,
-        "parking_state": parking_state,
-        "parking_is_sticky_owner": bool(record.metadata.get("parking_is_sticky_owner", False)),
-        "parking_allow_trading": bool(record.metadata.get("parking_allow_trading", False)),
         "terminal_path": record.terminal_path,
         "worker_pid": record.worker_pid,
         "last_reason": record.last_reason,

@@ -14,15 +14,42 @@ _MANIFEST_NAMES = (
 _SECRET_KEY_PARTS = ("password", "secret", "token", "api_key", "apikey", "private_key")
 
 
-def discover_bot_catalog(root: str | Path, *, enabled: bool = True) -> dict[str, Any]:
+def parse_excluded_bots(value: Any) -> set[str]:
+    if value is None:
+        return set()
+    if isinstance(value, (list, tuple, set)):
+        items = value
+    else:
+        text = str(value or "").strip()
+        if not text or text.lower() in {"0", "false", "no", "none", "off"}:
+            return set()
+        items = text.replace(";", ",").split(",")
+    return {_normalize_bot_key(item) for item in items if _normalize_bot_key(item)}
+
+
+def bot_identifier_excluded(values: Any, excluded_bots: Any) -> bool:
+    excluded = parse_excluded_bots(excluded_bots)
+    if not excluded:
+        return False
+    if isinstance(values, (list, tuple, set)):
+        candidates = values
+    else:
+        candidates = [values]
+    return any(_normalize_bot_key(value) in excluded for value in candidates)
+
+
+def discover_bot_catalog(root: str | Path, *, enabled: bool = True, excluded_bots: Any = None) -> dict[str, Any]:
     """Scan bot-trading packages without importing or executing bot code."""
     root_path = Path(root).expanduser()
+    excluded = parse_excluded_bots(excluded_bots)
     result: dict[str, Any] = {
         "source": "bot-trading",
         "root_name": root_path.name,
         "count": 0,
         "bots": [],
     }
+    if excluded:
+        result["excluded_bots"] = sorted(excluded)
     if not enabled:
         result["disabled"] = True
         return result
@@ -41,6 +68,8 @@ def discover_bot_catalog(root: str | Path, *, enabled: bool = True) -> dict[str,
         if child.name.startswith(".") or child.name in {"__pycache__", "node_modules", "venv", ".venv"}:
             continue
         entry = _build_bot_entry(root_path, child)
+        if entry and _bot_entry_excluded(entry, excluded):
+            continue
         if entry:
             bots.append(entry)
     result["count"] = len(bots)
@@ -62,6 +91,26 @@ def available_bot_names(catalog: dict[str, Any]) -> list[str]:
         for item in list(catalog.get("bots") or [])
         if str(item.get("bot_name") or item.get("bot_code") or item.get("bot_id") or "").strip()
     ]
+
+
+def bot_catalog_payload_fields(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Return the normalized bot-catalog fields sent in registration/heartbeat.
+
+    Linux consumes both the full catalog and the lightweight name/code lists.
+    Keeping these fields identical across register and heartbeat lets Linux
+    upsert newly added bot-trading packages and retire removed packages without
+    Mini App/UI changes.
+    """
+    catalog = dict(catalog or {})
+    codes = available_bot_codes(catalog)
+    names = available_bot_names(catalog)
+    return {
+        "available_bots": codes,
+        "available_bot_names": names,
+        "bot_codes": codes,
+        "bot_names": names,
+        "bot_catalog": catalog,
+    }
 
 
 def _build_bot_entry(root: Path, package_dir: Path) -> dict[str, Any] | None:
@@ -100,6 +149,18 @@ def _build_bot_entry(root: Path, package_dir: Path) -> dict[str, Any] | None:
         "manifest_source": _string(merged.get("manifest_source") or "discovered"),
         "last_modified_at": round(package_dir.stat().st_mtime, 3),
     }
+
+
+def _bot_entry_excluded(entry: dict[str, Any], excluded: set[str]) -> bool:
+    if not excluded:
+        return False
+    values = [
+        entry.get("bot_id"),
+        entry.get("bot_code"),
+        entry.get("bot_name"),
+        entry.get("package_dir"),
+    ]
+    return bot_identifier_excluded(values, excluded)
 
 
 def _read_manifest(package_dir: Path) -> dict[str, Any]:
@@ -240,3 +301,7 @@ def _normalize_profile(value: Any) -> str:
 
 def _string(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _normalize_bot_key(value: Any) -> str:
+    return _string(value).casefold()

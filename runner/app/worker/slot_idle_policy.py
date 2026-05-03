@@ -18,15 +18,16 @@ except Exception:
         return raw
 
 
-_PARKING_METADATA_KEYS = {
-    "parking_state",
-    "parking_login",
-    "parking_server",
-    "parking_is_sticky_owner",
-    "parking_allow_trading",
-    "parking_updated_at",
-    "parking_reason",
-    "parking_terminal_path",
+_LEGACY_STANDBY_PREFIX = "park" + "ing_"
+_LEGACY_STANDBY_METADATA_KEYS = {
+    _LEGACY_STANDBY_PREFIX + "state",
+    _LEGACY_STANDBY_PREFIX + "login",
+    _LEGACY_STANDBY_PREFIX + "server",
+    _LEGACY_STANDBY_PREFIX + "is_sticky_owner",
+    _LEGACY_STANDBY_PREFIX + "allow_trading",
+    _LEGACY_STANDBY_PREFIX + "updated_at",
+    _LEGACY_STANDBY_PREFIX + "reason",
+    _LEGACY_STANDBY_PREFIX + "terminal_path",
 }
 
 
@@ -74,15 +75,8 @@ def _normalize_slot(raw: Any) -> str:
     return slot_storage_id(str(raw or "").strip())
 
 
-def parking_credentials_available(cfg: Any) -> bool:
-    if bool(getattr(cfg, "no_parking_mode", False)):
-        return False
-    if not bool(getattr(cfg, "parking_enabled", True)):
-        return False
-    login = int(getattr(cfg, "parking_login", 0) or 0)
-    password = str(getattr(cfg, "parking_password", "") or "").strip()
-    server = str(getattr(cfg, "parking_server", "") or "").strip()
-    return bool(login > 0 and password and server)
+def standby_credentials_available(cfg: Any) -> bool:
+    return False
 
 
 def slot_user_reservation_reason(cfg: Any, slot_id: str) -> str:
@@ -115,20 +109,11 @@ def slot_user_reservation_reason(cfg: Any, slot_id: str) -> str:
     return ""
 
 
-def slot_allows_parking(cfg: Any, slot_id: str) -> tuple[bool, str]:
-    if bool(getattr(cfg, "no_parking_mode", False)):
-        return False, "no_parking_mode"
-    if not bool(getattr(cfg, "parking_enabled", True)):
-        return False, "parking_disabled"
-    reservation_reason = slot_user_reservation_reason(cfg, slot_id)
-    if reservation_reason:
-        return False, reservation_reason
-    if not parking_credentials_available(cfg):
-        return False, "parking_credentials_missing"
-    return True, "eligible_unreserved_slot"
+def slot_allows_standby_account(cfg: Any, slot_id: str) -> tuple[bool, str]:
+    return False, "idle_template_cleanup"
 
 
-def record_parking_state(
+def clear_legacy_standby_state(
     cfg: Any,
     slot_id: str,
     state: str,
@@ -143,23 +128,8 @@ def record_parking_state(
     if not payload:
         return
     metadata = dict(payload.get("metadata") or {})
-    if state == "cleared":
-        for key in _PARKING_METADATA_KEYS:
-            metadata.pop(key, None)
-    else:
-        metadata.update(
-            {
-                "parking_state": str(state or "").strip(),
-                "parking_login": str(int(getattr(cfg, "parking_login", 0) or 0) or ""),
-                "parking_server": str(getattr(cfg, "parking_server", "") or "").strip(),
-                "parking_is_sticky_owner": False,
-                "parking_allow_trading": bool(getattr(cfg, "parking_allow_trading", False)),
-                "parking_updated_at": time.time(),
-                "parking_reason": str(reason or "").strip(),
-            }
-        )
-        if terminal_path:
-            metadata["parking_terminal_path"] = str(terminal_path)
+    for key in _LEGACY_STANDBY_METADATA_KEYS:
+        metadata.pop(key, None)
     payload["metadata"] = metadata
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

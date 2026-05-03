@@ -53,8 +53,8 @@ _env.logs_dir.mkdir(parents=True, exist_ok=True)
 log = get_orchestrator_logger(_env.logs_dir)
 mgr = ProcessManager(_env, log)
 
-if getattr(_env, "no_parking_mode", False):
-    log.info("[NO_PARKING_MODE] enabled â€” parking runtime bypass; cold-idle slots after detach/stop")
+if getattr(_env, "idle_template_mode", False):
+    log.info("[IDLE_TEMPLATE_MODE] enabled - clean idle-template cleanup after detach/stop")
 if getattr(_env, "disable_warm_standby", False):
     log.info("[DISABLE_WARM_STANDBY] enabled â€” no idle MT5 warm workers / rehydrate skipped")
 if getattr(_env, "kill_terminal_on_stop", False):
@@ -1697,7 +1697,7 @@ def _process_start_job(job_file: Path, profile_id: str) -> None:
         force_cold = str(os.getenv("FORCE_COLD_START", "true" if warm_size == 0 else "false")).strip().lower() in {"1", "true", "yes", "on"}
     reserved_slot = _normalize_slot_id(job.get("slot_id"))
 
-    _warm_idle_blocked = getattr(_env, "disable_warm_standby", False) or getattr(_env, "no_parking_mode", False)
+    _warm_idle_blocked = getattr(_env, "disable_warm_standby", False) or getattr(_env, "idle_template_mode", False)
     if not force_cold and not _warm_idle_blocked:
         warm_slots = _eligible_warm_slots()
         if warm_slots:
@@ -1789,11 +1789,11 @@ def run_job_watcher(poll_sec: float = 1.0) -> None:
 
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
 
-    _warm_blocked = getattr(_env, "disable_warm_standby", False) or getattr(_env, "no_parking_mode", False)
+    _warm_blocked = getattr(_env, "disable_warm_standby", False) or getattr(_env, "idle_template_mode", False)
     raw_warm = getattr(_env, "warm_pool_size", 0) or 0
     warm_size = 0 if _warm_blocked else raw_warm
     if _warm_blocked and raw_warm > 0:
-        log.info("[DISABLE_WARM_STANDBY] or [NO_PARKING_MODE] warm_pool_size %s -> 0 (no warm maintainer)", raw_warm)
+        log.info("[DISABLE_WARM_STANDBY] or [IDLE_TEMPLATE_MODE] warm_pool_size %s -> 0 (no warm maintainer)", raw_warm)
     if warm_size > 0:
         pool_eff = min(_env.max_slots, warm_size)
         threading.Thread(target=_warm_pool_maintainer, daemon=True).start()

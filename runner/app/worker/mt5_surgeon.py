@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import os
 import re
 import shutil
@@ -74,8 +75,8 @@ def _market_watch_visible(*, warm_mode: bool) -> bool:
 def _startup_window_size(*, warm_mode: bool) -> tuple[int, int]:
     observe = _observation_ui_enabled(warm_mode=warm_mode)
     if warm_mode:
-        return (800, 520) if observe else (640, 420)
-    return (960, 640) if observe else (800, 600)
+        return (800, 520) if observe else (480, 320)
+    return (960, 640) if observe else (480, 320)
 
 
 def _prepare_files_runtime_log(
@@ -191,6 +192,21 @@ def _slot_dir(terminal_path: str) -> Path:
     return Path(terminal_path).resolve().parent if terminal_path else Path()
 
 
+def _slot_environment_id(slot_dir: str | Path) -> str:
+    """Return a stable per-slot MT5 Environment id.
+
+    MT5 portable clones must not share the template Environment value. Reusing
+    it across slots can make the terminal IPC pipe ambiguous and block
+    MetaTrader5.initialize() before login.
+    """
+    try:
+        normalized = str(Path(slot_dir).resolve()).lower().replace("\\", "/")
+    except Exception:
+        normalized = str(slot_dir or "").lower().replace("\\", "/")
+    seed = f"spider-windows-mt5-slot:{normalized}".encode("utf-8", errors="ignore")
+    return hashlib.sha384(seed).hexdigest().upper()
+
+
 def _config_dir(terminal_path: str) -> Path:
     return _slot_dir(terminal_path) / "config"
 
@@ -239,19 +255,36 @@ def _path_is_within(root: Path, target: Path) -> bool:
         return False
 
 
+_SLOT_RELATED_PROCESS_NAMES = {"terminal64.exe", "metaeditor64.exe", "msedgewebview2.exe"}
+
+
+def _process_belongs_to_slot(proc, root: Path) -> bool:
+    try:
+        exe = str(proc.info.get("exe") or "").strip()
+        if exe and _path_is_within(root, Path(exe).resolve()):
+            return True
+    except Exception:
+        pass
+
+    try:
+        name = str(proc.info.get("name") or "").strip().lower()
+        if name not in _SLOT_RELATED_PROCESS_NAMES:
+            return False
+        cmdline = " ".join(str(part) for part in (proc.info.get("cmdline") or []))
+        return str(root).lower() in cmdline.lower()
+    except Exception:
+        return False
+
+
 def kill_slot_processes(slot_dir: str | Path) -> list[int]:
     root = Path(slot_dir).resolve() if slot_dir else Path()
     if not root.is_dir() or not psutil:
         return []
 
     killed: list[int] = []
-    for proc in psutil.process_iter(attrs=["pid", "exe", "name"]):
+    for proc in psutil.process_iter(attrs=["pid", "exe", "name", "cmdline"]):
         try:
-            exe = str(proc.info.get("exe") or "").strip()
-            if not exe:
-                continue
-            exe_path = Path(exe).resolve()
-            if not _path_is_within(root, exe_path):
+            if not _process_belongs_to_slot(proc, root):
                 continue
             proc.terminate()
             try:
@@ -283,13 +316,9 @@ def _slot_process_ids(slot_dir: str | Path) -> list[int]:
         return []
 
     pids: list[int] = []
-    for proc in psutil.process_iter(attrs=["pid", "exe", "name"]):
+    for proc in psutil.process_iter(attrs=["pid", "exe", "name", "cmdline"]):
         try:
-            exe = str(proc.info.get("exe") or "").strip()
-            if not exe:
-                continue
-            exe_path = Path(exe).resolve()
-            if not _path_is_within(root, exe_path):
+            if not _process_belongs_to_slot(proc, root):
                 continue
             pid = int(proc.info.get("pid") or 0)
             if pid > 0:
@@ -502,25 +531,18 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
-def _env_flag_alias(primary: str, fallback: str, default: bool = False) -> bool:
-    raw = os.getenv(primary)
-    if raw is None or not str(raw).strip():
-        return _env_flag(fallback, default)
-    return str(raw).strip().lower() in ("1", "true", "yes", "on")
-
-
-def _parking_enabled_for_warm_config(default: bool = True) -> bool:
-    return _env_flag_alias("PARKING_ENABLED", "PARKING_ACCOUNT_ENABLED", default)
-
-
 def _experts_enabled_for_mode(*, warm_mode: bool = False) -> bool:
-    enabled = _env_flag("CONFIG_INI_EXPERTS_ENABLE", True)
-    if warm_mode:
-        if not _env_flag("PARKING_ALLOW_TRADING", False):
-            return False
-        if _env_flag("PARKING_DISABLE_ALGO", True):
-            return False
-    return enabled
+    # Keep MT5 Algo/AutoTrading enabled for every runner profile. Python API bots
+    # still own trading decisions; this only prevents MT5 from blocking execution.
+    return True
+
+
+def _warm_minimal_ui_enabled() -> bool:
+    return _env_flag("MT5_WARM_MINIMAL_UI_ENABLED", False)
+
+
+def _account_wizard_enabled() -> bool:
+    return _env_flag("MT5_ACCOUNT_WIZARD_ENABLED", False)
 
 
 def _build_minimal_startup_profile(
@@ -538,6 +560,7 @@ def _build_minimal_startup_profile(
     preserve_environment: bool = True,
     include_metaquotes_bootstrap: bool = True,
 ) -> tuple[list[str], list[str]]:
+    experts_enabled = True
     common_lines = ["[Common]"]
     if preserve_environment and environment:
         common_lines.append(f"Environment={environment}")
@@ -607,7 +630,6 @@ def _build_minimal_startup_profile(
         "",
         "[Start]",
         start_experts,
-        "NextPage=0",
         "Onboarding=0",
         "Template=0",
         "",
@@ -645,7 +667,6 @@ def _build_minimal_startup_profile(
         "",
         "[Settings]",
         f"LastScanServer={scan_server}",
-        "LastPage=0",
         "ToolboxTab=-1",
         "NavigatorTab=-1",
         f"MarketWatchTab={0 if market_watch_visible else -1}",
@@ -657,6 +678,9 @@ def _build_minimal_startup_profile(
         "[ChartsBarState]",
         "Visible=0",
     ]
+    if _account_wizard_enabled():
+        terminal_lines.insert(terminal_lines.index("Onboarding=0"), "NextPage=7")
+        terminal_lines.insert(terminal_lines.index("ToolboxTab=-1"), "LastPage=7")
     return common_lines, terminal_lines
 
 
@@ -694,16 +718,14 @@ def _reset_slot_startup_profile(
         common_path = cfg_dir / "common.ini"
         terminal_ini_path = cfg_dir / "terminal.ini"
         template_common_text = _read_ini_text(template_config / "common.ini") if template_config else ""
+        template_config_text = _read_ini_text(template_config / "config.ini") if template_config else ""
         current_common_text = _read_ini_text(common_path)
-        environment = _ini_value(current_common_text, "Common", "Environment") or _ini_value(
-            template_common_text,
-            "Common",
-            "Environment",
-        )
+        environment = _slot_environment_id(slot_dir)
         server_hint = (
             str(server or "").strip()
             or _ini_value(current_common_text, "Common", "Server")
             or _ini_value(template_common_text, "Common", "Server")
+            or _ini_value(template_config_text, "Common", "Server")
         )
         common_lines, terminal_lines = _build_minimal_startup_profile(
             environment=environment,
@@ -811,10 +833,10 @@ def reset_verification_startup_profile(
         terminal_path,
         server=server,
         templates_root=templates_root,
-        experts_enabled=False,
+        experts_enabled=True,
         window_right=800,
         window_bottom=600,
-        preserve_environment=False,
+        preserve_environment=True,
         include_metaquotes_bootstrap=False,
     )
 
@@ -849,16 +871,14 @@ def reset_warm_startup_profile(
         common_path = cfg_dir / "common.ini"
         terminal_ini_path = cfg_dir / "terminal.ini"
         template_common_text = _read_ini_text(template_config / "common.ini") if template_config else ""
+        template_config_text = _read_ini_text(template_config / "config.ini") if template_config else ""
         current_common_text = _read_ini_text(common_path)
-        environment = _ini_value(current_common_text, "Common", "Environment") or _ini_value(
-            template_common_text,
-            "Common",
-            "Environment",
-        )
+        environment = _slot_environment_id(slot_dir)
         server_hint = (
             str(server or os.getenv("MT5_WARM_SERVER") or "").strip()
             or _ini_value(current_common_text, "Common", "Server")
             or _ini_value(template_common_text, "Common", "Server")
+            or _ini_value(template_config_text, "Common", "Server")
         )
         common_lines, terminal_lines = _build_minimal_startup_profile(
             environment=environment,
@@ -871,7 +891,7 @@ def reset_warm_startup_profile(
             market_watch_visible=_market_watch_visible(warm_mode=True),
             window_right=_startup_window_size(warm_mode=True)[0],
             window_bottom=_startup_window_size(warm_mode=True)[1],
-            preserve_environment=False,
+            preserve_environment=True,
             include_metaquotes_bootstrap=False,
         )
         try:
@@ -916,16 +936,14 @@ def reset_active_startup_profile(
         common_path = cfg_dir / "common.ini"
         terminal_ini_path = cfg_dir / "terminal.ini"
         template_common_text = _read_ini_text(template_config / "common.ini") if template_config else ""
+        template_config_text = _read_ini_text(template_config / "config.ini") if template_config else ""
         current_common_text = _read_ini_text(common_path)
-        environment = _ini_value(current_common_text, "Common", "Environment") or _ini_value(
-            template_common_text,
-            "Common",
-            "Environment",
-        )
+        environment = _slot_environment_id(slot_dir)
         server_hint = (
             str(server or "").strip()
             or _ini_value(current_common_text, "Common", "Server")
             or _ini_value(template_common_text, "Common", "Server")
+            or _ini_value(template_config_text, "Common", "Server")
         )
         common_lines, terminal_lines = _build_minimal_startup_profile(
             environment=environment,
@@ -934,11 +952,11 @@ def reset_active_startup_profile(
             chart_max_bars=min(_chart_max_bars(), 1000),
             chart_history_enabled=_chart_history_enabled(warm_mode=False),
             chart_data_enabled=_chart_data_enabled(warm_mode=False),
-            experts_enabled=_env_flag("CONFIG_INI_EXPERTS_ENABLE", True),
+            experts_enabled=_experts_enabled_for_mode(warm_mode=False),
             market_watch_visible=_market_watch_visible(warm_mode=False),
             window_right=_startup_window_size(warm_mode=False)[0],
             window_bottom=_startup_window_size(warm_mode=False)[1],
-            preserve_environment=False,
+            preserve_environment=True,
             include_metaquotes_bootstrap=False,
         )
         try:
@@ -1141,10 +1159,12 @@ def _trim_chart_profile_tree(charts_root: Path) -> None:
                 shutil.rmtree(entry, ignore_errors=True)
                 continue
             for child in list(entry.iterdir()):
-                if child.is_file() and child.name.lower() not in {"chart01.chr", "order.wnd"}:
+                # No-chart MT5 profile: Python API bots do not need chart windows.
+                # Keeping order.wnd empty prevents old template chart panes from reopening.
+                if child.is_file() and child.name.lower() != "order.wnd":
                     child.unlink()
             order_path = entry / "order.wnd"
-            order_path.write_text("chart01.chr\r\n", encoding="ascii")
+            order_path.write_text("", encoding="utf-16le")
         except OSError as e:
             log.debug("Could not trim chart profile %s: %s", entry, e)
 
@@ -1173,6 +1193,56 @@ def sanitize_slot_for_verification(
     set_experts_disabled_for_detach(terminal_path)
 
 
+def prepare_terminal_log_verification_slot(
+    terminal_path: str,
+    *,
+    login: int | str | None = None,
+    password: str | None = None,
+    server: str | None = None,
+    templates_root: str | Path | None = None,
+) -> list[str]:
+    """Prepare an existing portable slot for log-based MT5 login verification.
+
+    This path intentionally avoids a full template resync. Verification still
+    clears volatile MT5 network/session caches because stale bases/settings can
+    delay Exness authorization beyond the UI timeout.
+    """
+    slot_dir = _slot_dir(terminal_path)
+    if not slot_dir.is_dir():
+        return []
+
+    terminal = slot_dir / "terminal64.exe"
+    if not terminal.is_file() and templates_root:
+        _sync_templates(slot_dir, Path(templates_root).resolve())
+
+    touched: list[str] = []
+    _clear_slot_terminal_ini_readonly(slot_dir)
+    touched.extend(cleanup_mt5_runtime_state(slot_dir))
+    cleanup_stale_mt5_ipc_artifacts(slot_dir)
+    touched.extend(reset_verification_startup_profile(terminal_path, server=str(server or ""), templates_root=templates_root))
+    touched.append(
+        write_config_ini(
+            terminal_path=terminal_path,
+            login=login,
+            password=password,
+            server=server,
+            warm_mode=False,
+        )
+    )
+    touched.extend(
+        write_common_login_ini(
+            terminal_path,
+            login=login,
+            password=password,
+            server=server,
+            autoconnect=True,
+            experts_enabled=False,
+        )
+    )
+    set_experts_disabled_for_detach(terminal_path)
+    return touched
+
+
 def sanitize_slot_for_warm_prewarm(
     terminal_path: str,
     *,
@@ -1189,6 +1259,8 @@ def sanitize_slot_for_warm_prewarm(
         _sync_templates(slot_dir, Path(templates_root).resolve(), hard_reset=True)
     _clear_slot_mql5_defaults(slot_dir)
     reset_warm_startup_profile(terminal_path, server=server, templates_root=templates_root)
+    _trim_chart_profile_tree(slot_dir / "Profiles" / "Charts")
+    _trim_chart_profile_tree(slot_dir / "MQL5" / "Profiles" / "Charts")
 
 
 def write_config_ini(
@@ -1199,7 +1271,7 @@ def write_config_ini(
     traded_symbols: list[str] | None = None,
     warm_mode: bool = False,
     warm_server: str | None = None,
-    warm_parking_mode: bool | None = None,
+    warm_idle_template_mode: bool | None = None,
 ) -> str:
     config_dir = _config_dir(terminal_path)
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -1207,45 +1279,17 @@ def write_config_ini(
     warm_server_val = str((warm_server or os.getenv("MT5_WARM_SERVER") or server or "")).strip()
 
     if warm_mode:
-        no_park = os.getenv("NO_PARKING_MODE", "").strip().lower() in ("1", "true", "yes", "on")
-        if no_park:
-            # NO_PARKING_MODE: never inject parking/ghost credentials into warm template config.ini.
-            login_val = 0
-            pass_val = ""
-            server_val = warm_server_val
-            autoconnect_val = 0
-        else:
-            # Warm pool: never leave Login=0 + empty password (causes Login popup / wrong cached account).
-            # Prefer PARKING_* so terminal auto-connects to parking account after template clone.
-            park_en = _parking_enabled_for_warm_config(True) if warm_parking_mode is None else bool(warm_parking_mode)
-            try:
-                pl = int(login if login is not None else (os.getenv("PARKING_LOGIN", "0") or 0))
-            except ValueError:
-                pl = 0
-            pp = str(password if password is not None else (os.getenv("PARKING_PASSWORD", "") or "")).strip()
-            ps = str(server if server is not None else (os.getenv("PARKING_SERVER", "") or "")).strip()
-            if not ps:
-                ps = warm_server_val
-            explicit_warm_login = warm_parking_mode is False and login is not None and pl > 0 and bool(pp) and bool(ps)
-            if (park_en and pl > 0 and pp) or explicit_warm_login:
-                login_val = pl
-                pass_val = pp
-                server_val = ps
-                autoconnect_val = 1
-            else:
-                login_val = 0
-                pass_val = ""
-                server_val = warm_server_val
-                autoconnect_val = 0
+        login_val = 0
+        pass_val = ""
+        server_val = warm_server_val
+        autoconnect_val = 0
     else:
         login_val = int(login) if login is not None and int(login) > 0 else 0
         pass_val = str(password).strip() if password else ""
         server_val = str(server).strip() if server else ""
         autoconnect_val = 1
 
-    # Warm slots should stay in the light parking profile even if the caller forgot
-    # to export the prewarm helper flags in the surrounding shell.
-    _exp = _experts_enabled_for_mode(warm_mode=warm_mode) if warm_mode else _env_flag("CONFIG_INI_EXPERTS_ENABLE", True)
+    _exp = _experts_enabled_for_mode(warm_mode=warm_mode)
     chart_history_enabled = _chart_history_enabled(warm_mode=warm_mode)
     chart_data_enabled = _chart_data_enabled(warm_mode=warm_mode)
     if _exp:
@@ -1271,6 +1315,7 @@ def write_config_ini(
 
     lines = [
         "[Common]",
+        f"Environment={_slot_environment_id(_slot_dir(terminal_path))}",
         f"Login={login_val}",
         f"Password={pass_val}",
         f"Server={server_val}",
@@ -1283,6 +1328,10 @@ def write_config_ini(
         "SoundEnable=0",
         "NotificationsEnable=0",
         "EnableOpenCL=0",
+        "Services=0",
+        "Campaign=",
+        "Source=",
+        "NewsLanguages=",
         "",
         "[Charts]",
         f"MaxBars={chart_max_bars}",
@@ -1315,16 +1364,113 @@ def write_config_ini(
     return str(path)
 
 
+def write_common_login_ini(
+    terminal_path: str,
+    *,
+    login: int | str | None = None,
+    password: str | None = None,
+    server: str | None = None,
+    autoconnect: bool = True,
+    experts_enabled: bool = False,
+) -> list[str]:
+    """Write account startup hints into common.ini without logging secrets."""
+    slot_dir = _slot_dir(terminal_path)
+    if not slot_dir:
+        return []
+    experts_enabled = True
+    try:
+        login_value = int(login) if login is not None and str(login).strip() and int(login) > 0 else 0
+    except (TypeError, ValueError):
+        login_value = 0
+    password_value = str(password or "").strip()
+    server_value = str(server or "").strip()
+    chart_max_bars = _chart_max_bars()
+    chart_history_value = "1" if _chart_history_enabled(warm_mode=False) else "0"
+    chart_data_value = "1" if _chart_data_enabled(warm_mode=False) else "0"
+    market_watch_value = "0" if _market_watch_visible(warm_mode=False) else "-1"
+    window_right, window_bottom = _startup_window_size(warm_mode=False)
+    lines = [
+        "[Common]",
+        f"Environment={_slot_environment_id(slot_dir)}",
+        f"Login={login_value}",
+        f"Password={password_value}",
+        f"Server={server_value}",
+        f"AutoConnect={1 if autoconnect and login_value > 0 and server_value else 0}",
+        "ProxyEnable=0",
+        "ProxyType=0",
+        "ProxyAddress=",
+        "ProxyAuth=",
+        "CertInstall=1",
+        "CertConfirm=0",
+        "EnableOpenCL=0",
+        "NewsEnable=0",
+        "SoundEnable=0",
+        "NotificationsEnable=0",
+        "Services=0",
+        "Campaign=",
+        "Source=",
+        "NewsLanguages=",
+        "",
+        "[Charts]",
+        "ProfileLast=Default",
+        f"MaxBars={chart_max_bars}",
+        f"ChartHistory={chart_history_value}",
+        f"ChartData={chart_data_value}",
+        "PrintColor=0",
+        "SaveDeleted=0",
+        "TradeHistory=0",
+        "TradeLevels=0",
+        "TradeLevelsDrag=0",
+        "PreloadCharts=0",
+        "AutoScroll=0",
+        "",
+        "[Experts]",
+        f"Enabled={1 if experts_enabled else 0}",
+        f"ExpertsEnable={1 if experts_enabled else 0}",
+        f"AllowLiveTrading={1 if experts_enabled else 0}",
+        f"AllowDllImport={1 if experts_enabled else 0}",
+        "AllowConfirms=0",
+        "",
+        "[Settings]",
+        "Navigator=0",
+        # When observation UI is disabled, keep Market Watch closed; Python bots use MT5 API symbol_select.
+        f"MarketWatchTab={market_watch_value}",
+        "Toolbox=0",
+        "",
+        "[Window]",
+        f"Right={window_right}",
+        f"Bottom={window_bottom}",
+    ]
+    touched: list[str] = []
+    seen: set[str] = set()
+    for cfg_dir in (slot_dir / "config", slot_dir / "Config"):
+        try:
+            key = str(cfg_dir.resolve()).lower()
+        except Exception:
+            key = str(cfg_dir).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if not cfg_dir.exists() and cfg_dir.name != "config":
+            continue
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        path = cfg_dir / "common.ini"
+        _write_utf16_ini(path, lines)
+        touched.append(str(path))
+    return touched
+
+
 def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
     slot_dir = _slot_dir(terminal_path)
     patched = False
-    experts_on = _experts_enabled_for_mode(warm_mode=warm_mode) if warm_mode else _env_flag("CONFIG_INI_EXPERTS_ENABLE", True)
+    experts_on = _experts_enabled_for_mode(warm_mode=warm_mode)
     chart_max_bars = _warm_chart_max_bars() if warm_mode else _chart_max_bars()
     chart_history_value = "1" if _chart_history_enabled(warm_mode=warm_mode) else "0"
     chart_data_value = "1" if _chart_data_enabled(warm_mode=warm_mode) else "0"
     market_watch_value = "0" if _market_watch_visible(warm_mode=warm_mode) else "-1"
     charts_bar_visible_value = "1" if _market_watch_visible(warm_mode=warm_mode) else "0"
     window_right, window_bottom = _startup_window_size(warm_mode=warm_mode)
+    account_wizard_on = _account_wizard_enabled()
 
     for name in ("config", "Config"):
         ini_path = slot_dir / name / "terminal.ini"
@@ -1349,6 +1495,9 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
                 continue
 
         text = (text or "").rstrip() + "\r\n"
+        if not account_wizard_on:
+            text = re.sub(r"(?im)^NextPage\s*=\s*\d+\s*$", "", text)
+            text = re.sub(r"(?im)^LastPage\s*=\s*\d+\s*$", "", text)
 
         # experts_on set at start of patch_terminal_ini — must match write_config.ini (Python API bots).
         if experts_on:
@@ -1447,10 +1596,18 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
                 text += f"Bottom={window_bottom}\r\n"
 
         if "[Settings]" not in text:
-            text += (
-                "\r\n[Settings]\r\nLastPage=0\r\nToolboxTab=-1\r\nNavigatorTab=-1\r\n"
-                f"MarketWatchTab={market_watch_value}\r\nTesterTab=-1\r\n"
+            settings_lines = ["", "[Settings]"]
+            if account_wizard_on:
+                settings_lines.append("LastPage=7")
+            settings_lines.extend(
+                [
+                    "ToolboxTab=-1",
+                    "NavigatorTab=-1",
+                    f"MarketWatchTab={market_watch_value}",
+                    "TesterTab=-1",
+                ]
             )
+            text += "\r\n".join(settings_lines) + "\r\n"
         else:
             text = re.sub(r"(?im)^MarketWatchTab\s*=\s*-?\d+\s*$", f"MarketWatchTab={market_watch_value}", text)
             if not re.search(r"(?im)^MarketWatchTab\s*=", text):
@@ -1507,7 +1664,7 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
 
 
 def set_experts_disabled_for_detach(terminal_path: str, runtime_log: logging.Logger | None = None) -> None:
-    """Algo Trading OFF: disable Experts/EAs in terminal.ini and config.ini (UTF-16LE)."""
+    """Legacy hook name; runner policy keeps MT5 Algo/AutoTrading ON."""
     slot_dir = _slot_dir(terminal_path)
     for name in ("config", "Config"):
         ini_path = slot_dir / name / "terminal.ini"
@@ -1527,23 +1684,27 @@ def set_experts_disabled_for_detach(terminal_path: str, runtime_log: logging.Log
                 continue
         text = (text or "").rstrip() + "\r\n"
         if "[Experts]" not in text:
-            text += "\r\n[Experts]\r\nEnabled=0\r\nAllowLiveTrading=0\r\nExpertsEnable=0\r\nAllowDllImport=0\r\n"
+            text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n"
         else:
-            text = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=0", text)
-            text = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=0", text)
-            text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=0", text)
-            text = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=0", text)
+            text = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", text)
+            text = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", text)
+            text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", text)
+            text = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", text)
             if not re.search(r"(?im)^Enabled\s*=", text):
-                text += "Enabled=0\r\n"
+                text += "Enabled=1\r\n"
             if not re.search(r"(?im)^ExpertsEnable\s*=", text):
-                text += "ExpertsEnable=0\r\n"
+                text += "ExpertsEnable=1\r\n"
+            if not re.search(r"(?im)^AllowLiveTrading\s*=", text):
+                text += "AllowLiveTrading=1\r\n"
+            if not re.search(r"(?im)^AllowDllImport\s*=", text):
+                text += "AllowDllImport=1\r\n"
         with open(ini_path, "w", encoding="utf-16le", newline="") as f:
             f.write(text)
         try:
             os.chmod(ini_path, stat.S_IREAD)
         except OSError:
             pass
-        _prepare_files_runtime_log(runtime_log, "experts_disabled", "", "", step="terminal.ini")
+        _prepare_files_runtime_log(runtime_log, "experts_enabled", "", "", step="terminal.ini")
         break
     cfg_path = _config_dir(terminal_path) / "config.ini"
     if cfg_path.exists():
@@ -1561,18 +1722,23 @@ def set_experts_disabled_for_detach(terminal_path: str, runtime_log: logging.Log
                 t2 = ""
         t2 = (t2 or "").rstrip() + "\r\n"
         if "[Experts]" not in t2:
-            t2 += "\r\n[Experts]\r\nExpertsEnable=0\r\nEnabled=0\r\nAllowLiveTrading=0\r\n"
+            t2 += "\r\n[Experts]\r\nExpertsEnable=1\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDllImport=1\r\n"
         else:
-            t2 = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=0", t2)
-            t2 = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=0", t2)
-            t2 = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=0", t2)
+            t2 = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", t2)
+            t2 = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", t2)
+            t2 = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", t2)
+            t2 = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", t2)
             if not re.search(r"(?im)^ExpertsEnable\s*=", t2):
-                t2 += "ExpertsEnable=0\r\n"
+                t2 += "ExpertsEnable=1\r\n"
+            if not re.search(r"(?im)^AllowLiveTrading\s*=", t2):
+                t2 += "AllowLiveTrading=1\r\n"
+            if not re.search(r"(?im)^AllowDllImport\s*=", t2):
+                t2 += "AllowDllImport=1\r\n"
         tmp = cfg_path.with_suffix(".ini.tmp")
         with open(tmp, "w", encoding="utf-16le", newline="") as f:
             f.write(t2)
         os.replace(tmp, cfg_path)
-        _prepare_files_runtime_log(runtime_log, "experts_disabled", "", "", step="config.ini")
+        _prepare_files_runtime_log(runtime_log, "experts_enabled", "", "", step="config.ini")
 
 
 def set_experts_enabled_for_runtime(terminal_path: str, runtime_log: logging.Logger | None = None) -> None:
@@ -1672,8 +1838,7 @@ def prepare_files(
     hot_swap_skip_terminal_patch: bool = False,
     hot_swap_skip_config_write: bool = False,
     hot_swap_diskless: bool = False,
-    warm_parking_mode: bool | None = None,
-    hard_reset_template: bool = False,
+    warm_idle_template_mode: bool | None = None,
 ) -> None:
     step_to = float(os.getenv("PREPARE_FILES_STEP_TIMEOUT_SEC", "0") or 0)
     t_all = time.monotonic()
@@ -1762,7 +1927,7 @@ def prepare_files(
                 traded_symbols=traded_symbols,
                 warm_mode=warm_mode,
                 warm_server=os.getenv("MT5_WARM_SERVER"),
-                warm_parking_mode=warm_parking_mode,
+                warm_idle_template_mode=warm_idle_template_mode,
             )
             _prepare_files_runtime_log(runtime_log, "write_credentials_end", profile_id, slot_id)
 
@@ -1801,6 +1966,8 @@ def prepare_files(
                     server=str(os.getenv("MT5_WARM_SERVER") or server or "").strip(),
                     templates_root=templates_root,
                 )
+                _trim_chart_profile_tree(sp / "Profiles" / "Charts")
+                _trim_chart_profile_tree(sp / "MQL5" / "Profiles" / "Charts")
 
             _prepare_files_timed_block(
                 runtime_log,
@@ -1825,6 +1992,16 @@ def prepare_files(
                     server=str(server or "").strip(),
                     templates_root=templates_root,
                 )
+                write_common_login_ini(
+                    terminal_path,
+                    login=login,
+                    password=password,
+                    server=server,
+                    autoconnect=True,
+                    experts_enabled=True,
+                )
+                _trim_chart_profile_tree(sp / "Profiles" / "Charts")
+                _trim_chart_profile_tree(sp / "MQL5" / "Profiles" / "Charts")
 
             _prepare_files_timed_block(
                 runtime_log,

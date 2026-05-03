@@ -112,6 +112,34 @@ class MT5CoreRetryTests(unittest.TestCase):
         self.assertTrue(ok)
         popen_mock.assert_called_once()
 
+    def test_spawn_mt5_subprocess_redacts_password_from_log(self) -> None:
+        log = Mock()
+
+        with (
+            patch("pathlib.Path.is_file", return_value=True),
+            patch.object(mt5_core, "_mt5_spawn_allowed", return_value=(True, 2, 2, "")),
+            patch.object(mt5_core.subprocess, "Popen") as popen_mock,
+        ):
+            ok = mt5_core._spawn_mt5_subprocess(
+                terminal_path="C:/virtual/slot_01/terminal64.exe",
+                slot_dir="C:/virtual/slot_01",
+                config_path="C:/virtual/slot_01/config/config.ini",
+                log=log,
+                login=415553342,
+                password="secret-demo-password",
+                server="Exness-MT5Trial14",
+            )
+
+        self.assertTrue(ok)
+        cmd = popen_mock.call_args.args[0]
+        self.assertTrue(any(str(part).startswith("/skipupdate:") for part in cmd))
+        self.assertIn("/login:415553342", cmd)
+        self.assertIn("/server:Exness-MT5Trial14", cmd)
+        self.assertIn("/password:secret-demo-password", cmd)
+        logged = " ".join(str(arg) for call in log.info.call_args_list for arg in call.args)
+        self.assertIn("***redacted-password***", logged)
+        self.assertNotIn("secret-demo-password", logged)
+
     def test_mt5_initialize_call_prefers_direct_credentials(self) -> None:
         class FakeMT5:
             def __init__(self) -> None:

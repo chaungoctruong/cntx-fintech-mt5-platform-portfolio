@@ -22,20 +22,7 @@ function Get-TargetSessionId {
     return $report.target_session_id
 }
 
-function Get-PlainSecret {
-    param([Parameter(Mandatory = $true)][securestring]$SecureValue)
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureValue)
-    try {
-        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-    }
-    finally {
-        if ($bstr -ne [IntPtr]::Zero) {
-            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-        }
-    }
-}
-
-function Resolve-CntxPath {
+function Resolve-SpiderPath {
     param([string[]]$Candidates)
     foreach ($candidate in $Candidates) {
         if ([string]::IsNullOrWhiteSpace($candidate)) {
@@ -93,28 +80,9 @@ if ([int]$currentSessionId -ne [int]$targetSessionId) {
     throw "session2 operator bridge must run in interactive Session $targetSessionId; current Session is $currentSessionId"
 }
 
-$env:PARKING_ENABLED = "true"
-$env:PARKING_LOGIN = "415572012"
-$env:PARKING_SERVER = "Exness-MT5Trial14"
-$env:PARKING_IS_STICKY_OWNER = "false"
-$env:PARKING_ALLOW_TRADING = "false"
-$env:PARKING_DISABLE_ALGO = "true"
-
-if (-not $env:PARKING_PASSWORD) {
-    if ($UseExistingEnvOnly) {
-        throw "PARKING_PASSWORD is not set in this Session 2 process"
-    }
-    $securePassword = Read-Host -Prompt "PARKING_PASSWORD" -AsSecureString
-    $env:PARKING_PASSWORD = Get-PlainSecret -SecureValue $securePassword
-}
-
-if (-not $env:PARKING_PASSWORD) {
-    throw "PARKING_PASSWORD is empty"
-}
-
 Write-Host "[session2-bridge] current_session=$currentSessionId target_session=$targetSessionId"
 Write-Host "[session2-bridge] python=$python"
-Write-Host "[session2-bridge] password=<present> server=$env:PARKING_SERVER login=$env:PARKING_LOGIN"
+Write-Host "[session2-bridge] idle-template mode; no standby credential prompt required"
 Write-Host "[session2-bridge] waiting for allowlisted requests under runner\app\storage\session2_operator_requests"
 
 & $python -m runner.tools.session2_operator_bridge --poll-sec $PollSec
