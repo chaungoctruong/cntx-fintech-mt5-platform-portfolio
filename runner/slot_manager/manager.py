@@ -2068,6 +2068,36 @@ class SlotManager:
         )
         return SlotCommandResult(record=record.clone(), message="bot_stopped")
 
+    def update_bot_config(self, command: RunnerCommand) -> dict[str, Any]:
+        with self._lock:
+            record = self._find_active_for_account(
+                command.account_id,
+                include_warm_bound=True,
+                hydrate_from_active_job=True,
+                deployment_id=command.deployment_id,
+            )
+            if record is None:
+                raise RuntimeError("slot_not_active")
+            if command.slot_id and slot_storage_id(command.slot_id) != slot_storage_id(record.slot_id):
+                raise RuntimeError("active_finder_slot_mismatch")
+
+        result = self._runtime_launcher.update_bot_config(command, record)
+        with self._lock:
+            record.metadata["runtime_config_updated_at"] = time.time()
+            record.metadata["runtime_config_update_command_id"] = command.command_id
+            record.metadata["runtime_config_update_deployment_id"] = command.deployment_id
+            record.metadata["runtime_config_update_fields"] = dict(result.get("fields_updated") or {})
+            self._state_store.save(record)
+
+        self._runtime_log(
+            record,
+            status="BOT_CONFIG_UPDATED",
+            reason="hot_update_applied",
+            message="Runtime bot config updated without stopping worker or MT5.",
+            payload=result,
+        )
+        return result
+
     def route_execution_command(self, command: RunnerCommand, request: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             record = self._find_active_for_account(command.account_id)

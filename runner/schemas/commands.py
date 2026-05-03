@@ -26,6 +26,7 @@ class RuntimeLanguage(StrEnum):
 class CommandType(StrEnum):
     START_BOT = "START_BOT"
     STOP_BOT = "STOP_BOT"
+    UPDATE_BOT_CONFIG = "UPDATE_BOT_CONFIG"
     PLACE_ORDER = "PLACE_ORDER"
     MODIFY_ORDER = "MODIFY_ORDER"
     CLOSE_ORDER = "CLOSE_ORDER"

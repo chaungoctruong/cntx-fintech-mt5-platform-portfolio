@@ -922,6 +922,89 @@ class RuntimeLauncher:
             "magic": mt5["magic"],
         }
 
+    def _extract_dca_enabled_update(self, command: RunnerCommand) -> bool | None:
+        value = self._first_trading_config_value(
+            dict(command.payload or {}),
+            dict(command.strategy_params or {}),
+            dict(command.broker_metadata or {}),
+            keys=("dca_enabled", "enable_dca"),
+        )
+        if value in (None, ""):
+            return None
+        return self._bool_value(value, "config.trading.dca_enabled")
+
+    def update_bot_config(self, command: RunnerCommand, record: SlotRuntimeRecord) -> dict[str, Any]:
+        profile_id = str(command.account_id or record.account_id or "").strip()
+        if not profile_id:
+            raise RuntimeError("missing_profile_id")
+
+        active_job_path = self._active_job_path(profile_id)
+        active_job = self._read_json(active_job_path)
+        if not active_job:
+            raise RuntimeError("active_job_missing")
+
+        requested_deployment = str(command.deployment_id or "").strip()
+        active_deployment = str(active_job.get("deployment_id") or record.deployment_id or "").strip()
+        if requested_deployment and active_deployment and requested_deployment != active_deployment:
+            raise RuntimeError("active_job_deployment_mismatch")
+
+        runtime = active_job.get("external_bot_runtime") if isinstance(active_job.get("external_bot_runtime"), dict) else {}
+        config_path = Path(str(runtime.get("config_path") or active_job.get("config_path") or "").strip())
+        if not str(config_path):
+            raise RuntimeError("runtime_config_path_missing")
+        try:
+            config_path = config_path.expanduser().resolve()
+        except Exception:
+            config_path = Path(str(config_path))
+        if not config_path.is_file():
+            raise RuntimeError(f"runtime_config_missing:{config_path}")
+
+        dca_enabled = self._extract_dca_enabled_update(command)
+        if dca_enabled is None:
+            raise RuntimeError("no_supported_config_update_fields")
+
+        config = self._read_json(config_path)
+        if not config:
+            raise RuntimeError("runtime_config_invalid")
+        dca_raw = config.get("dca")
+        if isinstance(dca_raw, dict):
+            dca_config = dict(dca_raw)
+        elif isinstance(dca_raw, bool):
+            dca_config = {"enabled": dca_raw}
+        else:
+            dca_config = {}
+        old_dca_enabled = bool(dca_config.get("enabled", False))
+        dca_config["enabled"] = bool(dca_enabled)
+        config["dca"] = dca_config
+        config["runtime_config_updated_at"] = time.time()
+        config["runtime_config_update_command_id"] = command.command_id
+        config["runtime_config_contract_version"] = int(
+            self._first_value(dict(command.payload or {}), keys=("config_contract_version",)) or 1
+        )
+        self._write_json(config_path, config)
+
+        now = time.time()
+        active_job["runtime_config_updated_at"] = now
+        active_job["runtime_config_update_command_id"] = command.command_id
+        active_job["runtime_config_update_trace_id"] = command.trace_id
+        active_job["runtime_config_update_deployment_id"] = command.deployment_id
+        active_job["last_config_update"] = {
+            "dca_enabled": bool(dca_enabled),
+            "previous_dca_enabled": old_dca_enabled,
+            "config_path": str(config_path),
+            "updated_at": now,
+        }
+        self._write_active_job(active_job_path, profile_id, active_job)
+
+        return {
+            "ok": True,
+            "hot_update": True,
+            "requires_restart": False,
+            "config_path": str(config_path),
+            "fields_updated": {"dca_enabled": bool(dca_enabled)},
+            "previous_values": {"dca_enabled": old_dca_enabled},
+        }
+
     def _spawn_adapter_worker_from_payload(self, payload: dict[str, Any], record: SlotRuntimeRecord) -> int | None:
         spawn = getattr(self._process_manager, "spawn_sidecar_worker", None)
         if not callable(spawn):

@@ -207,6 +207,8 @@ class RunnerManager:
             return self.slot_manager.start_bot(command)
         if command.command_type == CommandType.STOP_BOT:
             return self.slot_manager.stop_bot(command)
+        if command.command_type == CommandType.UPDATE_BOT_CONFIG:
+            return self.slot_manager.update_bot_config(command)
         if command.command_type in {CommandType.PLACE_ORDER, CommandType.MODIFY_ORDER, CommandType.CLOSE_ORDER, CommandType.SYNC_STATE}:
             return self.slot_manager.route_execution_command(command, request=dict(command.payload))
         raise RuntimeError("unsupported_command")

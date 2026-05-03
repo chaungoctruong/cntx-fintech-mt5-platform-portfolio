@@ -55,6 +55,34 @@ def _active_job_path(ctx: Any) -> Path | None:
     return _repo_root() / "runner" / "app" / "storage" / "active_jobs" / f"{profile_id}.json"
 
 
+def _external_process_tree(process: subprocess.Popen[str]) -> dict[str, Any]:
+    try:
+        import psutil  # type: ignore
+    except Exception:
+        return {}
+    try:
+        parent = psutil.Process(int(process.pid or 0))
+    except Exception:
+        return {}
+
+    children: list[int] = []
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() <= deadline:
+        try:
+            children = [int(child.pid) for child in parent.children(recursive=True)]
+        except Exception:
+            children = []
+        if children:
+            break
+        time.sleep(0.1)
+
+    return {
+        "external_bot_launcher_pid": int(process.pid or 0),
+        "external_bot_child_pids": children,
+        "external_bot_primary_pid": int(children[-1] if children else process.pid or 0),
+    }
+
+
 def _mark_external_process(ctx: Any, process: subprocess.Popen[str], log: Any) -> None:
     path = _active_job_path(ctx)
     if path is None or not path.is_file():
@@ -64,9 +92,11 @@ def _mark_external_process(ctx: Any, process: subprocess.Popen[str], log: Any) -
         if not isinstance(data, dict):
             return
         now = time.time()
+        process_tree = _external_process_tree(process)
         data.setdefault("launcher_pid", os.getpid())
         data["runtime_worker_pid"] = int(process.pid or 0)
         data["external_bot_pid"] = int(process.pid or 0)
+        data.update(process_tree)
         data["runtime_state"] = "running"
         data["spawn_pending"] = False
         data["external_runtime_owns_mt5"] = True
@@ -75,7 +105,14 @@ def _mark_external_process(ctx: Any, process: subprocess.Popen[str], log: Any) -
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(path))
-        log.info("[GSALGO_WRAPPER] external_bot_pid=%s active_job_updated", process.pid)
+        primary_pid = process_tree.get("external_bot_primary_pid") or process.pid
+        child_pids = process_tree.get("external_bot_child_pids") or []
+        log.info(
+            "[GSALGO_WRAPPER] external_bot_pid=%s primary_pid=%s child_pids=%s active_job_updated",
+            process.pid,
+            primary_pid,
+            child_pids,
+        )
     except Exception as exc:
         try:
             log.debug("[GSALGO_WRAPPER] active_job_update_skipped err=%s", exc)

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import time
+from heapq import nlargest
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,10 @@ except ImportError:  # pragma: no cover - exercised on hosts without psutil
 
 TERMINAL_PROCESS_NAME = "terminal64.exe"
 TERMINAL_STATES = {"completed", "failed", "acknowledged", "rejected", "done"}
-DEFAULT_EVENT_METRICS_SCAN_LIMIT = 2000
+DEFAULT_EVENT_METRICS_SCAN_LIMIT = 250
+MAX_EVENT_METRICS_SCAN_LIMIT = 5000
+DEFAULT_EVENT_METRICS_CACHE_TTL_SEC = 30.0
+_EVENT_RETRY_CACHE: dict[str, tuple[float, dict[str, Any], float | None]] = {}
 
 
 def default_project_root() -> Path:
@@ -41,10 +45,27 @@ def _json_files(path: Path) -> list[Path]:
         return []
 
 
-def _json_files_recent(path: Path, *, limit: int = DEFAULT_EVENT_METRICS_SCAN_LIMIT) -> tuple[list[Path], int, bool]:
+def _event_metrics_scan_limit(limit: int | None = None) -> int:
+    raw = limit if limit is not None else os.getenv("RUNNER_METRICS_EVENT_SCAN_LIMIT", "")
+    try:
+        value = int(raw)
+    except Exception:
+        value = DEFAULT_EVENT_METRICS_SCAN_LIMIT
+    return max(1, min(int(value), MAX_EVENT_METRICS_SCAN_LIMIT))
+
+
+def _event_metrics_cache_ttl_sec() -> float:
+    try:
+        return max(0.0, float(os.getenv("RUNNER_METRICS_EVENT_CACHE_TTL_SEC", "") or DEFAULT_EVENT_METRICS_CACHE_TTL_SEC))
+    except Exception:
+        return DEFAULT_EVENT_METRICS_CACHE_TTL_SEC
+
+
+def _json_files_recent(path: Path, *, limit: int | None = None) -> tuple[list[Path], int, bool]:
     try:
         if not path.is_dir():
             return [], 0, False
+        bounded = _event_metrics_scan_limit(limit)
         entries: list[tuple[float, str, Path]] = []
         total = 0
         for item in path.glob("*.json"):
@@ -56,9 +77,8 @@ def _json_files_recent(path: Path, *, limit: int = DEFAULT_EVENT_METRICS_SCAN_LI
             except Exception:
                 mtime = 0.0
             entries.append((mtime, item.name, item))
-        entries.sort(reverse=True)
-        bounded = max(1, int(limit or DEFAULT_EVENT_METRICS_SCAN_LIMIT))
-        selected = [item for _, _, item in entries[:bounded]]
+        selected_entries = nlargest(bounded, entries)
+        selected = [item for _, _, item in selected_entries]
         return selected, total, total > len(selected)
     except Exception:
         return [], 0, False
@@ -398,6 +418,23 @@ def _pending_command_count(commands_dir: Path) -> int:
 
 
 def _event_retry_snapshot(events_dir: Path, now: float) -> dict[str, Any]:
+    cache_key = str(events_dir.resolve())
+    cache_ttl = _event_metrics_cache_ttl_sec()
+    if cache_ttl > 0:
+        cached = _EVENT_RETRY_CACHE.get(cache_key)
+        if cached is not None:
+            cached_at, cached_payload, cached_heartbeat_at = cached
+            if now - cached_at <= cache_ttl:
+                payload = dict(cached_payload)
+                payload["last_heartbeat_age_sec"] = (
+                    round(max(0.0, now - cached_heartbeat_at), 3)
+                    if cached_heartbeat_at is not None
+                    else None
+                )
+                payload["event_retry_cache_hit"] = True
+                payload["event_retry_cache_ttl_sec"] = cache_ttl
+                return payload
+
     pending = 0
     latest_heartbeat_at: float | None = None
     files, total_files, truncated = _json_files_recent(events_dir)
@@ -419,7 +456,7 @@ def _event_retry_snapshot(events_dir: Path, now: float) -> dict[str, Any]:
         if observed_at is not None and (latest_heartbeat_at is None or observed_at > latest_heartbeat_at):
             latest_heartbeat_at = observed_at
 
-    return {
+    payload = {
         "event_retry_pending": pending,
         "event_retry_files_scanned": len(files),
         "event_retry_total_files": total_files,
@@ -427,7 +464,12 @@ def _event_retry_snapshot(events_dir: Path, now: float) -> dict[str, Any]:
         "last_heartbeat_age_sec": round(max(0.0, now - latest_heartbeat_at), 3)
         if latest_heartbeat_at is not None
         else None,
+        "event_retry_cache_hit": False,
+        "event_retry_cache_ttl_sec": cache_ttl,
     }
+    if cache_ttl > 0:
+        _EVENT_RETRY_CACHE[cache_key] = (now, dict(payload), latest_heartbeat_at)
+    return payload
 
 
 def _verification_latency_snapshot(verifications_dir: Path, *, max_reports: int = 200) -> dict[str, Any]:
@@ -558,6 +600,8 @@ def collect_runner_metrics(
         "event_retry_files_scanned": event_snapshot["event_retry_files_scanned"],
         "event_retry_total_files": event_snapshot["event_retry_total_files"],
         "event_retry_scan_truncated": event_snapshot["event_retry_scan_truncated"],
+        "event_retry_cache_hit": event_snapshot.get("event_retry_cache_hit"),
+        "event_retry_cache_ttl_sec": event_snapshot.get("event_retry_cache_ttl_sec"),
         "last_heartbeat_age_sec": event_snapshot["last_heartbeat_age_sec"],
         "total_rss_mb": _round_mb(total_rss_mb),
         "total_private_mb": _round_mb(total_private_mb),
