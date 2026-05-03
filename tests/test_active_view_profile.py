@@ -53,6 +53,8 @@ class ActiveViewProfileTests(unittest.TestCase):
             terminal_ini = (slot_dir / "Config" / "terminal.ini").read_text(encoding="utf-16le")
 
             self.assertIn("AllowLiveTrading=1", terminal_ini)
+            self.assertIn("ExpertsEnable=1", terminal_ini)
+            self.assertIn("Enabled=1", terminal_ini)
             self.assertIn("ChartHistory=1", terminal_ini)
             self.assertIn("ChartData=1", terminal_ini)
             self.assertIn("MarketWatchTab=0", terminal_ini)

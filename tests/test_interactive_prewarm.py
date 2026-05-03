@@ -13,9 +13,15 @@ class InteractivePrewarmTests(unittest.TestCase):
     def _fake_env(self) -> SimpleNamespace:
         return SimpleNamespace(
             max_slots=15,
-            mt5_instances_dir=str(Path("C:/hethongspider/spider-windows/engineer/slots")),
-            templates_root=str(Path("C:/hethongspider/spider-windows/engineer/templates")),
+            mt5_instances_dir=str(Path("C:/hatang/engineer/slots")),
+            templates_root=str(Path("C:/hatang/engineer/templates")),
             session_shard_slot_ids=[],
+            no_parking_mode=False,
+            parking_enabled=False,
+            parking_login=0,
+            parking_password="",
+            parking_server="",
+            storage_dir="",
         )
 
     def test_main_rejects_session_zero_before_any_launch(self) -> None:
@@ -26,7 +32,7 @@ class InteractivePrewarmTests(unittest.TestCase):
             patch.object(
                 interactive_prewarm,
                 "_default_slots_root",
-                return_value=Path("C:/hethongspider/spider-windows/engineer/slots"),
+                return_value=Path("C:/hatang/engineer/slots"),
             ),
             patch.object(interactive_prewarm, "_current_process_session_id", return_value=0),
             patch.object(interactive_prewarm, "_prepare_and_launch_slot") as launch_mock,
@@ -45,7 +51,7 @@ class InteractivePrewarmTests(unittest.TestCase):
             patch.object(
                 interactive_prewarm,
                 "_default_slots_root",
-                return_value=Path("C:/hethongspider/spider-windows/engineer/slots"),
+                return_value=Path("C:/hatang/engineer/slots"),
             ),
             patch.object(interactive_prewarm, "_current_process_session_id", return_value=3),
             patch.object(interactive_prewarm, "_policy_target_session_id", return_value=2),

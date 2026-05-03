@@ -16,8 +16,10 @@ if str(_repo_root) not in sys.path:
 
 try:
     from shared.config import RunnerEnv, ensure_required_env, load_env
+    from shared.mt5_credential_state import detect_dirty_mt5_credential_state
 except Exception:
     from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
+    from runner.app.shared.mt5_credential_state import detect_dirty_mt5_credential_state
 
 
 EXTRA_DIRS = ("bases", "logs", "Tester")
@@ -43,6 +45,17 @@ def _slot_root() -> Path:
 def _ensure_template_exists(templates_root: Path) -> None:
     if not templates_root.exists() or not templates_root.is_dir():
         raise RuntimeError(f"templates_root_missing:{templates_root}")
+    if templates_root.name.lower().startswith("verify-"):
+        raise RuntimeError(f"templates_root_is_verify_worker_not_golden:{templates_root}")
+    manifest = templates_root / "VERIFY_WORKER_MANIFEST.json"
+    if manifest.exists():
+        raise RuntimeError(f"templates_root_is_verify_worker_not_golden:{templates_root}")
+    credential_state = detect_dirty_mt5_credential_state(templates_root, clean_template=True)
+    if credential_state.is_dirty:
+        raise RuntimeError(
+            "templates_root_dirty_credential_state:"
+            f"{credential_state.status}:{credential_state.reason}:{credential_state.source_path}"
+        )
 
 
 def _copy_tree_contents(source: Path, target: Path, *, dry_run: bool) -> list[str]:
@@ -77,6 +90,23 @@ def _ensure_extra_dirs(slot_dir: Path, *, dry_run: bool) -> list[str]:
     return actions
 
 
+def _write_seed_manifest(slot_dir: Path, slot_name: str, templates_root: Path, *, dry_run: bool) -> list[str]:
+    action = "write_manifest:slot_manifest.json"
+    if dry_run:
+        return [action]
+    manifest = {
+        "slot_id": slot_name,
+        "source_template": str(templates_root),
+        "state": "SEEDED",
+        "ipc_ready": False,
+        "last_ipc_healthcheck_result": "NOT_RUN",
+        "provision_attempts": 0,
+        "contains_plaintext_secret": False,
+    }
+    (slot_dir / "slot_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return [action]
+
+
 def seed_slot_dir(number: int, templates_root: Path, *, dry_run: bool) -> dict[str, Any]:
     slot_name = _slot_name(number)
     slot_dir = _slot_root() / slot_name
@@ -97,6 +127,7 @@ def seed_slot_dir(number: int, templates_root: Path, *, dry_run: bool) -> dict[s
         slot_dir.mkdir(parents=True, exist_ok=True)
     result["actions"].extend(_copy_tree_contents(templates_root, slot_dir, dry_run=dry_run))
     result["actions"].extend(_ensure_extra_dirs(slot_dir, dry_run=dry_run))
+    result["actions"].extend(_write_seed_manifest(slot_dir, slot_name, templates_root, dry_run=dry_run))
     return result
 
 

@@ -1,0 +1,11 @@
+{
+  "runner_id": "runner-win-01",
+  "node_name": "windows-vps-01",
+  "broker_capacity": {
+    "DBGMarkets": 15,
+    "Exness": 0
+  },
+  "max_parallel_provision": 1,
+  "accept_users_min_ipc_ready_slots": 1,
+  "heartbeat_interval_sec": 10
+}

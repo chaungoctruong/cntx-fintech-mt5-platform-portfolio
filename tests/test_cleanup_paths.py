@@ -79,6 +79,42 @@ class CleanupPathTests(unittest.TestCase):
             self.assertIn("Enabled=1", terminal_ini)
             self.assertIn("AllowLiveTrading=1", terminal_ini)
 
+    def test_no_parking_session_end_cleanup_preserves_always_on_terminal(self) -> None:
+        with runner_test_env() as (_env, root):
+            templates_root = root / "templates"
+            slot_dir_path = root / "instances" / "slot_01"
+            (templates_root / "config").mkdir(parents=True, exist_ok=True)
+            (templates_root / "terminal64.exe").write_text("template-binary", encoding="utf-8")
+            (templates_root / "config" / "servers.dat").write_text("server", encoding="utf-8")
+            (slot_dir_path / "Config").mkdir(parents=True, exist_ok=True)
+            (slot_dir_path / "terminal64.exe").write_text("slot-binary", encoding="utf-8")
+            (slot_dir_path / "Config" / "common.ini").write_text("[Common]\r\nServer=Dirty\r\n", encoding="utf-16le")
+
+            cfg = SimpleNamespace(
+                no_parking_mode=True,
+                parking_disable_algo=True,
+                templates_root=str(templates_root),
+                mt5_warm_server="Exness-MT5Trial17",
+                always_on_slots_enabled=True,
+                always_on_slot_ids=("slot_01",),
+            )
+            slot_dir = str(slot_dir_path.resolve())
+            terminal_path = str((slot_dir_path / "terminal64.exe").resolve())
+
+            with patch("runner.app.worker.mt5_surgeon.kill_existing_terminal") as kill_mock:
+                ok = no_parking_session_end_cleanup(
+                    logging.getLogger("cleanup-test"),
+                    cfg,
+                    terminal_path,
+                    slot_dir,
+                    "profile-01",
+                    "slot_01",
+                    reason="stop_bot",
+                )
+
+        self.assertTrue(ok)
+        kill_mock.assert_not_called()
+
     def test_account_verifier_cleanup_slot_runtime_sanitizes_slot_back_to_warm_profile(self) -> None:
         with runner_test_env() as (env, root):
             verifier = AccountVerifier(env)
@@ -126,8 +162,8 @@ class CleanupPathTests(unittest.TestCase):
             ok = transition_terminal_to_idle_standby(
                 logging.getLogger("cleanup-test"),
                 cfg,
-                "C:/hethongspider/spider-windows/engineer/slots/slot_01/terminal64.exe",
-                "C:/hethongspider/spider-windows/engineer/slots/slot_01",
+                "C:/hatang/engineer/slots/slot_01/terminal64.exe",
+                "C:/hatang/engineer/slots/slot_01",
                 "profile-01",
                 "slot_01",
             )
@@ -193,8 +229,8 @@ class CleanupPathTests(unittest.TestCase):
                 ok = transition_terminal_to_idle_standby(
                     logging.getLogger("cleanup-test"),
                     cfg,
-                    "C:/hethongspider/spider-windows/engineer/slots/slot_01/terminal64.exe",
-                    "C:/hethongspider/spider-windows/engineer/slots/slot_01",
+                    "C:/hatang/engineer/slots/slot_01/terminal64.exe",
+                    "C:/hatang/engineer/slots/slot_01",
                     "profile-01",
                     "slot_01",
                 )

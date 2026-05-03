@@ -34,16 +34,34 @@ def _runner_status(scale_vps: dict[str, Any]) -> str:
 
 def _slot_registration(record: SlotRuntimeRecord, *, runner_profile: str, now: float) -> dict[str, Any]:
     inventory = slot_inventory_entry(record, now=now)
+    status = inventory["control_plane_state"]
+    # Older schedulers may only look at the slot status. If a free slot is not
+    # eligible for Python/MT5 START_BOT, do not advertise it as ready.
+    if (
+        status == "ready"
+        and not bool(inventory["start_eligible"])
+        and not inventory["sticky_account_id"]
+        and not inventory["has_binding"]
+    ):
+        status = "degraded"
     metadata = {
         "storage_slot_id": inventory["storage_slot_id"],
         "runner_state": inventory["runner_state"],
         "control_plane_state": inventory["control_plane_state"],
+        "registration_status": status,
         "state_version": inventory["state_version"],
         "observed_at": now,
         "updated_at": inventory["updated_at"],
         "sticky_account_id": inventory["sticky_account_id"],
         "active_account_id": inventory["active_account_id"],
         "available_for_new_account": inventory["available_for_new_account"],
+        "start_eligible": inventory["start_eligible"],
+        "start_block_reason": inventory["start_block_reason"],
+        "supported_runtime_adapters": inventory["supported_runtime_adapters"],
+        "ipc_ready": inventory["ipc_ready"],
+        "requires_ipc_ready_before_start": inventory["requires_ipc_ready_before_start"],
+        "resident_worker_owner": inventory["resident_worker_owner"],
+        "resident_worker_status": inventory["resident_worker_status"],
     }
     if inventory.get("account_id"):
         metadata["account_id"] = inventory["account_id"]
@@ -57,7 +75,7 @@ def _slot_registration(record: SlotRuntimeRecord, *, runner_profile: str, now: f
         metadata["mt5_last_recovery_error"] = inventory["mt5_last_recovery_error"]
     return {
         "slot_id": slot_contract_id(record.slot_id),
-        "status": slot_control_plane_state(record.state),
+        "status": status,
         "allowed_profile_classes": _supported_profiles(runner_profile),
         "metadata": metadata,
     }

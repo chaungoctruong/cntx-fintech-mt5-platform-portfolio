@@ -138,7 +138,7 @@ def _build_bot_entry(root: Path, package_dir: Path) -> dict[str, Any] | None:
         "bot_id": bot_id,
         "bot_code": _string(merged.get("bot_code") or bot_id),
         "bot_name": bot_name,
-        "version": _string(merged.get("version") or merged.get("bot_version") or "unknown"),
+        "version": _string(merged.get("version") or merged.get("bot_version") or _read_version(package_dir) or "unknown"),
         "runtime_language": runtime_language,
         "entrypoint": entrypoint,
         "config_path": config_path,
@@ -225,14 +225,31 @@ def _default_entrypoint(package_dir: Path) -> str:
         return "app.runner:run"
     if (package_dir / "main.py").is_file():
         return "main.py"
+    if (package_dir / "bot.py").is_file():
+        return "bot.py"
     return ""
 
 
 def _default_config_path(package_dir: Path) -> str:
-    for candidate in ("config/settings.json", "config/settings.yaml", "config/default.json"):
+    for candidate in (
+        "config/settings.json",
+        "config/settings.yaml",
+        "config/default.json",
+        "deploy/worker.config.template.json",
+    ):
         if (package_dir / candidate).is_file():
             return candidate
     return ""
+
+
+def _read_version(package_dir: Path) -> str:
+    path = package_dir / "VERSION"
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8-sig").strip()
+    except Exception:
+        return ""
 
 
 def _strategy_tags(package_dir: Path, configured: Any) -> list[str]:

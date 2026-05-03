@@ -49,7 +49,7 @@ class BootstrapNodeTests(unittest.TestCase):
                 "--redis-url",
                 "redis://redis.example:6379/0",
                 "--templates-root",
-                r"C:\hethongspider\spider-windows\engineer\templates\exness",
+                r"C:\hatang\engineer\templates\verify-dbgmarkets-01",
                 "--register",
                 "--self-check",
                 "--pretty",

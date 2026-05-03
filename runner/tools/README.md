@@ -22,6 +22,7 @@ Current manual tools:
 - `verification_stress.py`: parallel verification stress harness
 - `mt5_attach_probe.py`: bounded path + `portable=True` MT5 attach probe for an already-live slot terminal; must be run from the interactive MT5 session
 - `mt5_runtime_health.py`: read-only MT5 runtime health snapshot and optional sequential attach stress harness; without `--probe` it is safe from Session 0 because it only reads slot registry, terminal process/session ownership, config summaries, and MT5 logs with passwords masked; use `--probe` only from the interactive MT5 session
+- `certify_runtime_slot.ps1`: bounded single-slot IPC_READY certification harness; loads demo MT5 credentials from DPAPI, calls the resident-worker certification path, never takes a password on the command line, and only accepts `ipc_ready=true` when the worker returns credential-first PASS evidence
 - `runner_metrics_report.py`: read-only node observability snapshot writer; writes `runner/logs/runner_metrics.json` from warm-pool reports, slot registry, local job stores, event retry state, and verification lifecycle files without reading credential bundles or emitting secrets
 - `bot_catalog_report.py`: read-only bot-trading catalog scanner; prints the bot names and metadata included in runner registration and heartbeat payloads for Linux/Mini App projection
 - `launch_runtime_health_probe_session.py`: best-effort one-slot Session 2 launcher for `mt5_runtime_health --probe`; tries WTS first and can use one-off schtasks fallback, then deletes the temporary task
@@ -41,7 +42,7 @@ Mutating/manual-maintenance tools:
 MT5 runtime stabilization gates:
 
 - New Windows runner bootstrap without starting services or bots:
-  `python -m runner.tools.bootstrap_node --runner-id runner-win-02 --runner-profile normal --expected-bot XAU-60 --slots 10 --backend-url https://<linux-backend> --templates-root C:\hethongspider\spider-windows\engineer\templates\exness --register --self-check --pretty`
+  `python -m runner.tools.bootstrap_node --runner-id runner-win-02 --runner-profile normal --expected-bot XAU-60 --slots 10 --backend-url https://<linux-backend> --templates-root C:\hatang\engineer\templates\exness --register --self-check --pretty`
   Prefer `BACKEND_API_KEY` and `REDIS_URL`/`BOT_COMMAND_QUEUE_REDIS_URL` from local env or `.env`; if a Redis URL is printed or written to the artifact, credentials are redacted.
 - Snapshot without touching terminals:
   `python -m runner.tools.mt5_runtime_health --all-slots --out .\runner\logs\mt5_runtime_health_report_no_probe.json`
@@ -49,6 +50,10 @@ MT5 runtime stabilization gates:
   `python -m runner.tools.runner_metrics_report --pretty`
 - Single-slot attach probe, interactive Session 2 only:
   `python -m runner.tools.mt5_runtime_health --slot-id slot-03 --probe --timeout-sec 15 --single-call-timeout-ms 5000`
+- Single-slot runtime certification harness, interactive Session 2 recommended:
+  `powershell -ExecutionPolicy Bypass -File .\runner\tools\certify_runtime_slot.ps1 -SlotId slot_01`
+- Optional second bounded mode after user approval:
+  `powershell -ExecutionPolicy Bypass -File .\runner\tools\certify_runtime_slot.ps1 -SlotId slot_01 -IncludeSlotConfigMode`
 - If the operator shell is Session 0, launch exactly one Session 2 probe:
   `python -m runner.tools.launch_runtime_health_probe_session --slot-id slot-03 --timeout-sec 15 --single-call-timeout-ms 5000 --use-schtasks-fallback`
 - Repeated attach stress, interactive Session 2 only and only after one probe passes:

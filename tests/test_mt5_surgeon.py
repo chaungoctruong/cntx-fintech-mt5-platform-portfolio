@@ -14,6 +14,7 @@ from runner.app.worker.mt5_surgeon import (
     reset_verification_startup_profile,
     sanitize_slot_for_warm_prewarm,
     sanitize_slot_for_verification,
+    set_experts_enabled_for_runtime,
     write_config_ini,
 )
 from tests.test_support import runner_test_env
@@ -57,6 +58,7 @@ class MT5SurgeonTests(unittest.TestCase):
             (slot_dir / "MQL5" / "Indicators" / "Examples").mkdir(parents=True, exist_ok=True)
             (slot_dir / "MQL5" / "Scripts" / "Examples").mkdir(parents=True, exist_ok=True)
             (slot_dir / "MQL5" / "Services" / "Noise").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "MQL5" / "Include" / "Expert").mkdir(parents=True, exist_ok=True)
             (slot_dir / "Config").mkdir(parents=True, exist_ok=True)
             (slot_dir / "bases" / "Default" / "trades" / "0").mkdir(parents=True, exist_ok=True)
             (slot_dir / "Tester" / "Agent-01").mkdir(parents=True, exist_ok=True)
@@ -76,6 +78,7 @@ class MT5SurgeonTests(unittest.TestCase):
             (slot_dir / "Config" / "hotkeys.ini").write_text("drop", encoding="utf-8")
             (slot_dir / "Config" / "servers.dat").write_text("keep", encoding="utf-8")
             (slot_dir / "Config" / "terminal.lic").write_text("keep", encoding="utf-8")
+            (slot_dir / "MQL5" / "Include" / "Expert" / "ExpertBase.mqh").write_text("drop", encoding="utf-8")
             (slot_dir / "bases" / "Default" / "trades" / "0" / "cache.dat").write_text("drop", encoding="utf-8")
             (slot_dir / "Tester" / "Agent-01" / "agent.log").write_text("drop", encoding="utf-8")
             (slot_dir / "Config" / "terminal.ini").write_text(
@@ -239,7 +242,7 @@ class MT5SurgeonTests(unittest.TestCase):
             self.assertIn("Campaign=", common_ini)
             self.assertIn("Source=", common_ini)
 
-    def test_prepare_files_keeps_template_mql5_defaults_for_warm_slots(self) -> None:
+    def test_prepare_files_strips_template_mql5_defaults_for_warm_slots(self) -> None:
         with runner_test_env(extra_env={"MT5_WARM_MINIMAL_UI_ENABLED": "1"}) as (_env, root):
             templates_root = root / "templates"
             slot_dir = root / "instances" / "slot_10"
@@ -298,6 +301,38 @@ class MT5SurgeonTests(unittest.TestCase):
             self.assertIn("AllowLiveTrading=1", terminal_ini)
             self.assertIn("ExpertsEnable=1", config_ini)
             self.assertIn("AllowLiveTrading=1", config_ini)
+
+    def test_prepare_files_seeds_active_common_login_profile(self) -> None:
+        with runner_test_env() as (_env, root):
+            templates_root = root / "templates"
+            slot_dir = root / "instances" / "slot_12"
+            (templates_root / "config").mkdir(parents=True, exist_ok=True)
+            (templates_root / "terminal64.exe").write_text("template-binary", encoding="utf-8")
+            (templates_root / "config" / "servers.dat").write_text("server-cache", encoding="utf-8")
+            (templates_root / "config" / "common.ini").write_text(
+                "[Common]\r\nLogin=0\r\nServer=DBGMarkets-Live\r\nAutoConnect=0\r\n",
+                encoding="utf-16le",
+            )
+            (templates_root / "config" / "terminal.ini").write_text("[Common]\r\n", encoding="utf-16le")
+
+            prepare_files(
+                slot_dir=slot_dir,
+                login=100001,
+                password="unit-demo-password",
+                server="DBGMarkets-Live",
+                templates_root=templates_root,
+                warm_mode=False,
+            )
+
+            common_ini = (slot_dir / "config" / "common.ini").read_text(encoding="utf-16le")
+            config_ini = (slot_dir / "config" / "config.ini").read_text(encoding="utf-16le")
+
+            self.assertIn("Login=100001", common_ini)
+            self.assertIn("Password=unit-demo-password", common_ini)
+            self.assertIn("Server=DBGMarkets-Live", common_ini)
+            self.assertIn("AutoConnect=1", common_ini)
+            self.assertIn("Login=100001", config_ini)
+            self.assertIn("Server=DBGMarkets-Live", config_ini)
 
     def test_cleanup_stale_mt5_ipc_artifacts_removes_only_ephemeral_files(self) -> None:
         with runner_test_env() as (_env, root):
@@ -485,6 +520,31 @@ class MT5SurgeonTests(unittest.TestCase):
             self.assertIn("AllowLiveTrading=1", active_text)
             self.assertIn("Enabled=1", active_text)
 
+    def test_set_experts_enabled_for_runtime_reverses_soft_detach_flags(self) -> None:
+        with runner_test_env() as (_env, root):
+            slot_dir = root / "instances" / "slot_10"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True, exist_ok=True)
+            terminal = slot_dir / "terminal64.exe"
+            terminal.write_text("", encoding="utf-8")
+            (config_dir / "terminal.ini").write_text(
+                "[Experts]\r\nEnabled=0\r\nAllowLiveTrading=0\r\nExpertsEnable=0\r\nAllowDllImport=0\r\n",
+                encoding="utf-16le",
+            )
+            (config_dir / "config.ini").write_text(
+                "[Experts]\r\nEnabled=0\r\nAllowLiveTrading=0\r\nExpertsEnable=0\r\nAllowDllImport=0\r\n",
+                encoding="utf-16le",
+            )
+
+            set_experts_enabled_for_runtime(str(terminal))
+
+            terminal_text = (config_dir / "terminal.ini").read_text(encoding="utf-16le")
+            config_text = (config_dir / "config.ini").read_text(encoding="utf-16le")
+            for text in (terminal_text, config_text):
+                self.assertIn("Enabled=1", text)
+                self.assertIn("AllowLiveTrading=1", text)
+                self.assertIn("ExpertsEnable=1", text)
+
     def test_prepare_files_applies_active_startup_profile_without_metaquotes_bootstrap(self) -> None:
         with runner_test_env() as (_env, root):
             templates_root = root / "templates"
@@ -604,6 +664,39 @@ class MT5SurgeonTests(unittest.TestCase):
             warm_text = Path(warm_cfg).read_text(encoding="utf-16le")
             self.assertIn("Login=0", warm_text)
             self.assertIn("AutoConnect=0", warm_text)
+            self.assertNotIn("Login=415572012", warm_text)
+
+    def test_write_config_ini_can_seed_explicit_warm_login_without_enabling_experts(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "PARKING_ENABLED": "false",
+                "PARKING_LOGIN": "415572012",
+                "PARKING_PASSWORD": "parking-secret",
+                "PARKING_SERVER": "Exness-MT5Trial14",
+            }
+        ) as (_env, root):
+            warm_slot = root / "instances" / "slot_16"
+            warm_slot.mkdir(parents=True, exist_ok=True)
+            warm_terminal = str((warm_slot / "terminal64.exe").resolve())
+            (warm_slot / "terminal64.exe").write_text("", encoding="utf-8")
+
+            warm_cfg = write_config_ini(
+                terminal_path=warm_terminal,
+                login=463298561,
+                password="slot-secret",
+                server="Exness-MT5Trial17",
+                warm_mode=True,
+                warm_server="Exness-MT5Trial17",
+                warm_parking_mode=False,
+            )
+
+            warm_text = Path(warm_cfg).read_text(encoding="utf-16le")
+            self.assertIn("Login=463298561", warm_text)
+            self.assertIn("Password=slot-secret", warm_text)
+            self.assertIn("Server=Exness-MT5Trial17", warm_text)
+            self.assertIn("AutoConnect=1", warm_text)
+            self.assertIn("ExpertsEnable=0", warm_text)
+            self.assertIn("AllowLiveTrading=0", warm_text)
             self.assertNotIn("Login=415572012", warm_text)
 
 

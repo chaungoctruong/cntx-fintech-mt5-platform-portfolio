@@ -1,6 +1,6 @@
-# Spider Windows Architecture File Map
+# CNTx labs Windows Runner Architecture File Map
 
-Tai lieu nay la ban nho nhanh theo file/path thuc te trong `C:\hethongspider\spider-windows`.
+Tai lieu nay la ban nho nhanh theo file/path thuc te trong `C:\hatang`.
 Muc tieu la nho dung kien truc va tim dung file khi debug, patch, handoff.
 
 ## 1. Blueprint / Source Of Truth

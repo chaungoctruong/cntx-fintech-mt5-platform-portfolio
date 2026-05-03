@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 try:
@@ -21,6 +22,7 @@ from runner.app.interactive_verification_handoff import (
 )
 from runner.app.runner_live_status import policy_target_session_id
 from runner.app.shared.config import RunnerEnv
+from runner.alerts.telegram import TelegramErrorNotifier
 from runner.control_plane.client import LinuxBackendClient, hydrate_start_command, resolve_runner_command
 from runner.control_plane.idempotency import FileBackedIdempotencyStore
 from runner.control_plane.verification import AccountVerifier
@@ -52,11 +54,13 @@ class BackendIntegratedEventPublisher:
         *,
         stream_publisher=None,
         event_store: FileBackedIdempotencyStore | None = None,
+        alert_notifier: TelegramErrorNotifier | None = None,
     ) -> None:
         self._env = env
         self._backend_client = backend_client
         self._stream_publisher = stream_publisher
         self._event_store = event_store or FileBackedIdempotencyStore(env.storage_dir / "control_plane", "events")
+        self._alert_notifier = alert_notifier or TelegramErrorNotifier(env)
         self._retry_interval_sec = max(1.0, float(getattr(env, "runner_event_retry_sec", 5.0) or 5.0))
         self._stop = threading.Event()
         self._retry_wake = threading.Event()
@@ -120,7 +124,10 @@ class BackendIntegratedEventPublisher:
                 backend_published = True
             except Exception as exc:
                 last_error = str(exc)
+                self._alert_notifier.notify_backend_delivery_failure(event, exc)
                 log.warning("backend event post failed event_id=%s type=%s err=%s", event.event_id, event.event_type, exc)
+
+        self._alert_notifier.notify_event(event)
 
         attempts = int(record.get("attempts") or 0) + 1
         published = backend_published if self._backend_client.enabled else bool(stream_published)
@@ -325,8 +332,33 @@ class RunnerControlPlaneService:
     def _verification_job_id(self, raw: dict[str, Any]) -> str:
         return str(raw.get("job_id") or raw.get("verification_id") or "").strip()
 
+    def _template_verification_enabled(self) -> bool:
+        return bool(getattr(self._env, "verification_use_template", False))
+
+    def _template_verification_slot_id(self) -> str:
+        return str(getattr(self._env, "verification_template_slot_id", "template") or "template").strip()
+
     def _verification_slot_id(self, raw: dict[str, Any]) -> str:
-        return slot_contract_id(raw.get("slot_id") or "")
+        if self._template_verification_enabled():
+            return self._template_verification_slot_id()
+        slot_id = slot_contract_id(raw.get("slot_id") or "")
+        if slot_id:
+            return slot_id
+        return ""
+
+    def _verification_callback_slot_id(self, raw: dict[str, Any], result: dict[str, Any], *, fallback_slot_id: str) -> str:
+        if self._template_verification_enabled() and str(fallback_slot_id or "").strip() == self._template_verification_slot_id():
+            nested = raw.get("payload")
+            if isinstance(nested, dict):
+                for key in ("slot_id", "assigned_slot_id", "runtime_slot_id"):
+                    candidate = slot_contract_id(nested.get(key) or "")
+                    if candidate and candidate != self._template_verification_slot_id():
+                        return candidate
+            for key in ("runtime_slot_id", "assigned_slot_id"):
+                candidate = slot_contract_id(raw.get(key) or "")
+                if candidate and candidate != self._template_verification_slot_id():
+                    return candidate
+        return slot_contract_id(result.get("slot_id") or fallback_slot_id)
 
     @staticmethod
     def _strip_queue_meta(raw: dict[str, Any]) -> dict[str, Any]:
@@ -622,7 +654,7 @@ class RunnerControlPlaneService:
 
     def _recover_orphaned_verifications_once(self) -> int:
         slot_manager = getattr(self._manager, "slot_manager", None)
-        if slot_manager is None:
+        if slot_manager is None or self._template_verification_enabled():
             return 0
         now = time.time()
         timeout_sec = float(self._env.verification_execution_timeout_sec)
@@ -716,6 +748,8 @@ class RunnerControlPlaneService:
         return recovered
 
     def _slot_can_dispatch_verification(self, slot_id: str, *, account_id: str = "") -> tuple[bool, str]:
+        if self._template_verification_enabled() and slot_id == self._template_verification_slot_id():
+            return True, "template_verification"
         slot_manager = getattr(self._manager, "slot_manager", None)
         if slot_manager is None:
             return True, "slot_manager_unavailable"
@@ -803,6 +837,8 @@ class RunnerControlPlaneService:
         trace_id = str(payload.get("trace_id") or "").strip()
         response = {
             "job_id": int(job_id) if job_id.isdigit() else job_id,
+            "account_id": int(account_id) if account_id.isdigit() else account_id,
+            "trace_id": trace_id,
             "ok": False,
             "error_text": str(reason or "verification_dispatch_rejected"),
             "runner_id": self._env.node_id,
@@ -930,12 +966,17 @@ class RunnerControlPlaneService:
         phase = str(payload.get("phase") or "").strip().lower()
         mt5_last_error = str(payload.get("mt5_last_error") or "").strip().lower()
         reason = str(error_text or payload.get("reason") or "").strip().lower()
+        terminal_log_line = str(payload.get("terminal_log_line") or "").strip().lower()
+        if "missing_mt5_credentials" in reason or "missing_mt5_credentials" in phase:
+            return True
         login_failed = phase == "mt5_login_failed" or "login_returned_false" in reason
         user_input_failed = any(
-            token in " ".join([reason, mt5_last_error])
+            token in " ".join([reason, mt5_last_error, terminal_log_line])
             for token in (
                 "authorization failed",
+                "authorization_failed",
                 "invalid account",
+                "unknown account",
                 "account_not_found",
                 "account not found",
                 "invalid server",
@@ -943,12 +984,16 @@ class RunnerControlPlaneService:
                 "bad credentials",
             )
         )
-        auth_failed = "-6" in mt5_last_error or user_input_failed
+        auth_failed = "-6" in mt5_last_error or user_input_failed or (
+            "authorization on" in terminal_log_line and "failed" in terminal_log_line
+        )
         return bool(login_failed and auth_failed)
 
     def _verification_failure_category(self, *, ok: bool, error_text: str, payload: dict[str, Any]) -> str:
         if ok:
             return ""
+        if bool(payload.get("failure_inferred_from_silence")):
+            return SlotFailureCategory.MT5.value
         if self._verification_is_credential_failure(error_text, payload):
             return SlotFailureCategory.CREDENTIAL.value
         lowered = " ".join(
@@ -958,13 +1003,21 @@ class RunnerControlPlaneService:
                 str(payload.get("mt5_last_error") or ""),
             ]
         ).lower()
-        if "verification_subprocess_timeout" in lowered or "interactive_verification_worker_timeout" in lowered:
+        if (
+            "verification_subprocess_timeout" in lowered
+            or "interactive_verification_worker_timeout" in lowered
+            or "template_verification_worker_timeout" in lowered
+        ):
             return SlotFailureCategory.MT5.value
         if "verification_hard_timeout" in lowered or "interactive_verification_timeout" in lowered:
             return SlotFailureCategory.MT5.value
         if "terminal_log_verification_timeout" in lowered:
             return SlotFailureCategory.MT5.value
         if "terminal_initialize_failed" in lowered or "ipc" in lowered or "broker_connection_timeout" in lowered:
+            return SlotFailureCategory.MT5.value
+        if "account_info_none" in lowered or "account_info_failed" in lowered:
+            return SlotFailureCategory.MT5.value
+        if "verify_login_mismatch" in lowered or "verify_server_mismatch" in lowered:
             return SlotFailureCategory.MT5.value
         if "login_" in lowered and "authorization failed" not in lowered:
             return SlotFailureCategory.MT5.value
@@ -980,10 +1033,14 @@ class RunnerControlPlaneService:
         lowered = " ".join([str(error_text or ""), str(payload.get("phase") or ""), str(payload.get("reason") or "")]).lower()
         if "verification_subprocess_timeout" in lowered:
             return "verification_subprocess_timeout"
+        if "verification_terminal_silent" in lowered:
+            return "verification_terminal_silent"
         if "verification_hard_timeout" in lowered:
             return "verification_hard_timeout"
         if "interactive_verification_worker_timeout" in lowered:
             return "interactive_verification_worker_timeout"
+        if "template_verification_worker_timeout" in lowered:
+            return "template_verification_worker_timeout"
         if "interactive_verification_timeout" in lowered:
             return "interactive_verification_timeout"
         if "terminal_log_verification_timeout" in lowered:
@@ -1063,13 +1120,26 @@ class RunnerControlPlaneService:
             for token in (
                 "verification_subprocess_timeout",
                 "verification_hard_timeout",
+                "verification_terminal_silent",
+                "terminal_log_verification_timeout",
                 "interactive_verification_timeout",
                 "interactive_verification_worker_timeout",
+                "template_verification_worker_timeout",
                 "terminal_initialize_failed",
+                "mt5_ipc_initialize_failed",
+                "mt5_ipc_timeout",
                 "verification_mt5_init_lock_timeout",
                 "warm_attach_failed",
                 "warm_attach_direct_credentials_failed",
                 "ipc",
+                "login_timeout",
+                "mt5_login_returned_false",
+                "account_info_none",
+                "mt5_account_info_none",
+                "account_info_failed",
+                "verify_login_mismatch",
+                "mt5_wrong_account",
+                "verify_server_mismatch",
                 "broker_connection_timeout",
             )
         ):
@@ -1094,12 +1164,16 @@ class RunnerControlPlaneService:
             return False
         if str(category or "") == SlotFailureCategory.CREDENTIAL.value:
             return False
+        if bool(payload.get("failure_inferred_from_silence")):
+            return True
         lowered = " ".join([str(error_text or ""), str(payload.get("phase") or ""), str(payload.get("reason") or "")]).lower()
         return any(
             token in lowered
             for token in (
                 "verification_subprocess_timeout",
                 "verification_hard_timeout",
+                "verification_terminal_silent",
+                "terminal_log_verification_timeout",
                 "interactive_verification_timeout",
                 "interactive_verification_worker_timeout",
                 "terminal_initialize_failed",
@@ -1563,7 +1637,8 @@ class RunnerControlPlaneService:
 
         slot_manager = getattr(self._manager, "slot_manager", None)
         terminal_path = ""
-        if slot_manager is not None:
+        template_verification = self._template_verification_enabled() and slot_id == self._template_verification_slot_id()
+        if slot_manager is not None and not template_verification:
             self._emit_verification_log(
                 message="verification_slot_lock_acquire",
                 job_id=job_id,
@@ -1592,6 +1667,18 @@ class RunnerControlPlaneService:
                 trace_id=trace_id,
                 attempt=verification_attempt,
                 status="slot_locked",
+            )
+        elif template_verification:
+            terminal_path = str((Path(self._env.templates_root).resolve() / "terminal64.exe").resolve())
+            self._verification_status(job_id, status="template_ready", terminal_path=terminal_path)
+            self._emit_verification_log(
+                message="verification_template_ready",
+                job_id=job_id,
+                account_id=account_id,
+                slot_id=slot_id,
+                trace_id=trace_id,
+                attempt=verification_attempt,
+                status="template_ready",
             )
 
         try:
@@ -1640,6 +1727,7 @@ class RunnerControlPlaneService:
             verification_bundle = {
                 **bundle,
                 **raw,
+                "slot_id": slot_id,
                 "verification_deadline_at": self._verification_deadline_at(job_id),
                 "verification_hard_cap_sec": self._verification_hard_cap_sec(),
                 "verification_subprocess_timeout_sec": min(
@@ -1686,12 +1774,20 @@ class RunnerControlPlaneService:
             }
             payload_blob.setdefault("source", "windows-runner")
             payload_blob.setdefault("verified_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            callback_slot_id = self._verification_callback_slot_id(raw, result, fallback_slot_id=slot_id)
+            if template_verification:
+                payload_blob.setdefault("verification_slot_id", self._template_verification_slot_id())
+                if callback_slot_id and callback_slot_id != self._template_verification_slot_id():
+                    payload_blob.setdefault("template_slot_id", self._template_verification_slot_id())
+                    payload_blob.setdefault("runtime_slot_id", callback_slot_id)
             response = {
                 "job_id": int(job_id) if job_id.isdigit() else job_id,
+                "account_id": int(account_id) if account_id.isdigit() else account_id,
+                "trace_id": trace_id,
                 "ok": ok,
                 "error_text": None if ok else error_text,
                 "runner_id": str(result.get("runner_id") or self._env.node_id),
-                "slot_id": slot_contract_id(result.get("slot_id") or slot_id),
+                "slot_id": callback_slot_id,
                 "payload": payload_blob,
                 "completed": False,
             }
@@ -1756,7 +1852,7 @@ class RunnerControlPlaneService:
                 error_text=error_text,
                 payload_blob=payload_blob,
                 category=category,
-                slot_manager=slot_manager,
+                slot_manager=None if template_verification else slot_manager,
             )
             return response
         except Exception as exc:
@@ -1771,6 +1867,8 @@ class RunnerControlPlaneService:
             }
             response = {
                 "job_id": int(job_id) if job_id.isdigit() else job_id,
+                "account_id": int(account_id) if account_id.isdigit() else account_id,
+                "trace_id": trace_id,
                 "ok": False,
                 "error_text": reason,
                 "runner_id": self._env.node_id,
@@ -1839,7 +1937,7 @@ class RunnerControlPlaneService:
                 error_text=reason,
                 payload_blob=payload_blob,
                 category=category,
-                slot_manager=slot_manager,
+                slot_manager=None if template_verification else slot_manager,
             )
             return response
 

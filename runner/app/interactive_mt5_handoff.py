@@ -83,7 +83,7 @@ def write_launch_request(
     payload.update(
         {
             "slot_id": slot_key,
-            "request_type": str(request_type or "ensure_warm_slots"),
+            "request_type": request_type_value,
             "profile_id": str(profile_id or payload.get("profile_id") or ""),
             "command_id": str(command_id or payload.get("command_id") or ""),
             "trace_id": str(trace_id or payload.get("trace_id") or ""),
@@ -186,6 +186,12 @@ def write_launch_response(
         "worker_status": str(worker_status or "").strip(),
         "active_job_path": str(active_job_path or "").strip(),
     }
+    if worker_pid is not None:
+        payload["worker_pid"] = int(worker_pid)
+    if active_job_path:
+        payload["active_job_path"] = str(active_job_path)
+    if runtime_state:
+        payload["runtime_state"] = str(runtime_state)
     if request:
         payload["request"] = dict(request)
         for key in ("profile_id", "command_id", "trace_id", "reason", "source"):

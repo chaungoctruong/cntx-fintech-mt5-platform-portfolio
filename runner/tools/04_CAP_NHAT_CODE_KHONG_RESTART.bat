@@ -4,7 +4,7 @@ chcp 65001 >nul
 
 for %%I in ("%~dp0..") do set "REPO_ROOT=%%~fI"
 
-set "GIT=%SPIDER_GIT%"
+set "GIT=%CNTX_GIT%"
 if not defined GIT set "GIT=C:\Program Files\Git\cmd\git.exe"
 if not exist "%GIT%" set "GIT=git"
 

@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -27,6 +28,7 @@ try:
     from worker.mt5_surgeon import kill_existing_terminal, prepare_files, sanitize_slot_for_warm_prewarm
 except Exception:
     from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
+    from runner.app.shared.mt5_credential_state import detect_dirty_mt5_credential_state
     from runner.app.runner_live_status import (
         _current_process_session_id,
         _pid_session_id,
@@ -72,6 +74,14 @@ _NETTING_ACCOUNT_TITLE_MARKERS = (
     " - nesting",
     "nesting -",
 )
+
+
+@dataclass(frozen=True)
+class WarmSlotCredentials:
+    login: int
+    password: str
+    server: str
+    source_path: str
 
 
 def _default_slots_root(env: RunnerEnv) -> Path:
@@ -353,19 +363,75 @@ def _close_blocking_ui_for_pid_until_clear(
 
 def _launch_terminal(slot_dir: Path) -> None:
     terminal = slot_dir / "terminal64.exe"
+    credential_state = detect_dirty_mt5_credential_state(slot_dir / "config" / "config.ini")
+    if credential_state.is_dirty:
+        raise RuntimeError(f"mt5_dirty_credential_state:{credential_state.status}:{credential_state.reason}")
     cmd = [
         str(terminal),
         f"/skipupdate:{_slot_skipupdate_token(slot_dir)}",
         "/portable",
-        r"/config:config\config.ini",
         "/nobanner",
     ]
+    if use_start_config:
+        cmd.insert(2, r"/config:config\config.ini")
     subprocess.Popen(
         cmd,
         cwd=str(slot_dir),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        startupinfo=_minimized_startupinfo(),
     )
+
+
+def _read_ini_text(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    for encoding in ("utf-16le", "utf-8-sig", "utf-8"):
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if "[Common]" in text or re.search(r"(?im)^\s*(Login|Password|Server)\s*=", text):
+            return text
+    return ""
+
+
+def _ini_value(text: str, key: str) -> str:
+    match = re.search(rf"(?im)^\s*{re.escape(key)}\s*=\s*(.*?)\s*$", text)
+    return str(match.group(1)).strip() if match else ""
+
+
+def _existing_warm_credentials(slot_dir: Path) -> WarmSlotCredentials | None:
+    for config_dir_name in ("config", "Config"):
+        config_path = slot_dir / config_dir_name / "config.ini"
+        text = _read_ini_text(config_path)
+        if not text:
+            continue
+        try:
+            login = int(_ini_value(text, "Login") or 0)
+        except ValueError:
+            login = 0
+        password = _ini_value(text, "Password")
+        server = _ini_value(text, "Server")
+        if login > 0 and password and server:
+            return WarmSlotCredentials(
+                login=login,
+                password=password,
+                server=server,
+                source_path=str(config_path),
+            )
+    return None
+
+
+def _allow_legacy_slot_warm_credentials(env: RunnerEnv | None) -> bool:
+    raw = str(
+        getattr(env, "allow_preserve_slot_warm_credentials", "")
+        or os.getenv("RUNNER_ALLOW_PRESERVE_SLOT_WARM_CREDENTIALS", "")
+        or ""
+    ).strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 _TEMPLATE_RUNTIME_SENTINELS = (
@@ -418,6 +484,27 @@ def _prepare_and_launch_slot(
     if not terminal.is_file():
         result.error = "missing_terminal"
         return result
+
+    allow_preserved_credentials = _allow_legacy_slot_warm_credentials(env)
+    preserved_credentials = _existing_warm_credentials(slot_dir) if not parking_allowed else None
+    if preserved_credentials is not None and not allow_preserved_credentials:
+        result.error = "preserved_slot_credentials_disabled"
+        result.parking_state = "blocked_preserved_slot_credentials"
+        return result
+    if preserved_credentials is not None:
+        result.parking_state = "preserved_slot_login"
+        result.parking_login = str(preserved_credentials.login)
+        result.parking_server = preserved_credentials.server
+    path_only_idle_warm = env is not None and not parking_allowed and preserved_credentials is None
+    if path_only_idle_warm:
+        # Product warm slots are manually bootstrapped idle terminals. Recovery
+        # must not inject parking credentials or rewrite account state; START_BOT
+        # will later log in with backend-hydrated runtime credentials.
+        if not _slot_has_core_runtime(slot_dir, None):
+            result.error = "idle_warm_core_runtime_missing"
+            result.parking_state = "blocked_missing_core_runtime"
+            return result
+        result.parking_state = "path_only_idle_warm"
 
     for attempt in range(1, max_attempts + 1):
         result.attempt_count = attempt
@@ -529,6 +616,7 @@ def _prepare_and_launch_slot(
                     break
                 result.error = "terminal_exited_before_stable_window"
             else:
+                clear_slot_mql5_runtime_surface(slot_dir)
                 result.stable_running = True
                 result.running = True
                 result.stable_pid = pid

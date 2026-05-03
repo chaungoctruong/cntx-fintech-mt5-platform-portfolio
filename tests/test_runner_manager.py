@@ -32,9 +32,46 @@ class FakeRuntimeLauncher:
         self._process_manager = process_manager
         self._next_pid = 8000
         self._handoff_pending = handoff_pending
+        self._active_jobs: dict[str, dict] = {}
+
+    def _remember_active_job(self, record, *, runtime_state: str, worker_pid: int | None = None, adapter_pid: int | None = None) -> dict:
+        payload = dict(self._active_jobs.get(record.account_id) or {})
+        payload.update(
+            {
+                "profile_id": record.account_id,
+                "account_id": record.account_id,
+                "deployment_id": record.deployment_id,
+                "slot_id": record.slot_id,
+                "terminal_path": record.terminal_path,
+                "runtime_state": runtime_state,
+            }
+        )
+        if worker_pid:
+            payload["pid"] = worker_pid
+            payload["worker_pid"] = worker_pid
+        else:
+            payload.pop("pid", None)
+            payload.pop("worker_pid", None)
+        if adapter_pid:
+            payload["adapter_pid"] = adapter_pid
+        else:
+            payload.pop("adapter_pid", None)
+        self._active_jobs[record.account_id] = payload
+        return dict(payload)
+
+    def load_active_job(self, profile_id: str) -> dict:
+        return dict(self._active_jobs.get(str(profile_id), {}))
+
+    def save_active_job(self, profile_id: str, payload: dict):
+        self._active_jobs[str(profile_id)] = dict(payload)
+        return record_metadata_path(str(profile_id))
+
+    def interactive_handoff_decision(self) -> tuple[bool, int | None]:
+        return bool(self._handoff_pending), 2 if self._handoff_pending else None
 
     def launch_start(self, command, record):
         if self._handoff_pending:
+            self._remember_active_job(record, runtime_state="interactive_mt5_pending")
             return RuntimeLaunchResult(
                 slot_id=record.slot_id,
                 worker_pid=None,
@@ -47,6 +84,7 @@ class FakeRuntimeLauncher:
         self._next_pid += 1
         pid = self._next_pid
         self._process_manager.live_pids.add(pid)
+        self._remember_active_job(record, runtime_state="running", worker_pid=pid)
         return RuntimeLaunchResult(
             slot_id=record.slot_id,
             worker_pid=pid,
@@ -59,6 +97,7 @@ class FakeRuntimeLauncher:
         pid = self._next_pid
         self._process_manager.live_pids.add(pid)
         self._process_manager.live_pids.add(pid + 1000)
+        self._remember_active_job(record, runtime_state="running", worker_pid=pid, adapter_pid=pid + 1000)
         return RuntimeLaunchResult(
             slot_id=record.slot_id,
             worker_pid=pid,
@@ -71,10 +110,67 @@ class FakeRuntimeLauncher:
     def stop(self, record, *, keep_sticky: bool = True) -> bool:
         if record.worker_pid:
             self._process_manager.live_pids.discard(record.worker_pid)
+        self._active_jobs.pop(record.account_id, None)
         return True
 
     def cleanup_slot(self, record, *, clear_runtime_snapshot: bool = False) -> None:
         return
+
+    def queue_interactive_handoff(
+        self,
+        record,
+        *,
+        profile_id: str,
+        payload: dict,
+        request_type: str,
+        command_id: str = "",
+        trace_id: str = "",
+        reason: str = "",
+        source: str = "",
+        target_session_id: int | None,
+    ) -> RuntimeLaunchResult:
+        pending = dict(payload)
+        pending["runtime_state"] = "interactive_mt5_pending"
+        pending["attach_existing_terminal"] = True
+        pending["already_initialized"] = True
+        self._active_jobs[str(profile_id)] = pending
+        return RuntimeLaunchResult(
+            slot_id=record.slot_id,
+            worker_pid=None,
+            terminal_path=record.terminal_path,
+            active_job_path=record_metadata_path(record.slot_id),
+            handoff_pending=True,
+            attach_existing_terminal=True,
+            target_session_id=target_session_id,
+        )
+
+    def restart_from_active_job(
+        self,
+        record,
+        *,
+        attached_terminal: bool,
+        payload_updates: dict | None = None,
+    ) -> RuntimeLaunchResult:
+        payload = dict(self._active_jobs.get(record.account_id) or {})
+        if not payload:
+            raise RuntimeError("interactive_handoff_missing_active_job")
+        if payload_updates:
+            payload.update(dict(payload_updates))
+        self._next_pid += 1
+        pid = self._next_pid
+        self._process_manager.live_pids.add(pid)
+        payload["pid"] = pid
+        payload["worker_pid"] = pid
+        payload["runtime_state"] = "running"
+        payload["attach_existing_terminal"] = bool(attached_terminal)
+        self._active_jobs[record.account_id] = payload
+        return RuntimeLaunchResult(
+            slot_id=record.slot_id,
+            worker_pid=pid,
+            terminal_path=record.terminal_path,
+            active_job_path=record_metadata_path(record.slot_id),
+            attach_existing_terminal=bool(attached_terminal),
+        )
 
 
 class FakeMT5LivenessWatchdog:
@@ -88,6 +184,59 @@ class FakeMT5LivenessWatchdog:
         if len(self._reports) > 1:
             return self._reports.pop(0)
         return self._reports[0]
+
+
+def healthy_mt5_liveness_report(record=None) -> MT5LivenessReport:
+    return MT5LivenessReport(
+        state=MT5LivenessState.HEALTHY,
+        reason="mt5_terminal_healthy",
+        reasons=(),
+        slot_id="slot-01",
+        storage_slot_id=getattr(record, "slot_id", "slot_01"),
+        account_id=getattr(record, "account_id", ""),
+        deployment_id=getattr(record, "deployment_id", ""),
+        observed_account_id=getattr(record, "account_id", ""),
+        observed_deployment_id=getattr(record, "deployment_id", ""),
+        runtime_state="running",
+        worker_pid=getattr(record, "worker_pid", 0),
+        adapter_pid=0,
+        terminal_path=getattr(record, "terminal_path", ""),
+        worker_alive=True,
+        adapter_alive=False,
+        terminal_running=True,
+        active_job_present=True,
+        snapshot_present=True,
+    )
+
+
+def non_recycling_mt5_liveness_report(record=None) -> MT5LivenessReport:
+    return MT5LivenessReport(
+        state=MT5LivenessState.DEGRADED,
+        reason="mt5_liveness_test_deferred",
+        reasons=("mt5_liveness_test_deferred",),
+        slot_id="slot-01",
+        storage_slot_id=getattr(record, "slot_id", "slot_01"),
+        account_id=getattr(record, "account_id", ""),
+        deployment_id=getattr(record, "deployment_id", ""),
+        observed_account_id=getattr(record, "account_id", ""),
+        observed_deployment_id=getattr(record, "deployment_id", ""),
+        runtime_state=str(getattr(record, "state", "")),
+        worker_pid=getattr(record, "worker_pid", 0),
+        adapter_pid=0,
+        terminal_path=getattr(record, "terminal_path", ""),
+        worker_alive=True,
+        adapter_alive=False,
+        terminal_running=True,
+        active_job_present=True,
+        snapshot_present=True,
+    )
+
+
+class PassiveMT5LivenessWatchdog:
+    def inspect_record(self, record):
+        if record.state == SlotState.ACTIVE:
+            return healthy_mt5_liveness_report(record)
+        return non_recycling_mt5_liveness_report(record)
 
 
 class FakeMT5RecoveryCoordinator:
@@ -315,6 +464,7 @@ class RunnerManagerTests(unittest.TestCase):
                 state_store=state_store,
                 runner_profile="normal",
             )
+            manager.slot_manager._mt5_liveness = PassiveMT5LivenessWatchdog()
 
             manager.start()
             try:
@@ -398,7 +548,13 @@ class RunnerManagerTests(unittest.TestCase):
                     lambda: any(
                         event.event_type == EventType.RUNTIME_LOG and event.status == "mt5_recovered"
                         for event in publisher.events
-                    ),
+                    )
+                    and sum(
+                        1
+                        for event in publisher.events
+                        if event.event_type == EventType.RUNTIME_LOG and event.status == "mt5_recovered"
+                    )
+                    > recovered_events_before_response,
                     timeout_sec=8.0,
                 )
             finally:

@@ -130,7 +130,7 @@ def main() -> int:
     ensure_required_env()
     env = RunnerEnv()
 
-    parser = argparse.ArgumentParser(description="Recycle hethongspider slot terminals safely.")
+    parser = argparse.ArgumentParser(description="Recycle CNTx labs slot terminals safely.")
     parser.add_argument("--slots", type=int, default=int(env.max_slots), help="Number of slots to recycle.")
     parser.add_argument("--slot-ids", default="", help="Comma-separated explicit slot ids, e.g. slot_01,slot_03,5")
     parser.add_argument("--shard-name", default="", help="Optional shard name for product multi-session partitioning.")

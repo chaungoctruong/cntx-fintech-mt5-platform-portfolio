@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import contextlib
 import ast
@@ -17,8 +17,9 @@ from typing import Any
 
 from dotenv import dotenv_values
 
-from . import SPIDER_ROOT, ensure_spider_root_on_path
+from . import CNTX_ROOT, ensure_cntx_root_on_path
 from ._deps import mt5
+from .active_job_owner import can_update_active_job_from_worker, preserve_launcher_pid_on_foreign_update
 from .context import StrategyContext, _StreamToLogger
 from .events import _make_error_event, _push_event
 
@@ -196,7 +197,7 @@ def _resolve_strategy_symbol(job: dict[str, Any], package_root: Path) -> tuple[s
 
 
 def _active_job_path(profile_id: str) -> Path:
-    return Path(SPIDER_ROOT) / "runner" / "app" / "storage" / "active_jobs" / f"{profile_id}.json"
+    return Path(CNTX_ROOT) / "runner" / "app" / "storage" / "active_jobs" / f"{profile_id}.json"
 
 
 def _mark_active_job_running(job: dict[str, Any], log: logging.Logger) -> None:
@@ -214,16 +215,16 @@ def _mark_active_job_running(job: dict[str, Any], log: logging.Logger) -> None:
         log.debug("[ACTIVE_JOB] running mark read failed profile_id=%s err=%s", profile_id, e)
         data = {"profile_id": profile_id}
 
-    # The active job records the worker process PID.  Using the parent PID here
-    # leaves the job stuck in bootstrapping even after the strategy is alive.
     my_pid = os.getpid()
-    recorded_pid = data.get("pid")
-    try:
-        recorded_pid_int = int(recorded_pid) if recorded_pid is not None else 0
-    except Exception:
-        recorded_pid_int = 0
-
-    if recorded_pid_int > 0 and recorded_pid_int != my_pid:
+    allowed, recorded_pid_int, foreign_owner = can_update_active_job_from_worker(
+        data,
+        profile_id=profile_id,
+        slot_id=str(job.get("slot_id") or ""),
+        my_pid=my_pid,
+        runtime_owner_token=str(job.get("runtime_owner_token") or os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or ""),
+        runtime_generation=job.get("runtime_generation") or os.getenv("RUNNER_RUNTIME_GENERATION"),
+    )
+    if not allowed:
         log.debug(
             "[ACTIVE_JOB] running mark skip foreign owner profile_id=%s my_pid=%s recorded_pid=%s",
             profile_id,
@@ -233,8 +234,13 @@ def _mark_active_job_running(job: dict[str, Any], log: logging.Logger) -> None:
         return
 
     now = time.time()
+    preserve_launcher_pid_on_foreign_update(
+        data,
+        my_pid=my_pid,
+        recorded_pid=recorded_pid_int,
+        foreign_owner=foreign_owner,
+    )
     data.update({
-        "pid": my_pid,
         "spawn_pending": False,
         "runtime_state": "running",
         "runtime_started_at": now,
@@ -273,12 +279,15 @@ def _mark_active_job_fatal(job: dict[str, Any], log: logging.Logger, *, reason: 
         data = {"profile_id": profile_id}
 
     my_pid = os.getpid()
-    recorded_pid = data.get("pid")
-    try:
-        recorded_pid_int = int(recorded_pid) if recorded_pid is not None else 0
-    except Exception:
-        recorded_pid_int = 0
-    if recorded_pid_int > 0 and recorded_pid_int != my_pid:
+    allowed, recorded_pid_int, foreign_owner = can_update_active_job_from_worker(
+        data,
+        profile_id=profile_id,
+        slot_id=str(job.get("slot_id") or ""),
+        my_pid=my_pid,
+        runtime_owner_token=str(job.get("runtime_owner_token") or os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or ""),
+        runtime_generation=job.get("runtime_generation") or os.getenv("RUNNER_RUNTIME_GENERATION"),
+    )
+    if not allowed:
         log.debug(
             "[ACTIVE_JOB] fatal mark skip foreign owner profile_id=%s my_pid=%s recorded_pid=%s",
             profile_id,
@@ -288,8 +297,13 @@ def _mark_active_job_fatal(job: dict[str, Any], log: logging.Logger, *, reason: 
         return
 
     clean_reason = str(reason or "strategy_load_failed").strip() or "strategy_load_failed"
+    preserve_launcher_pid_on_foreign_update(
+        data,
+        my_pid=my_pid,
+        recorded_pid=recorded_pid_int,
+        foreign_owner=foreign_owner,
+    )
     data.update({
-        "pid": my_pid,
         "spawn_pending": False,
         "runtime_state": f"fatal_{clean_reason}",
         "last_failure_reason": clean_reason,
@@ -553,7 +567,7 @@ def _start_snapshot_loop(
 
 
 def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event | None = None) -> None:
-    root = str(Path(SPIDER_ROOT).resolve())
+    root = str(Path(CNTX_ROOT).resolve())
     if root not in sys.path:
         sys.path.insert(0, root)
 
@@ -570,7 +584,7 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
         if src_app.exists():
             sys.path.insert(0, str(src_app))
 
-        ensure_spider_root_on_path(root)
+        ensure_cntx_root_on_path(root)
 
         run_py = Path(src) / "app" / "runner_impl.py"
         if not run_py.exists():
@@ -908,6 +922,7 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
                 mt5_gateway=mt5_gateway,
                 mt5_cfg=mt5_cfg_ctx,
                 mt5_client=mt5_client_ctx,
+                log=log,
             )
             restore_metadata = _attempt_snapshot_restore(mod, ctx, job, log)
             job["_snapshot_restore"] = restore_metadata

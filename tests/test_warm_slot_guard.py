@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 import unittest
 import os
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from runner.app.interactive_mt5_handoff import write_launch_request
 from runner.app.interactive_prewarm import _selected_slot_names, _slot_has_core_runtime
+from runner.app.interactive_mt5_handoff import write_launch_request
 from runner.app.interactive_verification_handoff import (
     load_verification_request,
     load_verification_response,
@@ -15,7 +17,9 @@ from runner.app.interactive_verification_handoff import (
     write_verification_request,
 )
 from runner.app.warm_slot_guard import (
+    _clear_stale_always_on_idle_bindings,
     _effective_repair_batch,
+    _ensure_interactive_runtime_worker,
     _missing_repair_candidates,
     _mark_running_recovered_slots,
     _process_verification_requests,
@@ -25,7 +29,7 @@ from runner.app.warm_slot_guard import (
     _slot_is_idle_warm_candidate,
     _start_interactive_start_worker,
 )
-from runner.models.slot_runtime import SlotRuntimeRecord, SlotState
+from runner.models.slot_runtime import SlotBinding, SlotRuntimeRecord, SlotState
 from runner.slot_manager.state_store import SlotStateStore
 from tests.test_support import runner_test_env
 
@@ -160,24 +164,16 @@ class WarmSlotGuardTests(unittest.TestCase):
 
             (slot_dir / "Config").mkdir(parents=True, exist_ok=True)
             (slot_dir / "Config" / "servers.dat").write_text("keep", encoding="utf-8")
-            (templates_root / "MQL5" / "Experts" / "Examples").mkdir(parents=True, exist_ok=True)
-            (templates_root / "MQL5" / "Indicators" / "Examples").mkdir(parents=True, exist_ok=True)
             (templates_root / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
             (templates_root / "MQL5" / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
-            (templates_root / "MQL5" / "Experts" / "Examples" / "Moving Average.ex5").write_text("template", encoding="utf-8")
-            (templates_root / "MQL5" / "Indicators" / "Examples" / "MACD.ex5").write_text("template", encoding="utf-8")
             (templates_root / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("template", encoding="utf-8")
             (templates_root / "MQL5" / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("template", encoding="utf-8")
 
             self.assertTrue(_slot_has_core_runtime(slot_dir))
             self.assertFalse(_slot_has_core_runtime(slot_dir, templates_root))
 
-            (slot_dir / "MQL5" / "Experts" / "Examples").mkdir(parents=True, exist_ok=True)
-            (slot_dir / "MQL5" / "Indicators" / "Examples").mkdir(parents=True, exist_ok=True)
             (slot_dir / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
             (slot_dir / "MQL5" / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
-            (slot_dir / "MQL5" / "Experts" / "Examples" / "Moving Average.ex5").write_text("slot", encoding="utf-8")
-            (slot_dir / "MQL5" / "Indicators" / "Examples" / "MACD.ex5").write_text("slot", encoding="utf-8")
             (slot_dir / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("slot", encoding="utf-8")
             (slot_dir / "MQL5" / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("slot", encoding="utf-8")
             self.assertTrue(_slot_has_core_runtime(slot_dir, templates_root))
@@ -244,6 +240,9 @@ class WarmSlotGuardTests(unittest.TestCase):
                     metadata={
                         "warm_guard_recovery_status": "RECOVERING",
                         "warm_guard_missing_pid": 100,
+                        "mt5_liveness": {"state": "degraded", "reason": "stale_ipc_failure"},
+                        "mt5_recovery_status": "failed",
+                        "last_mt5_recovery_error": "-10003 stale",
                     },
                 )
             )
@@ -272,6 +271,63 @@ class WarmSlotGuardTests(unittest.TestCase):
         self.assertEqual(record.state, SlotState.READY)
         self.assertEqual(record.last_reason, "warm_guard_running_slot_recovered")
         self.assertEqual(record.metadata["warm_guard_recovery_status"], "READY")
+        self.assertNotIn("mt5_liveness", record.metadata)
+        self.assertNotIn("last_mt5_recovery_error", record.metadata)
+        self.assertEqual(record.metadata["mt5_recovery_status"], "recovered")
+        self.assertEqual(record.metadata["mt5_recovery_attempts"], 0)
+
+    def test_clear_stale_always_on_idle_binding_returns_slot_to_ready(self) -> None:
+        with runner_test_env(
+            max_slots=10,
+            extra_env={
+                "RUNNER_ALWAYS_ON_SLOTS_ENABLED": "1",
+                "RUNNER_ALWAYS_ON_SLOT_IDS": "slot_01",
+            },
+        ) as (env, _root):
+            store = SlotStateStore(env.storage_dir / "slot_registry", env.node_id, "normal")
+            record = SlotRuntimeRecord(
+                slot_id="slot_01",
+                runner_id=env.node_id,
+                runner_profile="normal",
+                state=SlotState.BROKEN,
+                sticky_account_id="account-01",
+                terminal_path="C:/runner/slots/slot_01/terminal64.exe",
+            )
+            record.binding = SlotBinding(
+                account_id="account-01",
+                deployment_id="dep-01",
+                login="1001",
+                server="Exness-MT5Trial17",
+                bot_name="gsalgo_mt5_bot",
+                bot_version="0.1.2",
+                runtime_language="python",
+                entrypoint="bot.py",
+                config_path="",
+            )
+            store.save(record)
+
+            cleared = _clear_stale_always_on_idle_bindings(
+                env,
+                [
+                    {
+                        "slot_id": "slot_01",
+                        "running": True,
+                        "path": "C:/runner/slots/slot_01/terminal64.exe",
+                        "active_job": False,
+                        "has_binding": True,
+                    }
+                ],
+                ["slot_01"],
+                observed_at=123.0,
+            )
+            updated = store.load("slot_01")
+
+        self.assertEqual(cleared, ["slot_01"])
+        self.assertIsNotNone(updated)
+        self.assertIsNone(updated.binding)
+        self.assertEqual(updated.sticky_account_id, "account-01")
+        self.assertEqual(updated.state, SlotState.READY)
+        self.assertEqual(updated.last_reason, "always_on_stale_binding_cleared")
 
     def test_running_recovered_slot_promotes_stale_broken_state(self) -> None:
         with runner_test_env(max_slots=10) as (env, _root):
@@ -378,6 +434,49 @@ class WarmSlotGuardTests(unittest.TestCase):
         self.assertEqual(request["worker_pid"], 12345)
         self.assertEqual(request["worker_status"], "running")
         self.assertGreater(float(request["worker_deadline_at"]), time.time())
+
+    @patch("runner.app.warm_slot_guard.subprocess.Popen")
+    def test_interactive_runtime_worker_spawns_from_guard_session(self, popen_mock) -> None:
+        popen_mock.return_value = Mock(pid=24680)
+        with runner_test_env() as (env, _root):
+            active_path = env.active_jobs_dir().resolve() / "acc-01.json"
+            active_path.parent.mkdir(parents=True, exist_ok=True)
+            active_path.write_text(
+                json.dumps(
+                    {
+                        "cmd_type": "start_bot",
+                        "profile_id": "acc-01",
+                        "slot_id": "slot_01",
+                        "spawn_pending": True,
+                        "runtime_state": "interactive_mt5_pending",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            request = write_launch_request(
+                env,
+                "slot_01",
+                request_type="start_bot",
+                profile_id="acc-01",
+                target_session_id=2,
+            )
+
+            result = _ensure_interactive_runtime_worker(
+                env,
+                slot_id="slot_01",
+                request=request,
+                current_session_id=2,
+                target_session_id=2,
+            )
+            payload = json.loads(active_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(result["worker_pid"], 24680)
+        self.assertEqual(payload["pid"], 24680)
+        self.assertEqual(payload["runtime_state"], "bootstrapping_attached_terminal")
+        args, kwargs = popen_mock.call_args
+        self.assertEqual(args[0][-4:], ["-m", "worker.bootstrap", "slot_01", "acc-01"])
+        self.assertEqual(kwargs["env"]["RUNNER_INTERACTIVE_WORKER"], "1")
+        self.assertEqual(kwargs["env"]["RUNNER_MT5_TARGET_SESSION_ID"], "2")
 
     @patch("runner.app.warm_slot_guard.subprocess.Popen")
     @patch("runner.app.warm_slot_guard._process_running", return_value=True)

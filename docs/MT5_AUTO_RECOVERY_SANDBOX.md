@@ -1,12 +1,12 @@
 # MT5 Auto-Recovery Sandbox
 
-This guide is only for the Windows runner cluster under `spider-windows`.
+This guide is only for the Windows runner cluster under `C:\hatang`.
 
 Do not use it against:
 
 - the separate bot-test system
 - the leaderboard system
-- any MT5 terminal that is not owned by `spider-windows\engineer\slots\slot_*`
+- any MT5 terminal that is not owned by `C:\hatang\engineer\slots\slot_*`
 
 ## Purpose
 
@@ -20,7 +20,7 @@ Safely validate that the cluster path can:
 
 - use a dedicated sandbox account/deployment only
 - choose one slot that belongs to the runner cluster
-- verify the terminal path is under `spider-windows\engineer\slots\slot_*`
+- verify the terminal path is under `C:\hatang\engineer\slots\slot_*`
 - never kill a terminal outside the runner-owned slot root
 
 The helper script enforces the last rule.
@@ -29,13 +29,13 @@ The helper script enforces the last rule.
 
 Use:
 
-- [mt5_recovery_probe.py](C:/hethongspider/spider-windows/runner/app/mt5_recovery_probe.py)
-- [sandbox_recovery_flow.py](C:/hethongspider/spider-windows/runner/tools/sandbox_recovery_flow.py)
+- [mt5_recovery_probe.py](C:/hatang/runner/app/mt5_recovery_probe.py)
+- [sandbox_recovery_flow.py](C:/hatang/runner/tools/sandbox_recovery_flow.py)
 
 ### Inspect Only
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python runner\app\mt5_recovery_probe.py --slot-id slot-01 --inspect-only --pretty
 ```
 
@@ -71,7 +71,7 @@ python runner\app\mt5_recovery_probe.py --slot-id slot-01 --kill-terminal --requ
 If backend has already sent a sandbox deployment to the runner, use:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python runner\tools\sandbox_recovery_flow.py --slot-id slot-01 --account-id 101 --deployment-id 9001 --wait-active-sec 180 --pretty
 ```
 

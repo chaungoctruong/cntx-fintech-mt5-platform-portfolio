@@ -166,6 +166,34 @@ def _maybe_kill_slot_terminal(terminal_path: str, reason: str) -> None:
     if p.name.lower() != "terminal64.exe":
         return
     slot_dir = str(p.parent.resolve())
+    slot_id = p.parent.name
+    slot_is_always_on = getattr(_env, "slot_is_always_on", None)
+    if callable(slot_is_always_on):
+        try:
+            if slot_is_always_on(slot_id):
+                log.info(
+                    "[TERMINAL_KILL_CLEANUP] preserve always-on slot terminal reason=%s slot_id=%s slot_dir=%s",
+                    reason,
+                    slot_id,
+                    slot_dir,
+                )
+                return
+        except Exception:
+            pass
+    try:
+        slot_root = p.parent.resolve()
+        instances_root = Path(str(getattr(_env, "mt5_instances_dir", "") or "")).resolve()
+        slot_root_text = str(slot_root).casefold()
+        instances_text = str(instances_root).casefold()
+        if not (slot_root_text == instances_text or slot_root_text.startswith(instances_text.rstrip("\\/") + "\\")):
+            log.warning(
+                "[TERMINAL_KILL_CLEANUP] skip terminal outside MT5_INSTANCES_DIR reason=%s terminal_path=%s",
+                reason,
+                terminal_path,
+            )
+            return
+    except Exception:
+        return
     try:
         from worker.mt5_surgeon import kill_existing_terminal
     except Exception:

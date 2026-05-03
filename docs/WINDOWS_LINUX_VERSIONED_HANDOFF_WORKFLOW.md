@@ -14,8 +14,8 @@ Linux control-plane reference repo:
 
 Local reference paths on the Windows runner host:
 
-- Windows runtime repo: `C:\hethongspider\spider-windows`
-- Linux read-only reference repo: `C:\hethongspider\reference-repos\hethonglinuxbackend`
+- Windows runtime repo: `C:\hatang`
+- Linux read-only reference repo: `C:\hatang\reference-repos\hethonglinuxbackend`
 
 Windows may read the Linux repo to understand API contracts, Redis payloads, runner heartbeat/event ingest, sticky binding, deployment package format, verification jobs, bot catalog, and ops summaries.
 
@@ -31,7 +31,7 @@ Before every debug or fix:
 The Windows runner code being debugged must be the latest known Windows source, not an old local checkout. If another agent or engineer has pushed Windows changes, update/read those changes before making any conclusion.
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 git fetch origin
 git status --short
 git log --oneline -n 3
@@ -62,7 +62,7 @@ Record:
 The Linux control-plane contract being read must be the latest known Linux source, not an old local checkout. If another agent or engineer has pushed Linux changes, update/read those changes before making any conclusion.
 
 ```bash
-cd C:\hethongspider\reference-repos\hethonglinuxbackend
+cd C:\hatang\reference-repos\hethonglinuxbackend
 git fetch origin
 git status --short
 git log --oneline -n 3

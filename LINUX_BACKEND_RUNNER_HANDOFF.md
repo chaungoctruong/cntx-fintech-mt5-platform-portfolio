@@ -1,6 +1,6 @@
 # Linux Backend Runner Handoff
 
-Read [AGENTS.md](C:/hethongspider/spider-windows/AGENTS.md), [WINDOWS_RUNNER_CLUSTER_SPEC.md](C:/hethongspider/spider-windows/WINDOWS_RUNNER_CLUSTER_SPEC.md), and [ARCHITECTURE_RUNNER.md](C:/hethongspider/spider-windows/ARCHITECTURE_RUNNER.md) first.
+Read [AGENTS.md](C:/hatang/AGENTS.md), [WINDOWS_RUNNER_CLUSTER_SPEC.md](C:/hatang/WINDOWS_RUNNER_CLUSTER_SPEC.md), and [ARCHITECTURE_RUNNER.md](C:/hatang/ARCHITECTURE_RUNNER.md) first.
 
 ## Current Windows Runner Status
 
@@ -80,7 +80,7 @@ Required backend responsibilities:
 Current runner ingress entrypoint:
 
 - HTTP `POST /commands`
-- default bind from [node_control.py](C:/hethongspider/spider-windows/runner/services/node_control.py):
+- default bind from [node_control.py](C:/hatang/runner/services/node_control.py):
   - host `127.0.0.1`
   - port `8811`
 
@@ -128,7 +128,7 @@ Linux backend must provide and document:
 
 Canonical examples are now available in code:
 
-- [examples.py](C:/hethongspider/spider-windows/runner/schemas/examples.py)
+- [examples.py](C:/hatang/runner/schemas/examples.py)
 
 That file exposes:
 

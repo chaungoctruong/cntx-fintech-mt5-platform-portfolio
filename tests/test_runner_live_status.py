@@ -10,17 +10,17 @@ from runner.app.runner_live_status import _is_runner_owned_terminal, _policy_tar
 
 class RunnerLiveStatusTests(unittest.TestCase):
     def test_runner_owned_terminal_matches_configured_root(self) -> None:
-        roots = [Path("C:/hethongspider/spider-windows/engineer/slots").resolve()]
+        roots = [Path("C:/hatang/engineer/slots").resolve()]
 
         self.assertTrue(
             _is_runner_owned_terminal(
-                "C:/hethongspider/spider-windows/engineer/slots/slot_01/terminal64.exe",
+                "C:/hatang/engineer/slots/slot_01/terminal64.exe",
                 roots,
             )
         )
 
     def test_foreign_terminal_is_not_runner_owned(self) -> None:
-        roots = [Path("C:/hethongspider/spider-windows/engineer/slots").resolve()]
+        roots = [Path("C:/hatang/engineer/slots").resolve()]
 
         self.assertFalse(
             _is_runner_owned_terminal(
@@ -38,7 +38,7 @@ class RunnerLiveStatusTests(unittest.TestCase):
         self.assertFalse(_session_is_allowed(3, 2))
         self.assertTrue(_session_is_allowed(3, None))
 
-    @mock.patch.dict(os.environ, {"HETHONGSPIDER_MT5_TARGET_SESSION_ID": "0"}, clear=False)
+    @mock.patch.dict(os.environ, {"CNTX_MT5_TARGET_SESSION_ID": "0"}, clear=False)
     @mock.patch("runner.app.runner_live_status._current_process_session_id", return_value=2)
     def test_policy_target_ignores_session_zero_env(self, _current_session_mock: mock.Mock) -> None:
         self.assertEqual(_policy_target_session_id(), 2)
@@ -67,12 +67,12 @@ class RunnerLiveStatusTests(unittest.TestCase):
         infer_mock: mock.Mock,
     ) -> None:
         policy_path_mock.return_value.is_file.return_value = False
-        roots = [Path("C:/hethongspider/spider-windows/engineer/slots").resolve()]
+        roots = [Path("C:/hatang/engineer/slots").resolve()]
 
         self.assertEqual(_policy_target_session_id(roots), 2)
         infer_mock.assert_called_once_with(roots)
 
-    @mock.patch.dict(os.environ, {"HETHONGSPIDER_MT5_TARGET_SESSION_ID": "2"}, clear=False)
+    @mock.patch.dict(os.environ, {"CNTX_MT5_TARGET_SESSION_ID": "2"}, clear=False)
     @mock.patch("runner.app.runner_live_status._current_process_session_id", return_value=5)
     @mock.patch("runner.app.runner_live_status._session_policy_path")
     def test_policy_target_prefers_valid_env_over_file_and_current(

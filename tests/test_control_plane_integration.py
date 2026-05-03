@@ -33,7 +33,7 @@ from runner.models.slot_contract import slot_storage_id
 from runner.models.slot_runtime import SlotRuntimeRecord, SlotState
 from runner.schemas.commands import CommandType
 from runner.schemas.events import EventType, RunnerEvent
-from tests.test_support import build_command, runner_test_env
+from tests.test_support import runner_test_env
 
 
 class FakeBackendClient:
@@ -482,6 +482,35 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertFalse(payload["slots"][0]["metadata"]["available_for_new_account"])
             self.assertNotIn("account_id", payload["slots"][0]["metadata"])
 
+    def test_runner_registration_does_not_advertise_unprovisioned_free_slot_as_ready(self) -> None:
+        with runner_test_env(max_slots=1, extra_env={"NODE_ID": "runner-win-01"}) as (env, _root):
+            record = SlotRuntimeRecord(
+                slot_id="slot_01",
+                runner_id=env.node_id,
+                runner_profile="normal",
+                state=SlotState.WARM_IDLE,
+                metadata={
+                    "broker": "DBGMarkets",
+                    "server": "DBGMarkets-Live",
+                    "ipc_ready": False,
+                },
+            )
+
+            payload = build_runner_registration_payload(
+                env=env,
+                runner_id=env.node_id,
+                runner_profile="normal",
+                records=[record],
+                scale_vps={"accepting_new_accounts": True},
+            )
+
+            slot = payload["slots"][0]
+            self.assertEqual(slot["status"], "degraded")
+            self.assertFalse(slot["metadata"]["available_for_new_account"])
+            self.assertFalse(slot["metadata"]["start_eligible"])
+            self.assertEqual(slot["metadata"]["start_block_reason"], "slot_not_ipc_ready")
+            self.assertEqual(slot["metadata"]["supported_runtime_adapters"], [])
+
     def test_build_runner_registration_payload_derives_supported_profiles_from_canonical_policy(self) -> None:
         with runner_test_env(max_slots=1, extra_env={"NODE_ID": "runner-win-01"}) as (env, _root):
             record = SlotRuntimeRecord(
@@ -766,15 +795,29 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             service = RunnerControlPlaneService(env, manager, backend_client=backend, verifier=verifier)
 
             result = service.handle_verification_message(
-                {"account_id": "101", "job_id": 501, "runner_id": "runner-win-01", "slot_id": "slot-01"}
+                {
+                    "account_id": "101",
+                    "job_id": 501,
+                    "runner_id": "runner-win-01",
+                    "slot_id": "slot-01",
+                    "trace_id": "trace-verify-501",
+                }
             )
 
             self.assertTrue(result["ok"])
             self.assertEqual(result["job_id"], 501)
+            self.assertEqual(result["account_id"], 101)
+            self.assertEqual(result["trace_id"], "trace-verify-501")
             self.assertEqual(result["slot_id"], "slot-01")
-            self.assertEqual(backend.verification_results[-1]["job_id"], 501)
-            self.assertTrue(backend.verification_results[-1]["completed"])
-            self.assertIn("terminal_info", backend.verification_results[-1]["payload"])
+            callback = backend.verification_results[-1]
+            self.assertEqual(callback["job_id"], 501)
+            self.assertEqual(callback["account_id"], 101)
+            self.assertEqual(callback["trace_id"], "trace-verify-501")
+            self.assertTrue(callback["completed"])
+            self.assertIn("terminal_info", callback["payload"])
+            self.assertNotIn("password", callback)
+            self.assertNotIn("password", callback["payload"])
+            self.assertNotIn("login", callback["payload"])
             record = service._verification_store.get("501")
             self.assertTrue(record["completed"])
             self.assertGreaterEqual(record["callback_http_ms"], 0)
@@ -827,20 +870,64 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             service = RunnerControlPlaneService(env, manager, backend_client=backend, verifier=AuthFailedVerifier())
 
             result = service.handle_verification_message(
-                {"account_id": "101", "job_id": 503, "runner_id": env.node_id, "slot_id": "slot-01"}
+                {
+                    "account_id": "101",
+                    "job_id": 503,
+                    "runner_id": env.node_id,
+                    "slot_id": "slot-01",
+                    "trace_id": "trace-verify-503",
+                }
             )
             service._join_verification_cleanup_for_tests()
 
             self.assertFalse(result["ok"])
             self.assertEqual(result["error_text"], "login_returned_false")
-            self.assertEqual(backend.verification_results[-1]["error_text"], "login_returned_false")
-            payload = backend.verification_results[-1]["payload"]
+            callback = backend.verification_results[-1]
+            self.assertEqual(callback["account_id"], 101)
+            self.assertEqual(callback["trace_id"], "trace-verify-503")
+            self.assertEqual(callback["error_text"], "login_returned_false")
+            payload = callback["payload"]
             self.assertEqual(payload["error_code"], "INVALID_CREDENTIALS")
             self.assertFalse(payload["retryable"])
             self.assertEqual(payload["failure_kind"], "credential")
             self.assertEqual(payload["user_message_key"], "mt5_invalid_credentials")
             self.assertEqual(manager.slot_manager.finish_calls[-1][4], "credential_failure")
             self.assertEqual(manager.slot_manager.records["slot_01"].state, SlotState.READY)
+
+    def test_template_first_verification_does_not_lock_runtime_slot(self) -> None:
+        with runner_test_env(extra_env={"RUNNER_VERIFICATION_USE_TEMPLATE": "1"}) as (env, root):
+            manager = FakeManager()
+            backend = FakeBackendClient(
+                account_bundle={
+                    "account_id": 101,
+                    "broker": "exness",
+                    "server": "Exness-MT5Trial17",
+                    "login": "463298561",
+                    "password": "DummyPass!2026",
+                }
+            )
+            verifier = TemplateVerifier()
+            service = RunnerControlPlaneService(env, manager, backend_client=backend, verifier=verifier)
+
+            result = service.handle_verification_message(
+                {
+                    "account_id": "101",
+                    "job_id": 510,
+                    "runner_id": env.node_id,
+                    "trace_id": "trace-template-510",
+                    "payload": {"slot_id": "slot-01"},
+                }
+            )
+            service._join_verification_cleanup_for_tests()
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["slot_id"], "slot-01")
+            self.assertEqual(verifier.received[-1]["slot_id"], "template")
+            self.assertEqual(backend.verification_results[-1]["slot_id"], "slot-01")
+            self.assertEqual(backend.verification_results[-1]["payload"]["verification_slot_id"], "template")
+            self.assertEqual(backend.verification_results[-1]["payload"]["template_slot_id"], "template")
+            self.assertEqual(manager.slot_manager.begin_calls, [])
+            self.assertEqual(manager.slot_manager.finish_calls, [])
 
     def test_verification_cleanup_failure_does_not_delay_callback(self) -> None:
         with runner_test_env() as (env, root):
@@ -874,6 +961,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
                 "RUNNER_VERIFICATION_BUNDLE_FETCH_TIMEOUT_SEC": "0.5",
             }
         ) as (env, root):
+            env.verification_hard_cap_sec = 1.0
             backend = SlowBundleBackendClient(
                 delay_sec=1.1,
                 account_bundle={
@@ -1944,6 +2032,27 @@ class VerificationBootstrapTests(unittest.TestCase):
 
         self.assertEqual(status, "auth_failed")
 
+    def test_terminal_log_classifier_detects_authorization_on_failed_format(self) -> None:
+        status, line = _classify_terminal_login_log(
+            "CI\t2\t18:34:00.133\tNetwork\t'90000123': authorization on DBGMarkets-Live failed (Unknown account)\n",
+            login="90000123",
+            server="DBGMarkets-Live",
+        )
+
+        self.assertEqual(status, "auth_failed")
+        self.assertIn("Unknown account", line)
+
+    def test_terminal_log_classifier_prefers_later_authorized_line(self) -> None:
+        status, line = _classify_terminal_login_log(
+            "CI\t2\t18:34:00.133\tNetwork\t'90000123': authorization on DBGMarkets-Live failed (Unknown account)\n"
+            "QN\t0\t18:34:04.166\tNetwork\t'90000123': authorized on DBGMarkets-Live through DC3\n",
+            login="90000123",
+            server="DBGMarkets-Live",
+        )
+
+        self.assertEqual(status, "authorized")
+        self.assertIn("authorized on DBGMarkets-Live", line)
+
     def test_terminal_log_classifier_ignores_old_other_login(self) -> None:
         status, _line = _classify_terminal_login_log(
             "OE\t0\t17:07:47.277\tNetwork\t'415572012': authorized on Exness-MT5Trial14 through Access Point 1\n",
@@ -2083,9 +2192,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             self.assertTrue(init_mock.call_args.kwargs["spawn_terminal"])
             self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
             self.assertFalse(init_mock.call_args.kwargs["cleanup_on_ipc_retry"])
-            self.assertIsNone(init_mock.call_args.kwargs["login"])
-            self.assertEqual(init_mock.call_args.kwargs["password"], "")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+            self.assertEqual(init_mock.call_args.kwargs["login"], "50123456")
+            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
 
     def test_account_verifier_surfaces_mt5_init_reason(self) -> None:
         with runner_test_env(
@@ -2302,10 +2411,10 @@ class VerificationBootstrapTests(unittest.TestCase):
             ) as run_mock:
                 result = verifier.verify(bundle)
 
-            self.assertEqual(env.verification_subprocess_timeout_sec, 25.0)
-            self.assertEqual(run_mock.call_args.kwargs["timeout"], 25.0)
+            self.assertEqual(env.verification_subprocess_timeout_sec, 26.0)
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 26.0)
             self.assertFalse(result["verified"])
-            self.assertEqual(result["subprocess_timeout_sec"], 25.0)
+            self.assertEqual(result["subprocess_timeout_sec"], 26.0)
 
     def test_account_verifier_subprocess_timeout_covers_warm_attach_window(self) -> None:
         with runner_test_env(
@@ -2491,9 +2600,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             common_mock.assert_not_called()
             self.assertFalse(init_mock.call_args.kwargs["spawn_terminal"])
             self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
-            self.assertIsNone(init_mock.call_args.kwargs["login"])
-            self.assertEqual(init_mock.call_args.kwargs["password"], "")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+            self.assertEqual(init_mock.call_args.kwargs["login"], "50123458")
+            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
 
     def test_account_verifier_can_disable_direct_warm_attach_before_cold_boot(self) -> None:
         with runner_test_env(
@@ -2541,9 +2650,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             sanitize_mock.assert_called_once()
             common_mock.assert_called_once()
             self.assertTrue(init_mock.call_args.kwargs["spawn_terminal"])
-            self.assertIsNone(init_mock.call_args.kwargs["login"])
-            self.assertEqual(init_mock.call_args.kwargs["password"], "")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+            self.assertEqual(init_mock.call_args.kwargs["login"], "50123458")
+            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
 
     def test_account_verifier_can_opt_into_warm_attach_before_cold_boot(self) -> None:
         with runner_test_env(
@@ -2590,9 +2699,9 @@ class VerificationBootstrapTests(unittest.TestCase):
             sanitize_mock.assert_not_called()
             self.assertFalse(init_mock.call_args.kwargs["spawn_terminal"])
             self.assertFalse(init_mock.call_args.kwargs["kill_terminal_on_retry"])
-            self.assertIsNone(init_mock.call_args.kwargs["login"])
-            self.assertEqual(init_mock.call_args.kwargs["password"], "")
-            self.assertEqual(init_mock.call_args.kwargs["server"], "")
+            self.assertEqual(init_mock.call_args.kwargs["login"], "50123458")
+            self.assertEqual(init_mock.call_args.kwargs["password"], "DummyPass!2026")
+            self.assertEqual(init_mock.call_args.kwargs["server"], "Exness-MT5Real8")
 
 
 if __name__ == "__main__":

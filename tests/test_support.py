@@ -35,6 +35,11 @@ def runner_test_env(*, max_slots: int = 4, extra_env: dict[str, str] | None = No
             "RUNNER_PROFILE_CLASS": "normal",
             "RUNNER_VERIFICATION_SUBPROCESS_ENABLED": "0",
             "RUNNER_INTERACTIVE_VERIFICATION_HANDOFF_ENABLED": "0",
+            "RUNNER_REQUIRE_IPC_READY_FOR_START": "0",
+            "RUNNER_REQUIRE_RESIDENT_WORKER_FOR_START": "0",
+            "RUNNER_ALWAYS_ON_SLOTS_ENABLED": "0",
+            "RUNNER_ALWAYS_ON_SLOT_IDS": "",
+            "RUNNER_ALWAYS_ON_SLOT_COUNT": "0",
         }
         if extra_env:
             env_patch.update({str(k): str(v) for k, v in extra_env.items()})

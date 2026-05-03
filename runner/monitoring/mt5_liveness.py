@@ -195,6 +195,11 @@ class MT5TerminalLivenessWatchdog:
             self._snapshot_stale_sec,
         )
         self._boot_grace_sec = max(boot_budget, float(boot_grace_sec or boot_budget))
+        self._recovery_boot_grace_sec = max(
+            self._boot_grace_sec,
+            float(getattr(env, "mt5_recovery_boot_timeout_sec", self._boot_grace_sec) or self._boot_grace_sec),
+        )
+        self._recover_fatal_runtime_state = bool(getattr(env, "mt5_recover_fatal_runtime_state", False))
 
     def inspect_record(self, record: SlotRuntimeRecord) -> MT5LivenessReport:
         account_id = record.binding.account_id if record.binding else ""
@@ -233,6 +238,7 @@ class MT5TerminalLivenessWatchdog:
         resolved_worker_pid = self._int_or_none((active_job or {}).get("pid"), worker_pid)
         resolved_adapter_pid = self._int_or_none((active_job or {}).get("adapter_pid"))
         resolved_terminal_path = str((active_job or {}).get("terminal_path") or terminal_path or "").strip()
+        external_runtime_owns_mt5 = self._truthy((active_job or {}).get("external_runtime_owns_mt5"))
 
         active_job_age_sec = self._payload_age_sec(active_job_path, active_job, now=now)
         snapshot_age_sec = self._payload_age_sec(snapshot_path, snapshot, now=now)
@@ -251,6 +257,7 @@ class MT5TerminalLivenessWatchdog:
             "boot_grace_sec": self._boot_grace_sec,
             "record_state": str(record_state or "").strip(),
             "record_updated_at": float(record_updated_at or 0.0),
+            "external_runtime_owns_mt5": external_runtime_owns_mt5,
         }
 
         reasons: list[str] = []
@@ -267,7 +274,14 @@ class MT5TerminalLivenessWatchdog:
         record_state_normalized = str(record_state or "").strip().lower()
         record_age_sec = max(0.0, now - float(record_updated_at or 0.0)) if record_updated_at else None
         record_boot_in_progress = record_state_normalized in {"preparing", "rebuilding"}
-        record_within_boot_grace = record_age_sec is not None and record_age_sec <= self._boot_grace_sec
+        recovery_boot_in_progress = self._is_recovery_boot_payload(active_job) and runtime_state in self._BOOTSTRAP_STATES
+        effective_boot_grace_sec = (
+            self._recovery_boot_grace_sec if recovery_boot_in_progress else self._boot_grace_sec
+        )
+        details["effective_boot_grace_sec"] = effective_boot_grace_sec
+        details["recovery_boot_grace_sec"] = self._recovery_boot_grace_sec
+        details["recovery_boot_in_progress"] = recovery_boot_in_progress
+        record_within_boot_grace = record_age_sec is not None and record_age_sec <= effective_boot_grace_sec
 
         if not active_job and (account_id or deployment_id):
             if record_boot_in_progress and record_within_boot_grace:
@@ -278,13 +292,19 @@ class MT5TerminalLivenessWatchdog:
 
         if runtime_state.startswith("fatal_"):
             reasons.append("runtime_state_fatal")
-            recycle = self._full_recycle("runtime_state_fatal")
+            details["fatal_runtime_auto_recovery_enabled"] = self._recover_fatal_runtime_state
+            if self._recover_fatal_runtime_state:
+                recycle = self._full_recycle("runtime_state_fatal")
 
         boot_in_progress = runtime_state in self._BOOTSTRAP_STATES
-        within_boot_grace = active_job_age_sec is not None and active_job_age_sec <= self._boot_grace_sec
+        within_boot_grace = active_job_age_sec is not None and active_job_age_sec <= effective_boot_grace_sec
 
         if active_job and boot_in_progress and within_boot_grace and not reasons:
             reasons.append("runtime_bootstrap_in_progress")
+
+        if active_job and boot_in_progress and not within_boot_grace and not recycle.required:
+            reasons.append("runtime_bootstrap_timeout")
+            recycle = self._full_recycle("runtime_bootstrap_timeout")
 
         if active_job and resolved_worker_pid and not worker_alive and not (boot_in_progress and within_boot_grace):
             reasons.append("worker_process_missing")
@@ -302,16 +322,22 @@ class MT5TerminalLivenessWatchdog:
             recycle = MT5RecyclePlan(recycle_adapter=True, reason="adapter_process_missing")
 
         if runtime_state == "running":
+            requires_execution_snapshot = not external_runtime_owns_mt5
             if snapshot_age_sec is None:
-                if active_job_age_sec is not None and active_job_age_sec > self._snapshot_stale_sec and not recycle.required:
+                if (
+                    requires_execution_snapshot
+                    and active_job_age_sec is not None
+                    and active_job_age_sec > self._snapshot_stale_sec
+                    and not recycle.required
+                ):
                     reasons.append("execution_snapshot_missing")
-            elif snapshot_age_sec > self._snapshot_hard_timeout_sec:
+            elif requires_execution_snapshot and snapshot_age_sec > self._snapshot_hard_timeout_sec:
                 reasons.append("execution_snapshot_hung")
                 recycle = self._full_recycle("execution_snapshot_hung")
-            elif snapshot_age_sec > self._snapshot_stale_sec:
+            elif requires_execution_snapshot and snapshot_age_sec > self._snapshot_stale_sec:
                 reasons.append("execution_snapshot_stale")
 
-            if snapshot_terminal_running is False and terminal_running and not recycle.required:
+            if requires_execution_snapshot and snapshot_terminal_running is False and terminal_running and not recycle.required:
                 reasons.append("snapshot_reports_terminal_down")
 
         state = self._resolve_state(reasons, recycle)
@@ -388,6 +414,34 @@ class MT5TerminalLivenessWatchdog:
 
     def _sort_timestamp(self, path: Path, payload: dict[str, Any] | None) -> float:
         data = payload or {}
+        if self._is_recovery_boot_payload(data):
+            values: list[float] = []
+            for key in (
+                "updated_at",
+                "heartbeat_at",
+                "processed_at",
+                "recovery_restarted_at",
+                "recovery_started_at",
+                "interactive_mt5_requested_at",
+                "interactive_worker_started_at",
+                "interactive_worker_requested_at",
+                "created_at",
+                "requested_at",
+            ):
+                raw = data.get(key)
+                try:
+                    if raw not in (None, ""):
+                        value = float(raw)
+                        if value > 0:
+                            values.append(value)
+                except Exception:
+                    continue
+            try:
+                values.append(float(path.stat().st_mtime))
+            except Exception:
+                pass
+            if values:
+                return max(values)
         for key in ("updated_at", "heartbeat_at", "processed_at", "created_at", "requested_at"):
             raw = data.get(key)
             try:
@@ -401,6 +455,16 @@ class MT5TerminalLivenessWatchdog:
             return float(path.stat().st_mtime)
         except Exception:
             return 0.0
+
+    def _is_recovery_boot_payload(self, payload: dict[str, Any] | None) -> bool:
+        data = payload or {}
+        return bool(
+            data.get("recovery_plan_id")
+            or data.get("recovery_restarted_at")
+            or data.get("recovery_started_at")
+            or data.get("mt5_recovery_mode")
+            or self._truthy(data.get("force_spawn_terminal"))
+        )
 
     def _int_or_none(self, *values: Any) -> int | None:
         for value in values:
@@ -418,6 +482,11 @@ class MT5TerminalLivenessWatchdog:
         if value is None:
             return None
         return bool(value)
+
+    def _truthy(self, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
     def _full_recycle(self, reason: str) -> MT5RecyclePlan:
         return MT5RecyclePlan(

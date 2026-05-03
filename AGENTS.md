@@ -10,10 +10,10 @@ For any Windows runner debug/fix that may depend on Linux control-plane behavior
 
 This repository may be hosted on a Windows machine that is running other important background systems.
 
-- Only operate inside `C:\hethongspider`.
+- Only operate inside `C:\hatang`.
 - Do not inspect or modify processes, services, tasks, applications, or folders outside this workspace.
 - Do not run broad system-wide commands unless the user explicitly asks for that exact action.
-- If any requested step would go outside `C:\hethongspider`, stop and ask the user first.
+- If any requested step would go outside `C:\hatang`, stop and ask the user first.
 
 ## Source Of Truth
 
@@ -69,6 +69,28 @@ MT5 stays as the execution layer.
 11. Always use PostgreSQL for persistent system-of-record data.
 Control-plane relational data such as accounts, bot deployment metadata, slot bindings, audit history, runtime state snapshots, and durable business records should use PostgreSQL.
 Do not introduce SQLite or another relational database as the primary persistent store for this project.
+
+## MT5 Worker Terminal Rule
+
+Sanitized MT5 templates intentionally do not keep user account state such as `accounts.dat`.
+When such a clean template is launched path-only, MT5 can open the first-run `Open an Account` wizard.
+That wizard is different from the dirty password-empty Login modal, but it can still block Python IPC and surface as `-10003` or `-10005`.
+
+- Do not try to solve MT5 first-run/Login dialogs with UI clicks, AutoHotkey, or manual interaction.
+- Do not use path-only `mt5.initialize()` for VERIFY/START when runtime credentials exist.
+- VERIFY/START must run through the Windows worker terminal/session that owns the MT5 slot and must supply runtime credentials by code: `path`, `login`, `password`, `server`, `timeout`, and `portable=True`.
+- A clean golden package is only a packaging baseline. It is not enough by itself; a worker terminal must attach/login with the exact slot terminal before the slot is considered ready.
+- Never clone `verify-worker-*` directories as golden runtime templates; rebuild verification workers from a sanitized package after credential-first demo validation passes.
+
+The smooth MT5 startup path is:
+
+- clone or prepare the sanitized template into a slot-specific runtime folder;
+- write runtime credential config only into that slot copy, never into the golden package;
+- launch the slot terminal in `/portable` mode from the Windows worker terminal/session that owns it;
+- call `mt5.initialize(path=terminal_path, login=login, password=password, server=server, timeout=..., portable=True)`;
+- if needed, call `mt5.login(...)` from the same worker process;
+- require `terminal_info()` and `account_info().login == expected_login` before marking the worker or strategy ready;
+- if MT5 shows any first-run/open-account/login layer, do not click it; recycle or mark the exact slot degraded and retry through the worker-owned credential flow.
 
 ## Required Pre-Work Checklist
 

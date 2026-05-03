@@ -191,7 +191,7 @@ def main() -> int:
             env,
             execution_adapter=WorkerManagedMT5Adapter(env),
             slot_manager=None,
-            interactive_consumer=False,
+            interactive_consumer=True,
         )
         result = dict(verifier.verify(bundle))
         _write_status(

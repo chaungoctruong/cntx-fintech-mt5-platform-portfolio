@@ -127,6 +127,13 @@ def _perform_soft_detach_cleanup(
     slot_id: str,
 ) -> bool:
     cfg = _runner_env_storage()
+    slot_is_always_on = False
+    slot_checker = getattr(cfg, "slot_is_always_on", None)
+    if callable(slot_checker):
+        try:
+            slot_is_always_on = bool(slot_checker(slot_id))
+        except Exception:
+            slot_is_always_on = False
     signal_meta = _read_detach_signal(profile_id)
     command_meta = dict(job or {})
     command_meta.update({k: v for k, v in signal_meta.items() if v not in (None, "")})

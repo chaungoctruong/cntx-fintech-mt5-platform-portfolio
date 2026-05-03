@@ -56,8 +56,6 @@ def _find_project_root() -> Path:
             if not p:
                 continue
             base = Path(p).resolve()
-            if (base / "spider" / "runner").is_dir():
-                return base
             if (base / "runner").is_dir():
                 return base
     except Exception:
@@ -80,8 +78,6 @@ def _env_file_candidates(root: Path) -> list[Path]:
     return [
         root / ".env",
         root / "runner" / ".env",
-        root / "spider" / "spider" / ".env",
-        root / "spider" / ".env",
     ]
 
 
@@ -141,10 +137,11 @@ def ensure_required_env() -> None:
     missing: list[str] = []
     if not (os.getenv("NODE_ID") or "").strip():
         missing.append("NODE_ID")
-    templates_root_raw = (os.getenv("TEMPLATES_ROOT") or "").strip()
+    templates_root_raw = (os.getenv("RUNNER_TEMPLATES_ROOT") or os.getenv("TEMPLATES_ROOT") or "").strip()
     default_templates_root = (find_project_root() / "engineer" / "templates" / "templates").resolve()
     if not templates_root_raw and default_templates_root.is_dir():
         templates_root_raw = str(default_templates_root)
+        os.environ.setdefault("RUNNER_TEMPLATES_ROOT", templates_root_raw)
         os.environ.setdefault("TEMPLATES_ROOT", templates_root_raw)
     if not templates_root_raw:
         missing.append("TEMPLATES_ROOT")
@@ -159,6 +156,7 @@ def ensure_required_env() -> None:
         templates_root = (find_project_root() / templates_root).resolve()
     if not templates_root.is_dir() and default_templates_root.is_dir():
         templates_root = default_templates_root
+        os.environ["RUNNER_TEMPLATES_ROOT"] = str(templates_root)
         os.environ["TEMPLATES_ROOT"] = str(templates_root)
     if not templates_root.is_dir():
         raise SystemExit("[FATAL] TEMPLATES_ROOT khong ton tai: %s" % templates_root)
@@ -211,6 +209,16 @@ class RunnerEnv:
         self.runner_registration_interval_sec = max(10.0, _env_float("RUNNER_REGISTRATION_INTERVAL_SEC", 30.0))
         self.runner_label = _env("RUNNER_LABEL", self.node_id)
         self.runner_host = _env("RUNNER_HOST", os.getenv("COMPUTERNAME", ""))
+        self.telegram_error_alerts_enabled = _env_bool("RUNNER_TELEGRAM_ERROR_ALERTS_ENABLED", True)
+        self.telegram_error_bot_token = _env("RUNNER_TELEGRAM_BOT_TOKEN", _env("TELEGRAM_BOT_TOKEN"))
+        self.telegram_error_chat_id = _env(
+            "RUNNER_TELEGRAM_ERROR_CHAT_ID",
+            _env("TELEGRAM_GROUP_REPORT_ID", _env("TELEGRAM_CHAT_ID", "-1003742123017")),
+        )
+        self.telegram_error_tls_verify = _env_bool("RUNNER_TELEGRAM_ERROR_TLS_VERIFY", True)
+        self.telegram_error_timeout_sec = max(0.2, _env_float("RUNNER_TELEGRAM_ERROR_TIMEOUT_SEC", 1.5))
+        self.telegram_error_dedupe_sec = max(0.0, _env_float("RUNNER_TELEGRAM_ERROR_DEDUPE_SEC", 60.0))
+        self.telegram_error_max_text_chars = max(500, _env_int("RUNNER_TELEGRAM_ERROR_MAX_TEXT_CHARS", 3500))
         # Writer/master URL only (BOT_COMMAND_QUEUE_REDIS_URL overrides REDIS_URL). Do not point at a read replica.
         _bcq = _env("BOT_COMMAND_QUEUE_REDIS_URL")
         _ru = _env("REDIS_URL")
@@ -246,30 +254,60 @@ class RunnerEnv:
         self.verification_dispatch_poll_sec = max(0.1, _env_float("RUNNER_VERIFICATION_DISPATCH_POLL_SEC", 0.2))
         self.verification_callback_retry_sec = max(1.0, _env_float("RUNNER_VERIFICATION_CALLBACK_RETRY_SEC", 5.0))
         self.verification_callback_max_attempts = max(1, _env_int("RUNNER_VERIFICATION_CALLBACK_MAX_ATTEMPTS", 30))
+        self.verification_use_template = _env_bool("RUNNER_VERIFICATION_USE_TEMPLATE", False)
+        self.verification_template_slot_id = _env("RUNNER_VERIFICATION_TEMPLATE_SLOT_ID", "template") or "template"
         self.verification_subprocess_enabled = _env_bool("RUNNER_VERIFICATION_SUBPROCESS_ENABLED", True)
         self.verification_warm_attach_enabled = _env_bool("RUNNER_VERIFICATION_WARM_ATTACH_ENABLED", True)
         self.verification_warm_attach_timeout_sec = max(1.0, _env_float("RUNNER_VERIFICATION_WARM_ATTACH_TIMEOUT_SEC", 3.0))
+        self.template_verification_worker_enabled = _env_bool(
+            "RUNNER_TEMPLATE_VERIFICATION_WORKER_ENABLED",
+            self.verification_use_template,
+        )
+        self.template_verification_no_kill = _env_bool("RUNNER_TEMPLATE_VERIFICATION_NO_KILL", True)
+        self.template_terminal_lock_timeout_sec = max(0.2, _env_float("RUNNER_TEMPLATE_TERMINAL_LOCK_TIMEOUT_SEC", 7.0))
+        self.template_terminal_lock_stale_sec = max(15.0, _env_float("RUNNER_TEMPLATE_TERMINAL_LOCK_STALE_SEC", 120.0))
+        self.slot_worker_owns_mt5 = _env_bool("RUNNER_SLOT_WORKER_OWNS_MT5", True)
+        self.slot_adapter_sidecar_enabled = _env_bool("RUNNER_SLOT_ADAPTER_SIDECAR_ENABLED", not self.slot_worker_owns_mt5)
+        self.slot_terminal_lock_timeout_sec = max(0.2, _env_float("RUNNER_SLOT_TERMINAL_LOCK_TIMEOUT_SEC", 15.0))
+        self.slot_terminal_lock_stale_sec = max(15.0, _env_float("RUNNER_SLOT_TERMINAL_LOCK_STALE_SEC", 300.0))
+        self.require_ipc_ready_for_start = _env_bool("RUNNER_REQUIRE_IPC_READY_FOR_START", True)
+        self.strict_db_credential_source = _env_bool("RUNNER_STRICT_DB_CREDENTIAL_SOURCE", True)
+        self.allow_legacy_slot_credential_fallback = _env_bool(
+            "ALLOW_LEGACY_SLOT_CREDENTIAL_FALLBACK",
+            _env_bool("RUNNER_ALLOW_LEGACY_SLOT_CREDENTIAL_FALLBACK", False),
+        )
+        self.runtime_secret_ttl_sec = max(30.0, _env_float("RUNNER_RUNTIME_SECRET_TTL_SEC", 600.0))
+        self.ipc_ready_freshness_sec = max(0.0, _env_float("RUNNER_IPC_READY_FRESHNESS_SEC", 3600.0))
+        self.require_resident_worker_for_start = _env_bool("RUNNER_REQUIRE_RESIDENT_WORKER_FOR_START", True)
+        self.resident_worker_freshness_sec = max(0.0, _env_float("RUNNER_RESIDENT_WORKER_FRESHNESS_SEC", 120.0))
+        # Verification through an interactive MT5 template terminal is log-driven.
+        # A 5-6s timeout is too short for first-run/warm terminal lanes and causes
+        # silent terminals to be misreported before MT5 can emit account auth logs.
+        verification_terminal_log_timeout_floor_sec = 20.0
         self.verification_terminal_log_timeout_sec = max(
-            1.0,
-            _env_float("RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC", 20.0),
+            verification_terminal_log_timeout_floor_sec,
+            _env_float("RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC", verification_terminal_log_timeout_floor_sec),
         )
         verification_subprocess_timeout_floor_sec = max(
-            5.0,
+            26.0,
             self.verification_warm_attach_timeout_sec + 2.0,
             self.verification_terminal_log_timeout_sec + 6.0,
         )
         verification_subprocess_timeout_default_sec = max(20.0, verification_subprocess_timeout_floor_sec)
         verification_subprocess_timeout_default_cap_sec = max(26.0, verification_subprocess_timeout_default_sec)
         self.verification_subprocess_timeout_cap_sec = max(
-            1.0,
+            verification_subprocess_timeout_floor_sec,
             _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_CAP_SEC", verification_subprocess_timeout_default_cap_sec),
         )
         self.verification_subprocess_timeout_sec = min(
             self.verification_subprocess_timeout_cap_sec,
-            max(1.0, _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", verification_subprocess_timeout_default_sec)),
+            max(
+                verification_subprocess_timeout_floor_sec,
+                _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", verification_subprocess_timeout_default_sec),
+            ),
         )
         self.verification_hard_cap_sec = max(
-            1.0,
+            verification_subprocess_timeout_floor_sec,
             _env_float("RUNNER_VERIFICATION_HARD_CAP_SEC", self.verification_subprocess_timeout_sec),
         )
         self.verification_execution_timeout_sec = max(10.0, _env_float("RUNNER_VERIFICATION_TIMEOUT_SEC", 180.0))
@@ -303,13 +341,34 @@ class RunnerEnv:
         self.redis_reclaim_batch = max(1, _env_int("MT5_RECLAIM_BATCH", 25))
         self.redis_reclaim_enabled = _env_bool("MT5_RECLAIM_ENABLED", True)
 
-        self.max_slots = max(1, _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", 70)))
+        self.runner_id = _env("RUNNER_ID", _env("NODE_ID", self.node_id))
+        self.runner_broker = _env("RUNNER_BROKER")
+        self.max_slots = max(1, _env_int("RUNNER_MAX_SLOTS", _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", 70))))
         self.scale_vps_redirect_at = max(1, min(self.max_slots, _env_int("RUNNER_SCALE_REDIRECT_AT", min(self.max_slots, 13))))
         self.scale_vps_hard_limit = max(
             self.scale_vps_redirect_at,
             min(self.max_slots, _env_int("RUNNER_SCALE_HARD_LIMIT", self.max_slots)),
         )
         self.scale_vps_enforce_redirect = _env_bool("RUNNER_SCALE_ENFORCE_REDIRECT", True)
+        explicit_always_on_slots = _slot_ids_from_csv(_env("RUNNER_ALWAYS_ON_SLOT_IDS"), self.max_slots)
+        self.always_on_slot_count = max(
+            0,
+            min(self.max_slots, _env_int("RUNNER_ALWAYS_ON_SLOT_COUNT", 0)),
+        )
+        self.always_on_slots_enabled = _env_bool(
+            "RUNNER_ALWAYS_ON_SLOTS_ENABLED",
+            bool(explicit_always_on_slots or self.always_on_slot_count),
+        )
+        self.always_on_slot_ids = tuple(
+            explicit_always_on_slots
+            if self.always_on_slots_enabled and explicit_always_on_slots
+            else (
+                _slot_ids_from_count(self.always_on_slot_count, self.max_slots)
+                if self.always_on_slots_enabled
+                else []
+            )
+        )
+        self._always_on_slot_id_set = frozenset(self.always_on_slot_ids)
         self.warm_pool_size = max(0, _env_int("WARM_POOL_SIZE", 3))
         self.warm_pool_refill_sec = max(1, _env_int("WARM_POOL_REFILL_SEC", 5))
         self.warm_pool_initial_delay_sec = max(0, _env_int("WARM_POOL_INITIAL_DELAY_SEC", 2))
@@ -341,19 +400,44 @@ class RunnerEnv:
             "Asia/Ho_Chi_Minh",
         )
         default_slots_dir = str((find_project_root() / "engineer" / "slots").resolve())
-        self.mt5_instances_dir = _env("MT5_INSTANCES_DIR", default_slots_dir)
+        slots_root = _env("RUNNER_SLOTS_ROOT", _env("MT5_INSTANCES_DIR", default_slots_dir))
+        self.runner_slots_root = str(_resolve_config_path(slots_root, default_slots_dir))
+        self.mt5_instances_dir = self.runner_slots_root
         default_templates_root = (find_project_root() / "engineer" / "templates" / "templates").resolve()
-        templates_root = _env("TEMPLATES_ROOT", str(default_templates_root))
+        templates_root = _env("RUNNER_TEMPLATES_ROOT", _env("TEMPLATES_ROOT", str(default_templates_root)))
         try:
-            templates_root_path = Path(templates_root).expanduser()
-            if not templates_root_path.is_absolute():
-                templates_root_path = (find_project_root() / templates_root_path).resolve()
+            templates_root_path = _resolve_config_path(templates_root, str(default_templates_root))
             if not templates_root_path.is_dir() and default_templates_root.is_dir():
                 templates_root_path = default_templates_root
             self.templates_root = str(templates_root_path)
         except Exception:
             self.templates_root = templates_root
-        self.session_shard_id = current_shard_name(_env("SESSION_SHARD_ID") or _env("HETHONGSPIDER_MT5_SHARD_NAME"))
+        self.runner_templates_root = self.templates_root
+        self.runner_packages_root = str(
+            _resolve_config_path(
+                _env("RUNNER_PACKAGES_ROOT", str((find_project_root() / "engineer" / "packages").resolve())),
+                str((find_project_root() / "engineer" / "packages").resolve()),
+            )
+        )
+        self.runner_verify_root = str(
+            _resolve_config_path(
+                _env("RUNNER_VERIFY_ROOT", str((find_project_root() / "engineer" / "verify").resolve())),
+                str((find_project_root() / "engineer" / "verify").resolve()),
+            )
+        )
+        self.runner_ops_root = str(
+            _resolve_config_path(
+                _env("RUNNER_OPS_ROOT", str((find_project_root() / "ops").resolve())),
+                str((find_project_root() / "ops").resolve()),
+            )
+        )
+        self.runner_verify_workers_per_broker = max(0, _env_int("RUNNER_VERIFY_WORKERS_PER_BROKER", 0))
+        self.runner_interactive_session_required = _env_bool("RUNNER_INTERACTIVE_SESSION_REQUIRED", True)
+        self.template_terminal_path = _env(
+            "RUNNER_TEMPLATE_TERMINAL_PATH",
+            str((Path(self.templates_root).resolve() / "terminal64.exe").resolve()),
+        )
+        self.session_shard_id = current_shard_name(_env("SESSION_SHARD_ID") or _env("CNTX_MT5_SHARD_NAME"))
         self.session_shard_manifest_path = str(default_manifest_path()) if self.session_shard_id else _env("SESSION_SHARD_MANIFEST_PATH")
         self.session_shard_target_session_id = shard_target_session_id(
             self.session_shard_id,
@@ -401,9 +485,14 @@ class RunnerEnv:
         self.verification_mt5_init_retry_count = max(0, _env_int("RUNNER_VERIFICATION_MT5_INIT_RETRY_COUNT", 1))
         self.mt5_connect_timeout_sec = max(5.0, _env_float("MT5_CONNECT_TIMEOUT_SEC", 30.0))
         self.mt5_auto_recovery_enabled = _env_bool("RUNNER_MT5_AUTO_RECOVERY_ENABLED", True)
+        self.mt5_recover_fatal_runtime_state = _env_bool("RUNNER_MT5_RECOVER_FATAL_RUNTIME_STATE", False)
         self.mt5_auto_recovery_poll_sec = max(1.0, _env_float("RUNNER_MT5_AUTO_RECOVERY_POLL_SEC", 5.0))
         self.mt5_recovery_cooldown_sec = max(5.0, _env_float("RUNNER_MT5_RECOVERY_COOLDOWN_SEC", 15.0))
         self.mt5_recovery_max_attempts = max(1, _env_int("RUNNER_MT5_RECOVERY_MAX_ATTEMPTS", 3))
+        self.mt5_recovery_boot_timeout_sec = max(
+            self.mt5_boot_timeout_sec,
+            _env_float("RUNNER_MT5_RECOVERY_BOOT_TIMEOUT_SEC", max(240.0, self.mt5_boot_timeout_sec * 4.0)),
+        )
         self.bot_snapshot_sec = max(0.0, _env_float("RUNNER_BOT_SNAPSHOT_SEC", 30.0))
         self.prepared_session_ttl_sec = max(0.0, _env_float("PREPARED_SESSION_TTL_SEC", _env_float("MT5_PREPARED_HOLD_SEC", 300.0)))
         self.mt5_warm_server = _env("MT5_WARM_SERVER")
@@ -416,12 +505,20 @@ class RunnerEnv:
         self.kill_terminal_on_stop = False
         self.kill_terminal_on_detach = _env_bool("KILL_TERMINAL_ON_DETACH", False)
         self.kill_terminal_on_profile_purge = _env_bool("KILL_TERMINAL_ON_PROFILE_PURGE", True)
+        self.no_parking_mode = _env_bool("NO_PARKING_MODE", False)
+        self.parking_enabled = _env_bool("PARKING_ENABLED", True)
+        self.parking_on_soft_detach = _env_bool("PARKING_ON_SOFT_DETACH", True)
+        self.parking_disable_algo = _env_bool("PARKING_DISABLE_ALGO", True)
+        self.parking_allow_trading = _env_bool("PARKING_ALLOW_TRADING", False)
+        self.parking_login = _env_int("PARKING_LOGIN", 0)
+        self.parking_password = _env("PARKING_PASSWORD")
+        self.parking_server = _env("PARKING_SERVER")
 
         # SaaS: prepare_account does not open MT5 by default; set PREPARE_ACCOUNT_LEGACY_MT5=1 to restore old spawn.
         self.prepare_account_legacy_mt5 = _env_bool("PREPARE_ACCOUNT_LEGACY_MT5", False)
 
-        self.spider_root = Path(_env("SPIDER_ROOT", str(find_project_root()))).resolve()
-        default_bot_trading_root = (find_project_root().parent / "bot-trading").resolve()
+        self.cntx_root = Path(_env("CNTX_ROOT", str(find_project_root()))).resolve()
+        default_bot_trading_root = (find_project_root() / "bot-trading").resolve()
         self.bot_trading_root = str(Path(_env("BOT_TRADING_ROOT", str(default_bot_trading_root))).expanduser().resolve())
         self.runner_bot_catalog_enabled = _env_bool("RUNNER_BOT_CATALOG_ENABLED", True)
         # XAU-60 is retired from the product catalog by default. Keep this as a config list so
@@ -434,9 +531,14 @@ class RunnerEnv:
         env_storage = _env("RUNNER_STORAGE_DIR")
         self.storage_dir = Path(env_storage).resolve() if env_storage else (app_dir / "storage").resolve()
         self.storage_dir.mkdir(parents=True, exist_ok=True)
+        env_runtime_secrets = _env("RUNNER_RUNTIME_SECRETS_DIR")
+        self.runtime_secrets_dir = (
+            Path(env_runtime_secrets).resolve() if env_runtime_secrets else (self.storage_dir / "runtime_secrets").resolve()
+        )
 
         (self.storage_dir / "pending_jobs").mkdir(parents=True, exist_ok=True)
         (self.storage_dir / "active_jobs").mkdir(parents=True, exist_ok=True)
+        self.runtime_secrets_dir.mkdir(parents=True, exist_ok=True)
         (self.storage_dir / "warm_inbox").mkdir(parents=True, exist_ok=True)
         (self.storage_dir / "prepared_inbox").mkdir(parents=True, exist_ok=True)
         (self.storage_dir / "detach_signals").mkdir(parents=True, exist_ok=True)
@@ -466,6 +568,11 @@ class RunnerEnv:
     @property
     def logs_dir(self) -> Path:
         return self._logs_dir
+
+    def slot_is_always_on(self, slot_id: Any) -> bool:
+        if not bool(getattr(self, "always_on_slots_enabled", False)):
+            return False
+        return slot_storage_id(slot_id) in getattr(self, "_always_on_slot_id_set", frozenset())
 
     def pending_jobs_dir(self) -> Path:
         return (self.storage_dir / "pending_jobs").resolve()

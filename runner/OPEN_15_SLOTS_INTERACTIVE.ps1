@@ -46,7 +46,7 @@ $effectiveSuffix = Get-EffectiveShardSuffix
 $pausePath = Get-SuffixedPath -BasePath (Join-Path $repoRoot "logs\\warm_guard.pause") -Suffix $effectiveSuffix
 $sessionPolicyPath = Get-SuffixedPath -BasePath (Join-Path $repoRoot "logs\\mt5_session_policy.json") -Suffix $effectiveSuffix
 
-function Resolve-SpiderPath {
+function Resolve-CntxPath {
     param(
         [string[]]$Candidates
     )
@@ -61,20 +61,20 @@ function Resolve-SpiderPath {
     return $null
 }
 
-function Resolve-SpiderPython {
+function Resolve-CntxPython {
     param(
         [string]$RepoRoot
     )
     $candidatePaths = @(
-        $env:SPIDER_PYTHON,
-        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python312\\python.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python311\\python.exe"),
+        $env:CNTX_PYTHON,
         (Join-Path $RepoRoot ".venv\\Scripts\\python.exe"),
         (Join-Path $RepoRoot "venv\\Scripts\\python.exe"),
-        (Join-Path (Split-Path $RepoRoot -Parent) "venv\\Scripts\\python.exe")
+        (Join-Path (Split-Path $RepoRoot -Parent) "venv\\Scripts\\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python312\\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python311\\python.exe")
     )
     foreach ($candidate in $candidatePaths) {
-        $resolved = Resolve-SpiderPath @($candidate)
+        $resolved = Resolve-CntxPath @($candidate)
         if (-not $resolved) {
             continue
         }
@@ -92,7 +92,7 @@ function Resolve-SpiderPython {
         }
     }
 
-    throw "Khong tim thay python.exe tuong thich (>= 3.11). Hay set SPIDER_PYTHON den Python 3.11+."
+    throw "Khong tim thay python.exe tuong thich (>= 3.11). Hay set CNTX_PYTHON den Python 3.11+."
 }
 
 function Set-WarmGuardPause {
@@ -123,9 +123,9 @@ function Set-MT5SessionPolicy {
     )
     $sessionId = (Get-Process -Id $PID).SessionId
     if ($sessionId -le 0) {
-        throw "hethongspider yeu cau MT5 warm pool chi duoc chay trong interactive session > 0. Session hien tai: $sessionId"
+        throw "CNTx labs yeu cau MT5 warm pool chi duoc chay trong interactive session > 0. Session hien tai: $sessionId"
     }
-    $env:HETHONGSPIDER_MT5_TARGET_SESSION_ID = [string]$sessionId
+    $env:CNTX_MT5_TARGET_SESSION_ID = [string]$sessionId
     $parent = Split-Path $sessionPolicyPath -Parent
     if (-not (Test-Path $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
@@ -148,10 +148,10 @@ $env:MT5_WARM_CHART_MAX_BARS = [string]$WarmChartMaxBars
 $env:MT5_WARM_OBSERVATION_UI_ENABLED = "0"
 if (-not [string]::IsNullOrWhiteSpace($ShardName)) {
     $env:SESSION_SHARD_ID = $ShardName
-    $env:HETHONGSPIDER_MT5_SHARD_NAME = $ShardName
+    $env:CNTX_MT5_SHARD_NAME = $ShardName
 }
 if (-not [string]::IsNullOrWhiteSpace($effectiveSuffix)) {
-    $env:HETHONGSPIDER_MT5_REPORT_SUFFIX = $effectiveSuffix
+    $env:CNTX_MT5_REPORT_SUFFIX = $effectiveSuffix
 }
 if (-not [string]::IsNullOrWhiteSpace($SessionShardManifestPath)) {
     $env:SESSION_SHARD_MANIFEST_PATH = $SessionShardManifestPath
@@ -178,7 +178,18 @@ finally {
     Pop-Location
 }
 
-$slotsRoot = "C:\hethongspider\spider-windows\engineer\slots"
+$slotsRoot = Join-Path $repoRoot "engineer\slots"
+$minimizeScript = Join-Path $runnerRoot "MINIMIZE_MT5_SLOTS.ps1"
+if (Test-Path $minimizeScript) {
+    $minimizeArgs = @{
+        Slots = $Slots
+        SlotsRoot = $slotsRoot
+    }
+    if (-not [string]::IsNullOrWhiteSpace($SlotIds)) {
+        $minimizeArgs["SlotIds"] = $SlotIds
+    }
+    & $minimizeScript @minimizeArgs
+}
 Write-Host ""
 Write-Host "Current runner-owned MT5 terminals:"
 Get-CimInstance Win32_Process |

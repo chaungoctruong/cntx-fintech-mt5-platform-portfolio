@@ -255,6 +255,9 @@ def recover_mt5_jobs_once(env, mgr, log, state: dict[str, Any]) -> int:
     job.update(
         {
             "pid": 0,
+            "worker_pid": 0,
+            "launcher_pid": 0,
+            "runtime_worker_pid": 0,
             "spawn_pending": True,
             "spawn_requested_at": rescue_ts,
             "runtime_state": "rescue_pending",
@@ -277,6 +280,8 @@ def recover_mt5_jobs_once(env, mgr, log, state: dict[str, Any]) -> int:
     job.update(
         {
             "pid": new_pid,
+            "worker_pid": new_pid,
+            "launcher_pid": new_pid,
             "started_at": time.time(),
             "spawn_pending": False,
             "runtime_state": "bootstrapping",

@@ -6,25 +6,25 @@ from pathlib import Path
 
 _PKG = Path(__file__).resolve().parent
 APP_DIR: str = str(_PKG.parents[2])
-_DEFAULT_SPIDER_ROOT = str(_PKG.parents[3])
+_DEFAULT_CNTX_ROOT = str(_PKG.parents[3])
 
 try:
     from shared.config import RunnerEnv
 
     _cfg = RunnerEnv()
-    SPIDER_ROOT: str = str(_cfg.spider_root)
+    CNTX_ROOT: str = str(_cfg.cntx_root)
 except Exception:
-    SPIDER_ROOT = _DEFAULT_SPIDER_ROOT
+    CNTX_ROOT = _DEFAULT_CNTX_ROOT
 
 
 def bootstrap_sys_path() -> None:
-    if SPIDER_ROOT not in sys.path:
-        sys.path.insert(0, SPIDER_ROOT)
+    if CNTX_ROOT not in sys.path:
+        sys.path.insert(0, CNTX_ROOT)
     if APP_DIR not in sys.path:
         sys.path.insert(0, APP_DIR)
 
 
-def resolve_spider_root() -> str:
+def resolve_cntx_root() -> str:
     try:
         from shared.config import RunnerEnv, find_project_root
 
@@ -32,17 +32,17 @@ def resolve_spider_root() -> str:
         if project_root.is_dir():
             return str(project_root)
         cfg = RunnerEnv()
-        root = getattr(cfg, "spider_root", None)
+        root = getattr(cfg, "cntx_root", None)
         if root:
             p = Path(root).resolve()
             if p.is_dir():
                 return str(p)
     except Exception:
         pass
-    return _DEFAULT_SPIDER_ROOT
+    return _DEFAULT_CNTX_ROOT
 
 
-def ensure_spider_root_on_path(root: str) -> None:
+def ensure_cntx_root_on_path(root: str) -> None:
     if root in sys.path:
         sys.path.remove(root)
     sys.path.insert(0, root)
@@ -51,8 +51,8 @@ def ensure_spider_root_on_path(root: str) -> None:
 def runner_root_path() -> Path:
     return _PKG.parents[3]
 
-_resolve_spider_root = resolve_spider_root
-_ensure_spider_root_on_path = ensure_spider_root_on_path
+_resolve_cntx_root = resolve_cntx_root
+_ensure_cntx_root_on_path = ensure_cntx_root_on_path
 bootstrap_sys_path()
 
 from .context import StrategyContext, _StreamToLogger
@@ -77,20 +77,44 @@ from .mt5_core import (
     _spawn_mt5_subprocess,
     _wait_for_broker_connection,
 )
-from .run_main import run_bot
 from .slot_health import _mark_slot_unhealthy
-from .strategy import _run_strategy
-from .warm_pool import _warm_inbox_wants_cold_start, run_slot_inbox_loop, run_warm_loop
+
+
+def __getattr__(name: str):
+    """Load heavy bot runtime modules only when their public API is requested.
+
+    Resident provisioning/health workers import `mt5_core` but must not pull
+    strategy dependencies such as python-dotenv.  START_BOT still gets the same
+    public objects through lazy imports when it actually needs them.
+    """
+
+    if name == "run_bot":
+        from .run_main import run_bot
+
+        return run_bot
+    if name == "_run_strategy":
+        from .strategy import _run_strategy
+
+        return _run_strategy
+    if name in {"_warm_inbox_wants_cold_start", "run_slot_inbox_loop", "run_warm_loop"}:
+        from .warm_pool import _warm_inbox_wants_cold_start, run_slot_inbox_loop, run_warm_loop
+
+        return {
+            "_warm_inbox_wants_cold_start": _warm_inbox_wants_cold_start,
+            "run_slot_inbox_loop": run_slot_inbox_loop,
+            "run_warm_loop": run_warm_loop,
+        }[name]
+    raise AttributeError(name)
 
 __all__ = [
     "APP_DIR",
-    "SPIDER_ROOT",
+    "CNTX_ROOT",
     "StrategyContext",
     "_StreamToLogger",
     "_clear_warm_registry_file",
     "_detach_signal_watcher",
     "_emit_ready_or_prepared",
-    "_ensure_spider_root_on_path",
+    "_ensure_cntx_root_on_path",
     "_heartbeat_extra_from_job",
     "_heartbeat_loop",
     "_hold_prepared_session",
@@ -99,7 +123,7 @@ __all__ = [
     "_mt5_init_error_code",
     "_perform_soft_detach_cleanup",
     "_push_event",
-    "_resolve_spider_root",
+    "_resolve_cntx_root",
     "_run_strategy",
     "_safe_mt5_init",
     "_safe_mt5_init_with_retry",
@@ -113,8 +137,8 @@ __all__ = [
     "_write_detach_ack_file",
     "_write_warm_registry_file",
     "bootstrap_sys_path",
-    "resolve_spider_root",
-    "ensure_spider_root_on_path",
+    "resolve_cntx_root",
+    "ensure_cntx_root_on_path",
     "runner_root_path",
     "run_bot",
     "run_slot_inbox_loop",

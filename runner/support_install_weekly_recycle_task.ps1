@@ -1,5 +1,5 @@
 param(
-    [string]$TaskName = "SpiderRunnerWeeklyRecycle",
+    [string]$TaskName = "CntxRunnerWeeklyRecycle",
     [int]$Slots = 15,
     [string]$StartTime = "05:00",
     [string[]]$DaysOfWeek = @("Saturday", "Sunday"),
@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 $runnerRoot = (Resolve-Path (Join-Path $PSScriptRoot ".")).Path
 $repoRoot = (Resolve-Path (Join-Path $runnerRoot "..")).Path
 
-function Resolve-SpiderPath {
+function Resolve-CntxPath {
     param(
         [string[]]$Candidates
     )

@@ -27,6 +27,7 @@ try:
     )
     from shared.event_contract import normalize_slot_id
     from shared.logger import get_slot_logger
+    from shared.mt5_credential_state import detect_dirty_mt5_credential_state
     from runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
 except Exception:
     from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
@@ -41,6 +42,7 @@ except Exception:
     )
     from runner.app.shared.event_contract import normalize_slot_id
     from runner.app.shared.logger import get_slot_logger
+    from runner.app.shared.mt5_credential_state import detect_dirty_mt5_credential_state
     from runner.app.runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
 
 try:
@@ -153,6 +155,9 @@ class SlotAdapterWorker:
         allowed, reason = self._real_mt5_gate()
         if not allowed:
             return False, reason
+        credential_state = detect_dirty_mt5_credential_state(self.terminal_path)
+        if credential_state.is_dirty:
+            return False, f"mt5_dirty_credential_state:{credential_state.status}"
         try:
             if bool(mt5.initialize(path=self.terminal_path, portable=True)):
                 return True, ""

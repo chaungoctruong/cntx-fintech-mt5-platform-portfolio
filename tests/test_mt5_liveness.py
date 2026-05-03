@@ -309,6 +309,59 @@ class MT5LivenessTests(unittest.TestCase):
             self.assertEqual(report.observed_deployment_id, "dep-other")
             self.assertEqual(report.recycle.scope, "deployment")
 
+    def test_fatal_runtime_state_is_degraded_without_auto_recycle_by_default(self) -> None:
+        with runner_test_env() as (env, _root):
+            now = 6000.0
+            record = self._build_record()
+            active_job = {
+                "slot_id": "slot_01",
+                "account_id": "acc-01",
+                "deployment_id": "dep-01",
+                "pid": 3210,
+                "terminal_path": record.terminal_path,
+                "runtime_state": "fatal_strategy_load_failed",
+                "updated_at": now - 2.0,
+            }
+            self._write_json(env.active_jobs_dir() / "acc-01.json", active_job)
+
+            watchdog = MT5TerminalLivenessWatchdog(
+                env,
+                process_probe=FakeProcessProbe(alive_pids={3210}, running_paths={record.terminal_path}),
+                now_fn=lambda: now,
+            )
+            report = watchdog.inspect_record(record)
+
+            self.assertEqual(report.state, MT5LivenessState.DEGRADED)
+            self.assertEqual(report.reason, "runtime_state_fatal")
+            self.assertFalse(report.should_recycle)
+            self.assertFalse(report.details["fatal_runtime_auto_recovery_enabled"])
+
+    def test_fatal_runtime_state_can_opt_into_auto_recycle(self) -> None:
+        with runner_test_env(extra_env={"RUNNER_MT5_RECOVER_FATAL_RUNTIME_STATE": "1"}) as (env, _root):
+            now = 6100.0
+            record = self._build_record()
+            active_job = {
+                "slot_id": "slot_01",
+                "account_id": "acc-01",
+                "deployment_id": "dep-01",
+                "pid": 3210,
+                "terminal_path": record.terminal_path,
+                "runtime_state": "fatal_mt5_terminal_not_running",
+                "updated_at": now - 2.0,
+            }
+            self._write_json(env.active_jobs_dir() / "acc-01.json", active_job)
+
+            watchdog = MT5TerminalLivenessWatchdog(
+                env,
+                process_probe=FakeProcessProbe(alive_pids=set(), running_paths=set()),
+                now_fn=lambda: now,
+            )
+            report = watchdog.inspect_record(record)
+
+            self.assertEqual(report.state, MT5LivenessState.BROKEN)
+            self.assertTrue(report.should_recycle)
+            self.assertTrue(report.details["fatal_runtime_auto_recovery_enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

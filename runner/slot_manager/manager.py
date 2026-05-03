@@ -13,6 +13,7 @@ except Exception:  # pragma: no cover - Python/tzdata fallback.
     ZoneInfo = None
 
 from runner.app.interactive_mt5_handoff import load_launch_response, write_launch_request
+from runner.app.shared.runner_paths import canonical_broker_name
 from runner.models.slot_runtime import (
     RunnerProfileClass,
     SlotBinding,
@@ -181,20 +182,11 @@ class SlotManager:
     def metrics_snapshot(self) -> dict[str, Any]:
         from runner.monitoring.log_metrics import LogMetricsCollector
 
+        self._refresh_records_from_store()
         records = self.list_records()
         observed_at = time.time()
         recent_recovery_window_sec = max(60.0, float(getattr(self._env, "mt5_recovery_cooldown_sec", 15.0)) * 4.0)
         counts = LogMetricsCollector().collect(records)
-        counts["scale_vps"] = evaluate_scale_vps(
-            records=records,
-            runner_id=self._runner_id,
-            max_slots=self._env.max_slots,
-            soft_redirect_at=self._env.scale_vps_redirect_at,
-            hard_limit=self._env.scale_vps_hard_limit,
-        )
-        counts["accepting_new_accounts"] = bool(counts["scale_vps"].get("accepting_new_accounts"))
-        counts["shift_to_other_vps"] = bool(counts["scale_vps"].get("shift_to_other_vps"))
-        counts["sticky_reuse_only"] = bool(counts["scale_vps"].get("sticky_reuse_only"))
         counts["slot_inventory"] = [
             slot_inventory_entry(
                 record,
@@ -204,6 +196,32 @@ class SlotManager:
             for record in records
         ]
         counts["slots_registered"] = len(counts["slot_inventory"])
+        counts["slots_start_eligible"] = sum(1 for item in counts["slot_inventory"] if bool(item.get("start_eligible")))
+        counts["slots_ipc_ready"] = sum(1 for item in counts["slot_inventory"] if bool(item.get("ipc_ready")))
+        counts["scale_vps"] = evaluate_scale_vps(
+            records=records,
+            runner_id=self._runner_id,
+            max_slots=self._env.max_slots,
+            soft_redirect_at=self._env.scale_vps_redirect_at,
+            hard_limit=self._env.scale_vps_hard_limit,
+        )
+        if bool(getattr(self._env, "require_ipc_ready_for_start", True)) and int(counts["slots_start_eligible"]) <= 0:
+            counts["scale_vps"].update(
+                {
+                    "accepting_new_accounts": False,
+                    "shift_to_other_vps": True,
+                    "allow_start_on_this_runner": False,
+                    "reason": "no_ipc_ready_start_slots",
+                    "eligible_start_slots": 0,
+                    "ipc_ready_slots": int(counts["slots_ipc_ready"]),
+                }
+            )
+        else:
+            counts["scale_vps"]["eligible_start_slots"] = int(counts["slots_start_eligible"])
+            counts["scale_vps"]["ipc_ready_slots"] = int(counts["slots_ipc_ready"])
+        counts["accepting_new_accounts"] = bool(counts["scale_vps"].get("accepting_new_accounts"))
+        counts["shift_to_other_vps"] = bool(counts["scale_vps"].get("shift_to_other_vps"))
+        counts["sticky_reuse_only"] = bool(counts["scale_vps"].get("sticky_reuse_only"))
         counts["mt5_recovery"] = {
             "enabled": bool(getattr(self._env, "mt5_auto_recovery_enabled", True)),
             "cooldown_sec": float(getattr(self._env, "mt5_recovery_cooldown_sec", 15.0)),
@@ -345,6 +363,7 @@ class SlotManager:
         )
 
     def _candidate_slots(self) -> list[SlotRuntimeRecord]:
+        self._refresh_records_from_store()
         return [self._records[f"slot_{idx:02d}"] for idx in range(1, self._env.max_slots + 1)]
 
     def _recover_stale_inactive_execution_record(
@@ -406,7 +425,7 @@ class SlotManager:
                 continue
             if record.binding.account_id != account_id:
                 continue
-            if record.state in {SlotState.PREPARING, SlotState.VERIFYING, SlotState.READY, SlotState.ACTIVE, SlotState.DEGRADED, SlotState.STOPPING}:
+            if record.state in {SlotState.PREPARING, SlotState.VERIFYING, SlotState.READY, SlotState.ACTIVE, SlotState.RUNNING, SlotState.DEGRADED, SlotState.STOPPING}:
                 return record
         return None
 
@@ -493,8 +512,29 @@ class SlotManager:
         if record.sticky_account_id and record.sticky_account_id != account_id:
             return False
         if self._verification_slot_retry_after(record) > time.time():
-            return False
-        return True
+            return "slot_verification_cooldown"
+        ok, reason = self._ipc_ready_status(record, command)
+        if not ok:
+            return reason
+        return ""
+
+    def _available_for_start(
+        self,
+        record: SlotRuntimeRecord,
+        account_id: str,
+        command: RunnerCommand | None = None,
+    ) -> bool:
+        return not self._start_availability_reason(record, account_id, command)
+
+    @staticmethod
+    def _sticky_credential_matches(record: SlotRuntimeRecord, command: RunnerCommand) -> bool:
+        sticky_login = str(record.metadata.get("sticky_account_login") or "").strip()
+        sticky_server = str(record.metadata.get("sticky_account_server") or "").strip().lower()
+        if not sticky_login and not sticky_server:
+            return True
+        requested_login = str(command.login or "").strip()
+        requested_server = str(command.server or "").strip().lower()
+        return sticky_login == requested_login and sticky_server == requested_server
 
     def _start_unavailable_reason(self, record: SlotRuntimeRecord, account_id: str) -> str:
         if record.state in {SlotState.BROKEN, SlotState.REBUILDING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.ACTIVE, SlotState.STOPPING, SlotState.DEGRADED}:
@@ -567,6 +607,49 @@ class SlotManager:
         )
         return persisted, "slot_registry_file_refresh"
 
+    def _refresh_records_from_store(self) -> None:
+        with self._lock:
+            for idx in range(1, self._env.max_slots + 1):
+                storage_slot_id = f"slot_{idx:02d}"
+                record = self._records.get(storage_slot_id)
+                try:
+                    persisted = self._state_store.load(storage_slot_id)
+                except Exception as exc:
+                    self._log.warning(
+                        "slot_registry_refresh_failed slot=%s source_path=%s err=%s",
+                        slot_contract_id(storage_slot_id),
+                        self._slot_state_source_path(storage_slot_id),
+                        exc,
+                    )
+                    continue
+                if persisted is None:
+                    continue
+                if record is None:
+                    self._records[storage_slot_id] = persisted
+                    continue
+                persisted_updated_at = float(persisted.updated_at or 0.0)
+                record_updated_at = float(record.updated_at or 0.0)
+                persisted_state_version = int(persisted.state_version or 0)
+                record_state_version = int(record.state_version or 0)
+                if persisted_updated_at <= record_updated_at and persisted_state_version <= record_state_version:
+                    continue
+                self._records[storage_slot_id] = persisted
+                self._log.info(
+                    "slot_registry_refreshed slot=%s from_state=%s to_state=%s "
+                    "from_reason=%s to_reason=%s from_updated_at=%s to_updated_at=%s "
+                    "from_state_version=%s to_state_version=%s source_path=%s",
+                    slot_contract_id(storage_slot_id),
+                    record.state.value,
+                    persisted.state.value,
+                    record.last_reason,
+                    persisted.last_reason,
+                    record_updated_at,
+                    persisted_updated_at,
+                    record_state_version,
+                    persisted_state_version,
+                    self._slot_state_source_path(storage_slot_id),
+                )
+
     def _log_verification_gate_reject(
         self,
         *,
@@ -616,11 +699,17 @@ class SlotManager:
         sticky: SlotRuntimeRecord | None = None
         neutral: SlotRuntimeRecord | None = None
         for record in self._candidate_slots():
-            if not self._available_for_start(record, account_id):
+            reject_reason = self._start_availability_reason(record, account_id, command)
+            if reject_reason:
+                reject_reasons.append(reject_reason)
                 continue
             if record.sticky_account_id == account_id:
-                sticky = record
-                break
+                if self._sticky_credential_matches(record, command):
+                    sticky = record
+                    break
+                if reusable is None:
+                    reusable = record
+                continue
             if not record.sticky_account_id and neutral is None:
                 neutral = record
                 continue
@@ -963,7 +1052,18 @@ class SlotManager:
         reason: str,
         plan_payload: dict[str, Any] | None = None,
     ) -> SlotRuntimeRecord:
-        session = self._execution_adapter.start_or_attach(record, timeout_sec=self._env.mt5_boot_timeout_sec)
+        recovery_timeout_sec = max(
+            float(getattr(self._env, "mt5_boot_timeout_sec", 45.0) or 45.0),
+            float(
+                getattr(
+                    self._env,
+                    "mt5_recovery_boot_timeout_sec",
+                    getattr(self._env, "mt5_boot_timeout_sec", 45.0),
+                )
+                or getattr(self._env, "mt5_boot_timeout_sec", 45.0)
+            ),
+        )
+        session = self._execution_adapter.start_or_attach(record, timeout_sec=recovery_timeout_sec)
         with self._lock:
             machine = self._machine(record)
             self._clear_interactive_handoff_metadata(record)
@@ -1595,6 +1695,8 @@ class SlotManager:
                         if deadline_at > 0.0 and time.time() < deadline_at:
                             continue
                         error = str(response.get("error") or "").strip() or timeout_error
+                        if response and not response_is_current:
+                            error = timeout_error
                         record.metadata["interactive_handoff_error"] = error
                         if callable(decorate_failure):
                             decorate_failure(record, error)
@@ -1753,7 +1855,20 @@ class SlotManager:
             if stopped:
                 record.clear_binding(keep_sticky=keep_sticky)
             machine = self._machine(record)
-            machine.transition(SlotState.READY, reason="stop_bot_completed" if stopped else "stop_bot_noop")
+            if (
+                bool(getattr(self._env, "require_resident_worker_for_start", True))
+                and bool(record.metadata.get("resident_worker_owner", False))
+                and bool(record.metadata.get("ipc_ready", False))
+            ):
+                target_state = SlotState.WARM_IDLE
+            else:
+                target_state = (
+                    SlotState.IPC_READY
+                    if bool(getattr(self._env, "require_ipc_ready_for_start", True))
+                    and bool(record.metadata.get("ipc_ready", False))
+                    else SlotState.READY
+                )
+            machine.transition(target_state, reason="stop_bot_completed" if stopped else "stop_bot_noop")
             self._risk_guards.pop(record.slot_id, None)
         self._publish_event(
             RunnerEvent(
@@ -1929,10 +2044,23 @@ class SlotManager:
                     record.metadata["mt5_recovery_status"] = "healthy"
                     record.metadata["mt5_recovery_attempts"] = 0
                     record.metadata["mt5_last_healthy_at"] = now
-                    if record.state == SlotState.DEGRADED:
+                    record.metadata["last_mt5_recovery_error"] = ""
+                    if report.worker_pid:
+                        record.worker_pid = int(report.worker_pid)
+                    if report.terminal_path:
+                        record.terminal_path = report.terminal_path
+                    self._clear_interactive_handoff_metadata(record)
+                    if record.binding and record.state in {SlotState.DEGRADED, SlotState.BROKEN, SlotState.REBUILDING, SlotState.PREPARING, SlotState.READY}:
                         machine = self._machine(record)
-                        target_state = SlotState.ACTIVE if record.binding else SlotState.READY
-                        machine.transition(target_state, reason="mt5_liveness_restored")
+                        if record.state == SlotState.BROKEN:
+                            machine.transition(SlotState.REBUILDING, reason="mt5_liveness_recovered_from_broken")
+                        if record.state in {SlotState.REBUILDING, SlotState.PREPARING}:
+                            machine.transition(SlotState.READY, reason="mt5_liveness_restored_ready")
+                        if record.state in {SlotState.READY, SlotState.DEGRADED}:
+                            machine.transition(SlotState.ACTIVE, reason="mt5_liveness_restored")
+                    elif not record.binding and record.state == SlotState.DEGRADED:
+                        machine = self._machine(record)
+                        machine.transition(SlotState.READY, reason="mt5_liveness_restored")
                     self._state_store.save(record)
                     continue
 
@@ -2006,7 +2134,9 @@ class SlotManager:
                     record.metadata["mt5_recovery_status"] = "handoff_pending"
                     record.metadata["interactive_handoff_pending"] = True
                     record.metadata["interactive_handoff_requested_at"] = time.time()
-                    record.metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline()
+                    record.metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline(
+                        request_type="recover_mt5_slot"
+                    )
                     record.metadata["interactive_handoff_target_session_id"] = result.target_session_id
                     record.metadata["last_mt5_recovery_error"] = ""
                     machine = self._machine(record)

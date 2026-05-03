@@ -422,6 +422,59 @@ def cleanup_mt5_runtime_state(slot_dir: str | Path) -> list[str]:
     return removed
 
 
+def purge_appdata_hashes_for_slot(slot_dir: str | Path) -> list[str]:
+    root = Path(slot_dir).resolve() if slot_dir else Path()
+    if not root.is_dir():
+        return []
+
+    slot_text = str(root).replace("/", "\\").casefold()
+    if "\\hatang\\engineer\\slots\\" not in slot_text:
+        log.warning("Refusing AppData MT5 hash purge outside runner slots: %s", root)
+        return []
+
+    appdata = os.getenv("APPDATA")
+    if not appdata:
+        return []
+
+    terminal_root = Path(appdata) / "MetaQuotes" / "Terminal"
+    if not terminal_root.is_dir():
+        return []
+
+    removed: list[str] = []
+    for child in terminal_root.iterdir():
+        if not child.is_dir():
+            continue
+        origin = child / "origin.txt"
+        if not origin.is_file():
+            continue
+        try:
+            raw = origin.read_bytes()
+        except OSError as exc:
+            log.debug("Could not read MT5 AppData origin %s: %s", origin, exc)
+            continue
+
+        origin_text = ""
+        for encoding in ("utf-8-sig", "utf-16le", "utf-16", "utf-8"):
+            try:
+                origin_text = raw.decode(encoding, errors="ignore")
+                break
+            except Exception:
+                continue
+        origin_text = origin_text.strip().replace("/", "\\").casefold()
+        if slot_text not in origin_text or "\\hatang\\engineer\\slots\\" not in origin_text:
+            continue
+
+        try:
+            _clear_readonly_path(child)
+            shutil.rmtree(child, ignore_errors=True)
+            removed.append(str(child))
+        except OSError as exc:
+            log.debug("Could not purge MT5 AppData hash %s: %s", child, exc)
+        except Exception:
+            continue
+    return removed
+
+
 def _read_ini_text(path: Path) -> str:
     if not path.is_file():
         return ""
@@ -578,7 +631,7 @@ def _build_minimal_startup_profile(
         "[Start]",
         start_experts,
         "Onboarding=0",
-        "Template=1",
+        "Template=0",
         "",
         "[Charts]",
         f"MaxBars={chart_max_bars}",
@@ -697,6 +750,75 @@ def _reset_slot_startup_profile(
         except Exception:
             continue
 
+    return touched
+
+
+def _write_active_login_common_profile(
+    terminal_path: str,
+    *,
+    login: int | str | None,
+    password: str | None,
+    server: str | None,
+) -> list[str]:
+    """Seed active runtime common.ini so MT5 does not stop at first-run login UI."""
+    slot_dir = _slot_dir(terminal_path)
+    if not slot_dir.is_dir():
+        return []
+
+    try:
+        login_value = int(login) if str(login or "").strip() else 0
+    except (TypeError, ValueError):
+        login_value = 0
+    password_value = str(password or "").strip()
+    server_value = str(server or "").strip()
+    if login_value <= 0 or not password_value or not server_value:
+        return []
+
+    lines = [
+        "[Common]",
+        f"Login={login_value}",
+        f"Password={password_value}",
+        f"Server={server_value}",
+        "AutoConnect=1",
+        "ProxyEnable=0",
+        "ProxyType=0",
+        "CertInstall=1",
+        "CertConfirm=0",
+        "NewsEnable=0",
+        "SoundEnable=0",
+        "NotificationsEnable=0",
+        "EnableOpenCL=0",
+        "Services=0",
+        "Campaign=",
+        "Source=",
+        "",
+        "[Experts]",
+        "Enabled=1",
+        "ExpertsEnable=1",
+        "AllowLiveTrading=1",
+        "AllowDllImport=1",
+        "AllowConfirms=0",
+    ]
+
+    touched: list[str] = []
+    seen: set[str] = set()
+    for cfg_dir in (slot_dir / "config", slot_dir / "Config"):
+        try:
+            resolved_key = str(cfg_dir.resolve()).lower()
+        except Exception:
+            resolved_key = str(cfg_dir).lower()
+        if resolved_key in seen:
+            continue
+        seen.add(resolved_key)
+        try:
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            common_path = cfg_dir / "common.ini"
+            _write_utf16_ini(common_path, lines)
+            touched.append(str(common_path))
+        except OSError as exc:
+            log.debug("Could not seed active login common profile %s: %s", cfg_dir, exc)
+        except Exception:
+            continue
     return touched
 
 
@@ -883,27 +1005,6 @@ def _clear_slot_terminal_ini_readonly(slot_dir: Path) -> None:
     _clear_readonly_path(sp)
 
 
-def _clear_slot_template_runtime(slot_dir: Path) -> list[str]:
-    root = Path(slot_dir).resolve()
-    if not root.is_dir():
-        return []
-
-    removed: list[str] = []
-    for name in _TEMPLATE_RUNTIME_RESET_DIRS:
-        target = root / name
-        if not target.exists():
-            continue
-        try:
-            _clear_readonly_path(target)
-            shutil.rmtree(target, ignore_errors=True)
-            removed.append(str(target))
-        except OSError as exc:
-            log.debug("Could not remove slot runtime tree %s: %s", target, exc)
-        except Exception:
-            continue
-    return removed
-
-
 def _copy_template_tree(templates_root: Path, slot_dir: Path) -> None:
     src_root = Path(templates_root).resolve()
     dst_root = Path(slot_dir).resolve()
@@ -935,7 +1036,7 @@ def _sync_templates(slot_dir: Path, templates_root: Path, *, hard_reset: bool = 
     slot_dir = Path(slot_dir).resolve()
     _clear_slot_terminal_ini_readonly(slot_dir)
     if hard_reset:
-        _clear_slot_template_runtime(slot_dir)
+        _clear_directory_contents(slot_dir)
 
     for name in ("config", "Config"):
         ini_path = slot_dir / name / "terminal.ini"
@@ -982,21 +1083,67 @@ def _cleanup_bases_dat(slot_dir: Path) -> None:
             log.debug("Could not remove %s: %s", f, e)
 
 
+_MQL5_RUNTIME_SOURCE_PATTERNS = ("*.mq4", "*.mq5", "*.mqh", "*.mqproj", "*.set", "*.ex4", "*.ex5")
+
+
 def _clear_slot_mql5_defaults(slot_dir: Path) -> None:
-    for subdir in ("Experts", "Indicators"):
-        d = Path(slot_dir).resolve() / "MQL5" / subdir
+    base = Path(slot_dir).resolve()
+    root = base / "MQL5"
+    if not root.is_dir():
+        return
+
+    for subdir in ("Experts", "Indicators", "Scripts", "Services"):
+        d = root / subdir
         if not d.is_dir():
             continue
-        for item in list(d.iterdir()):
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+            log.debug("Removed MQL5 runtime dir %s", d)
+        except OSError as e:
+            log.debug("Could not remove %s: %s", d, e)
+
+    for pattern in _MQL5_RUNTIME_SOURCE_PATTERNS:
+        for item in root.rglob(pattern):
+            if not item.is_file():
+                continue
             try:
-                if item.is_file():
-                    item.unlink()
-                    log.debug("Removed %s", item)
-                elif item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-                    log.debug("Removed dir %s", item)
+                item.unlink()
+                log.debug("Removed MQL5 runtime file %s", item)
             except OSError as e:
                 log.debug("Could not remove %s: %s", item, e)
+
+    for expert_dir in root.rglob("Expert"):
+        if not expert_dir.is_dir():
+            continue
+        try:
+            shutil.rmtree(expert_dir, ignore_errors=True)
+            log.debug("Removed MQL5 Expert dir %s", expert_dir)
+        except OSError as e:
+            log.debug("Could not remove %s: %s", expert_dir, e)
+
+    for item in base.rglob("experts.dat"):
+        if not item.is_file():
+            continue
+        try:
+            item.unlink()
+            log.debug("Removed %s", item)
+        except OSError as e:
+            log.debug("Could not remove %s: %s", item, e)
+
+    for item in base.rglob("expert.wav"):
+        if not item.is_file():
+            continue
+        try:
+            item.unlink()
+            log.debug("Removed %s", item)
+        except OSError as e:
+            log.debug("Could not remove %s: %s", item, e)
+
+
+def clear_slot_mql5_runtime_surface(slot_dir_or_terminal_path: str | Path) -> None:
+    path = Path(slot_dir_or_terminal_path).resolve()
+    slot_dir = path.parent if path.name.lower() == "terminal64.exe" else path
+    _clear_slot_mql5_defaults(slot_dir)
 
 
 def _trim_chart_profile_tree(charts_root: Path) -> None:
@@ -1023,19 +1170,7 @@ def _trim_chart_profile_tree(charts_root: Path) -> None:
 
 
 def _clear_slot_mql5_verification_noise(slot_dir: Path) -> None:
-    root = Path(slot_dir).resolve() / "MQL5"
-    for subdir in ("Experts", "Indicators", "Scripts", "Services"):
-        d = root / subdir
-        if not d.is_dir():
-            continue
-        for item in list(d.iterdir()):
-            try:
-                if item.is_file():
-                    item.unlink()
-                elif item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-            except OSError as e:
-                log.debug("Could not remove %s: %s", item, e)
+    _clear_slot_mql5_defaults(slot_dir)
 
 
 def sanitize_slot_for_verification(
@@ -1122,6 +1257,7 @@ def sanitize_slot_for_warm_prewarm(
     cleanup_stale_mt5_ipc_artifacts(slot_dir)
     if templates_root:
         _sync_templates(slot_dir, Path(templates_root).resolve(), hard_reset=True)
+    _clear_slot_mql5_defaults(slot_dir)
     reset_warm_startup_profile(terminal_path, server=server, templates_root=templates_root)
     _trim_chart_profile_tree(slot_dir / "Profiles" / "Charts")
     _trim_chart_profile_tree(slot_dir / "MQL5" / "Profiles" / "Charts")
@@ -1366,17 +1502,20 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
         # experts_on set at start of patch_terminal_ini — must match write_config.ini (Python API bots).
         if experts_on:
             if "[Experts]" not in text:
-                text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDLLImport=1\r\n"
+                text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n"
             else:
                 text = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", text)
                 text = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", text)
-                text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDLLImport=1", text)
+                text = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", text)
+                text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", text)
                 if not re.search(r"(?im)^Enabled\s*=", text):
                     text += "Enabled=1\r\n"
                 if not re.search(r"(?im)^AllowLiveTrading\s*=", text):
                     text += "AllowLiveTrading=1\r\n"
+                if not re.search(r"(?im)^ExpertsEnable\s*=", text):
+                    text += "ExpertsEnable=1\r\n"
                 if not re.search(r"(?im)^AllowDllImport\s*=", text):
-                    text += "AllowDLLImport=1\r\n"
+                    text += "AllowDllImport=1\r\n"
         else:
             if "[Experts]" not in text:
                 text += "\r\n[Experts]\r\nEnabled=0\r\nAllowLiveTrading=0\r\nExpertsEnable=0\r\nAllowDllImport=0\r\n"
@@ -1514,7 +1653,7 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
 
         with open(fallback, "w", encoding="utf-16le", newline="") as f:
             if experts_on:
-                f.write("[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDLLImport=1\r\n")
+                f.write("[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n")
             else:
                 f.write("[Experts]\r\nEnabled=0\r\nAllowLiveTrading=0\r\nExpertsEnable=0\r\nAllowDllImport=0\r\n")
 
@@ -1602,6 +1741,87 @@ def set_experts_disabled_for_detach(terminal_path: str, runtime_log: logging.Log
         _prepare_files_runtime_log(runtime_log, "experts_enabled", "", "", step="config.ini")
 
 
+def set_experts_enabled_for_runtime(terminal_path: str, runtime_log: logging.Logger | None = None) -> None:
+    """Algo Trading ON: enable Experts/EAs in terminal.ini and config.ini (UTF-16LE)."""
+    slot_dir = _slot_dir(terminal_path)
+    for name in ("config", "Config"):
+        ini_path = slot_dir / name / "terminal.ini"
+        if not ini_path.exists():
+            continue
+        try:
+            os.chmod(ini_path, stat.S_IREAD | stat.S_IWRITE)
+        except OSError:
+            pass
+        try:
+            raw = ini_path.read_bytes()
+            text = raw.decode("utf-16le", errors="ignore")
+        except Exception:
+            try:
+                text = ini_path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+        text = (text or "").rstrip() + "\r\n"
+        if "[Experts]" not in text:
+            text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n"
+        else:
+            text = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", text)
+            text = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", text)
+            text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", text)
+            text = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", text)
+            if not re.search(r"(?im)^Enabled\s*=", text):
+                text += "Enabled=1\r\n"
+            if not re.search(r"(?im)^AllowLiveTrading\s*=", text):
+                text += "AllowLiveTrading=1\r\n"
+            if not re.search(r"(?im)^ExpertsEnable\s*=", text):
+                text += "ExpertsEnable=1\r\n"
+            if not re.search(r"(?im)^AllowDllImport\s*=", text):
+                text += "AllowDllImport=1\r\n"
+        with open(ini_path, "w", encoding="utf-16le", newline="") as f:
+            f.write(text)
+        try:
+            os.chmod(ini_path, stat.S_IREAD)
+        except OSError:
+            pass
+        _prepare_files_runtime_log(runtime_log, "experts_enabled", "", "", step="terminal.ini")
+        break
+
+    cfg_path = _config_dir(terminal_path) / "config.ini"
+    if cfg_path.exists():
+        try:
+            os.chmod(cfg_path, stat.S_IREAD | stat.S_IWRITE)
+        except OSError:
+            pass
+        try:
+            raw = cfg_path.read_bytes()
+            t2 = raw.decode("utf-16le", errors="ignore")
+        except Exception:
+            try:
+                t2 = cfg_path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                t2 = ""
+        t2 = (t2 or "").rstrip() + "\r\n"
+        if "[Experts]" not in t2:
+            t2 += "\r\n[Experts]\r\nExpertsEnable=1\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDllImport=1\r\n"
+        else:
+            t2 = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", t2)
+            t2 = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", t2)
+            t2 = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", t2)
+            t2 = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", t2)
+            if not re.search(r"(?im)^ExpertsEnable\s*=", t2):
+                t2 += "ExpertsEnable=1\r\n"
+            if not re.search(r"(?im)^Enabled\s*=", t2):
+                t2 += "Enabled=1\r\n"
+            if not re.search(r"(?im)^AllowLiveTrading\s*=", t2):
+                t2 += "AllowLiveTrading=1\r\n"
+            if not re.search(r"(?im)^AllowDllImport\s*=", t2):
+                t2 += "AllowDllImport=1\r\n"
+        tmp = cfg_path.with_suffix(".ini.tmp")
+        with open(tmp, "w", encoding="utf-16le", newline="") as f:
+            f.write(t2)
+        os.replace(tmp, cfg_path)
+        _prepare_files_runtime_log(runtime_log, "experts_enabled", "", "", step="config.ini")
+
+
 def prepare_files(
     slot_dir: str | Path,
     login: int | None = None,
@@ -1625,6 +1845,10 @@ def prepare_files(
     _outer_exc: BaseException | None = None
     sp = Path(slot_dir).resolve() if slot_dir else Path()
     terminal_path = str(sp / "terminal64.exe")
+    preserve_golden_profile = hard_reset_template and _env_flag(
+        "MT5_RECOVERY_PRESERVE_GOLDEN_PROFILE",
+        True,
+    )
 
     try:
         _prepare_files_runtime_log(runtime_log, "prepare_files_enter", profile_id, slot_id)
@@ -1662,9 +1886,20 @@ def prepare_files(
                 raise RuntimeError("Missing servers.dat → MT5 wizard will break automation")
 
             def _copy_and_trim() -> None:
-                _sync_templates(sp, tr)
-                if not warm_mode:
-                    _clear_slot_mql5_defaults(sp)
+                _sync_templates(sp, tr, hard_reset=hard_reset_template)
+                if hard_reset_template:
+                    cleanup_mt5_runtime_state(sp)
+                    cleanup_stale_mt5_ipc_artifacts(sp)
+                    purged = purge_appdata_hashes_for_slot(sp)
+                    if purged:
+                        _prepare_files_runtime_log(
+                            runtime_log,
+                            "appdata_hash_purge",
+                            profile_id,
+                            slot_id,
+                            step="removed=%d" % len(purged),
+                        )
+                _clear_slot_mql5_defaults(sp)
 
             _prepare_files_timed_block(
                 runtime_log,
@@ -1679,6 +1914,8 @@ def prepare_files(
             raise FileNotFoundError(
                 "Slot thieu terminal64.exe (TEMPLATES_ROOT chua set hoac slot chua duoc prepare): %s" % sp
             )
+        else:
+            _clear_slot_mql5_defaults(sp)
 
         def _write_cfg_and_creds() -> None:
             _prepare_files_runtime_log(runtime_log, "write_credentials_begin", profile_id, slot_id)
@@ -1742,7 +1979,12 @@ def prepare_files(
                 _reset_warm_profile,
                 step="reset_warm_startup_profile",
             )
-        elif not warm_mode and not hot_swap_diskless and not hot_swap_skip_terminal_patch:
+        elif (
+            not warm_mode
+            and not hot_swap_diskless
+            and not hot_swap_skip_terminal_patch
+            and not preserve_golden_profile
+        ):
 
             def _reset_active_profile() -> None:
                 reset_active_startup_profile(
@@ -1772,6 +2014,39 @@ def prepare_files(
                 step="reset_active_startup_profile",
             )
 
+        if (
+            not warm_mode
+            and not hot_swap_diskless
+            and not hot_swap_skip_config_write
+            and _env_flag("MT5_ACTIVE_COMMON_LOGIN_PROFILE", True)
+        ):
+
+            def _seed_active_common_login() -> None:
+                touched = _write_active_login_common_profile(
+                    terminal_path,
+                    login=login,
+                    password=password,
+                    server=server,
+                )
+                _prepare_files_runtime_log(
+                    runtime_log,
+                    "active_common_login_profile",
+                    profile_id,
+                    slot_id,
+                    step="files=%d" % len(touched),
+                )
+
+            _prepare_files_timed_block(
+                runtime_log,
+                profile_id,
+                slot_id,
+                "active_common_login_begin",
+                "active_common_login_end",
+                step_to,
+                _seed_active_common_login,
+                step="common.ini",
+            )
+
         def _bases_and_patch() -> None:
             _cleanup_bases_dat(sp)
             patch_terminal_ini(terminal_path, warm_mode=warm_mode)
@@ -1781,7 +2056,15 @@ def prepare_files(
 
         if not hot_swap_diskless:
             # Hot swap: avoid touching terminal.ini while MT5 holds it (UI wait cursor / hang).
-            if skip_bases_cleanup and hot_swap_skip_terminal_patch:
+            if preserve_golden_profile:
+                _prepare_files_runtime_log(
+                    runtime_log,
+                    "cleanup_skipped",
+                    profile_id,
+                    slot_id,
+                    step="recovery_preserve_golden_profile",
+                )
+            elif skip_bases_cleanup and hot_swap_skip_terminal_patch:
                 _prepare_files_runtime_log(
                     runtime_log,
                     "cleanup_skipped",

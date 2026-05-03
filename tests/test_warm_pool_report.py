@@ -17,14 +17,14 @@ class WarmPoolReportTests(unittest.TestCase):
     ) -> None:
         with runner_test_env(
             max_slots=4,
-            extra_env={"MT5_INSTANCES_DIR": r"C:\hethongspider\spider-windows\engineer\slots"},
+            extra_env={"MT5_INSTANCES_DIR": r"C:\hatang\engineer\slots"},
         ) as (env, _root):
             runner_terminal_processes_mock.return_value = {
                 "allowed": {
                     "slot_02": {
                         "slot_id": "slot_02",
                         "pid": 2024,
-                        "path": r"C:\hethongspider\spider-windows\engineer\slots\slot_02\terminal64.exe",
+                        "path": r"C:\hatang\engineer\slots\slot_02\terminal64.exe",
                         "rss_mb": 55.0,
                         "private_mb": 120.0,
                         "create_time": 100.0,
@@ -36,14 +36,14 @@ class WarmPoolReportTests(unittest.TestCase):
                     {
                         "slot_id": "slot_03",
                         "pid": 3030,
-                        "path": r"C:\hethongspider\spider-windows\engineer\slots\slot_03\terminal64.exe",
+                        "path": r"C:\hatang\engineer\slots\slot_03\terminal64.exe",
                         "session_id": 0,
                         "policy_reason": "session_0_forbidden",
                     },
                     {
                         "slot_id": "slot_04",
                         "pid": 4040,
-                        "path": r"C:\hethongspider\spider-windows\engineer\slots\slot_04\terminal64.exe",
+                        "path": r"C:\hatang\engineer\slots\slot_04\terminal64.exe",
                         "session_id": 3,
                         "policy_reason": "session_mismatch",
                     },

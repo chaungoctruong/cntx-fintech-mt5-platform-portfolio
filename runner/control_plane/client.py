@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from typing import Any
 from urllib import error, parse, request
 
 from runner.app.shared.config import RunnerEnv
 from runner.models.slot_contract import slot_contract_id
+from runner.app.shared.runner_paths import canonical_broker_name
 from runner.schemas.commands import (
     AccountCredentials,
     BotPackageSpec,
@@ -20,6 +22,22 @@ from runner.schemas.events import EventType, RunnerEvent
 
 def _string(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = str(os.getenv(name, "true" if default else "false") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _strict_db_credential_source_enabled() -> bool:
+    return _env_bool("RUNNER_STRICT_DB_CREDENTIAL_SOURCE", True)
+
+
+def _valid_mt5_login(value: Any) -> bool:
+    try:
+        return int(_string(value)) > 0
+    except Exception:
+        return False
 
 
 def _optional_int(value: Any) -> int | None:
@@ -351,12 +369,23 @@ def hydrate_start_command(command: RunnerCommand, package_payload: dict[str, Any
     deployment = dict(package_payload.get("deployment") or {})
     bot_info = dict(package_payload.get("bot") or {})
 
+    package_login = _string(account.get("login") or package_payload.get("login"))
+    package_password = _string(account.get("password") or package_payload.get("password"))
+    package_server = _string(account.get("server") or package_payload.get("server"))
+    strict_credentials = _strict_db_credential_source_enabled()
+    if strict_credentials and not (_valid_mt5_login(package_login) and package_password and package_server):
+        raise RuntimeError("missing_runtime_credentials")
+
+    account_broker = canonical_broker_name(
+        broker=_string(account.get("broker") or command.account.broker),
+        server=package_server,
+    )
     merged["account"] = {
         "account_id": _string(account.get("account_id") or package_payload.get("account_id") or command.account_id),
-        "login": _string(account.get("login") or command.account.login),
-        "password": _string(account.get("password") or command.account.password),
-        "server": _string(account.get("server") or command.account.server),
-        "broker": _string(account.get("broker") or command.account.broker),
+        "login": package_login if strict_credentials else _string(package_login or command.account.login),
+        "password": package_password if strict_credentials else _string(package_password or command.account.password),
+        "server": package_server if strict_credentials else _string(package_server or command.account.server),
+        "broker": account_broker,
     }
     merged["deployment_id"] = _string(deployment.get("deployment_id") or package_payload.get("deployment_id") or command.deployment_id)
     merged["runner_id"] = _string(binding.get("runner_id") or deployment.get("runner_id") or command.runner_id)
@@ -380,7 +409,7 @@ def hydrate_start_command(command: RunnerCommand, package_payload: dict[str, Any
     merged["strategy_params"] = dict(deployment.get("config") or command.strategy_params or {})
     merged["broker_metadata"] = {
         **dict(command.broker_metadata or {}),
-        "broker": _string(account.get("broker") or command.account.broker),
+        "broker": account_broker,
         "binding_state": _string(binding.get("binding_state")),
         "bot_id": _string(bot_info.get("bot_id")),
         "source_path": _string(bot_info.get("source_path")),

@@ -1,6 +1,6 @@
 # Windows Runner Live Bring-Up
 
-Read [AGENTS.md](C:/hethongspider/spider-windows/AGENTS.md), [WINDOWS_RUNNER_CLUSTER_SPEC.md](C:/hethongspider/spider-windows/WINDOWS_RUNNER_CLUSTER_SPEC.md), [ARCHITECTURE_RUNNER.md](C:/hethongspider/spider-windows/ARCHITECTURE_RUNNER.md), and [docs/ARCHITECTURE_BACKEND.md](C:/hethongspider/spider-windows/docs/ARCHITECTURE_BACKEND.md) first.
+Read [AGENTS.md](C:/hatang/AGENTS.md), [WINDOWS_RUNNER_CLUSTER_SPEC.md](C:/hatang/WINDOWS_RUNNER_CLUSTER_SPEC.md), [ARCHITECTURE_RUNNER.md](C:/hatang/ARCHITECTURE_RUNNER.md), and [docs/ARCHITECTURE_BACKEND.md](C:/hatang/docs/ARCHITECTURE_BACKEND.md) first.
 
 ## Required Env
 
@@ -31,7 +31,7 @@ Current live ops cap on this VPS:
 Run the connectivity script before starting the node:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python runner\app\check_connectivity.py
 ```
 
@@ -64,14 +64,14 @@ Important:
 For a new Windows VPS, use the bootstrap tool before starting any runner service:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python -m runner.tools.bootstrap_node `
   --runner-id runner-win-02 `
   --runner-profile normal `
   --expected-bot XAU-60 `
   --slots 10 `
   --backend-url https://<linux-backend> `
-  --templates-root C:\hethongspider\spider-windows\engineer\templates\exness `
+  --templates-root C:\hatang\engineer\templates\exness `
   --register `
   --self-check `
   --pretty
@@ -96,7 +96,7 @@ Use `ok`, `safe_to_accept_users`, `blockers`, `slots`, `queues`, and `bot_catalo
 ## Start The Runner
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python -m runner.services.node_control --runner-profile normal
 ```
 

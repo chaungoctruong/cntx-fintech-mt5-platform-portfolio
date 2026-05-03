@@ -1,8 +1,8 @@
 # Windows Runner Cluster Architecture
 
-Read [AGENTS.md](C:/hethongspider/spider-windows/AGENTS.md) and `WINDOWS_RUNNER_CLUSTER_SPEC.md` before changing this execution plane.
-For the cross-node product contract, also read [docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md](C:/hethongspider/spider-windows/docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md).
-For backend integration handoff, also read [LINUX_BACKEND_RUNNER_HANDOFF.md](C:/hethongspider/spider-windows/LINUX_BACKEND_RUNNER_HANDOFF.md), [BACKEND_LINUX_AGENT_PROMPT.md](C:/hethongspider/spider-windows/BACKEND_LINUX_AGENT_PROMPT.md), [docs/ARCHITECTURE_BACKEND.md](C:/hethongspider/spider-windows/docs/ARCHITECTURE_BACKEND.md), and [docs/RUNNER_LIVE_BRINGUP.md](C:/hethongspider/spider-windows/docs/RUNNER_LIVE_BRINGUP.md).
+Read [AGENTS.md](C:/hatang/AGENTS.md) and `WINDOWS_RUNNER_CLUSTER_SPEC.md` before changing this execution plane.
+For the cross-node product contract, also read [docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md](C:/hatang/docs/RUNNER_CONTROL_PLANE_SLOT_ARCHITECTURE.md).
+For backend integration handoff, also read [LINUX_BACKEND_RUNNER_HANDOFF.md](C:/hatang/LINUX_BACKEND_RUNNER_HANDOFF.md), [BACKEND_LINUX_AGENT_PROMPT.md](C:/hatang/BACKEND_LINUX_AGENT_PROMPT.md), [docs/ARCHITECTURE_BACKEND.md](C:/hatang/docs/ARCHITECTURE_BACKEND.md), and [docs/RUNNER_LIVE_BRINGUP.md](C:/hatang/docs/RUNNER_LIVE_BRINGUP.md).
 
 ## Scope
 
@@ -50,12 +50,23 @@ Recommended runtime layout on one node:
 4. multiple command dispatch workers inside node control
 5. reconciliation loop inside node control
 6. per-slot bot runtime worker processes spawned by `ProcessManager`
-7. per-slot MT5 adapter worker process
+7. worker-owned inline execution bridge per active slot
 8. MT5 terminal per slot
 
 The control plane never sends broker orders directly.
 Bot logic stays inside the worker runtime.
 MT5 stays the execution adapter.
+
+Slot ownership invariant:
+
+- one active slot has one bot runtime worker process
+- that worker owns the slot MT5 IPC session from credential login through strategy execution
+- the worker takes a per-slot terminal lock before touching MT5
+- `slot_adapter_worker` is optional compatibility mode and is disabled by default in production
+- this VPS is configured with an always-on terminal pool for `slot_01` through `slot_05`: the MT5 terminal process stays online 24/7, while the bot worker still starts only on `START_BOT`
+- `WARM_POOL_SIZE=0` and `DISABLE_WARM_STANDBY=1` still mean no idle warm Python worker is kept attached to MT5; only the terminal process is kept warm
+- `KILL_TERMINAL_ON_STOP=0` and `RUNNER_ALWAYS_ON_SLOTS_ENABLED=1` mean `STOP_BOT` stops the bot worker/runtime artifacts but preserves the slot terminal
+- `runner/WARM_GUARD_5_SLOTS.ps1` supervises those five terminal processes from the interactive Windows session and relaunches any missing idle slot
 
 ## Node Supervision
 
@@ -79,8 +90,8 @@ This means:
 - cluster watchdog keeps `node_control` alive with exponential backoff
 - cluster watchdog probes both local runner API and bridge ports before considering the child healthy
 
-Operational service install/run details live in [docs/RUNNER_CLUSTER_SERVICE.md](C:/hethongspider/spider-windows/docs/RUNNER_CLUSTER_SERVICE.md).
-For safe live validation of per-slot recycle on a sandbox deployment, use [docs/MT5_AUTO_RECOVERY_SANDBOX.md](C:/hethongspider/spider-windows/docs/MT5_AUTO_RECOVERY_SANDBOX.md).
+Operational service install/run details live in [docs/RUNNER_CLUSTER_SERVICE.md](C:/hatang/docs/RUNNER_CLUSTER_SERVICE.md).
+For safe live validation of per-slot recycle on a sandbox deployment, use [docs/MT5_AUTO_RECOVERY_SANDBOX.md](C:/hatang/docs/MT5_AUTO_RECOVERY_SANDBOX.md).
 
 ## Start Flow
 
@@ -96,9 +107,9 @@ Standard `START_BOT` flow:
 8. `SlotManager` enforces anti-double-bind and sticky slot policy.
 9. Slot transitions `EMPTY/STOPPED -> PREPARING`.
 10. `RuntimeLauncher` writes the active job payload and spawns Python or C++ worker runtime.
-11. `RuntimeLauncher` spawns the per-slot `slot_adapter_worker` only for cold or service-owned execution paths.
-12. For attached-terminal interactive starts, the main worker hosts the execution bridge inline and no sidecar adapter is spawned.
-13. `WorkerManagedMT5Adapter` attaches to the slot terminal.
+11. With `RUNNER_SLOT_WORKER_OWNS_MT5=1`, the worker takes the slot terminal lock, prepares credentials, attaches/logs in to the exact slot MT5, hosts the inline execution bridge, and runs the bot strategy.
+12. `slot_adapter_worker` is optional and disabled by default via `RUNNER_SLOT_ADAPTER_SIDECAR_ENABLED=0`; enabling it is a deliberate compatibility mode because it creates a second Python process that can attach to the same terminal.
+13. `WorkerManagedMT5Adapter` routes execution requests to the worker-owned bridge for the slot.
 14. Slot transitions `PREPARING -> READY -> ACTIVE`.
 15. `StateSyncService` publishes an immediate correlated snapshot and heartbeat as soon as the slot is truly ready.
 16. `BOT_STARTED` is emitted only after the worker reaches runtime state `running` and the first slot sync can be published immediately.
@@ -117,12 +128,15 @@ Standard `STOP_BOT` flow:
 2. Queue routes the command by `account_id`.
 3. `SlotManager` finds the active slot for that account.
 4. Slot transitions `ACTIVE -> STOPPING`.
-5. `RuntimeLauncher.stop()` stops the worker process and removes the active job record.
+5. `RuntimeLauncher.stop()` stops the worker process tree and removes the active job record.
 6. `RuntimeLauncher.stop()` also stops the per-slot adapter worker and clears execution bridge files.
 7. State sync unwatches the slot.
 8. Slot clears live binding and transitions `STOPPING -> STOPPED`.
 9. Sticky account binding is preserved when `keep_sticky=True`.
 10. `BOT_STOPPED` event is published.
+
+For always-on runtime slots, the stop path preserves only the exact per-slot `terminal64.exe`.
+Other child processes owned by the bot worker are still stopped so a stopped bot cannot keep running in the background.
 
 ## Sticky Slot Policy
 
@@ -246,22 +260,20 @@ The slot manager enforces profile compatibility and the runtime launcher attache
 
 ## Verification Flow
 
-Account verification now reuses the same bootstrap primitives as runtime start:
+Account verification is template-first and happens before runtime slot allocation:
 
-- slot selection is normalized to public `slot-xx` ids
-- verification dispatch is serialized by `slot_id` inside the Windows runner, so two verification jobs can never share the same slot concurrently
-- different slots can still verify in parallel because the runner keeps one in-memory queue per slot instead of one global verification worker
-- when interactive verification handoff is enabled, `RunnerControlPlaneService` always writes a verification request for the interactive consumer instead of owning MT5 bootstrap itself
-- `warm_slot_guard` consumes those verification requests inside the interactive session and runs `AccountVerifier(interactive_consumer=True)` there
-- terminal path resolution still maps back to internal storage ids
-- verification prepares the slot files from `TEMPLATES_ROOT`
-- verification now sanitizes the slot before MT5 init by trimming profile/chart noise and disabling experts/live trading for the verification-only bootstrap
-- verification then performs MT5 init, login, and session verification with the same helper stack used by runtime bootstrap
+- Mini App account login enqueues a verification job without reserving a runtime slot
+- verification dispatch is serialized by the template verification id, so only one job mutates the template terminal at a time
+- when `RUNNER_VERIFICATION_USE_TEMPLATE=1`, terminal path resolution uses `TEMPLATES_ROOT\terminal64.exe`
+- when `RUNNER_TEMPLATE_VERIFICATION_WORKER_ENABLED=1`, a dedicated `runner.app.template_verification_worker` process consumes only `slot_id=template` handoff jobs and verifies through the template MT5 terminal
+- when `RUNNER_TEMPLATE_VERIFICATION_NO_KILL=1`, template verification takes a per-terminal file lock, attaches to the existing template terminal, calls the MT5 Python API login path, and does not kill, cleanup, or rebuild the template terminal
+- runtime slots under `engineer/slots` are not started or bound during login verification
+- verification returns `slot_id=template`; a real runtime slot is selected later only during `START_BOT`
 - verification persists local lifecycle state as `queued -> received -> slot_locked -> bundle_fetched -> running -> completed_local -> completed|callback_pending`
 - if the callback to `POST /api/v2/runner/account-verifications/result` fails, the result is persisted locally and retried idempotently by `job_id`
 - stale pending verification jobs are re-queued on runner restart so a runner crash does not silently strand jobs in `dispatched`
 
-This keeps account-level verification closer to runtime truth and reduces drift such as `verification_failed` followed by a healthy runtime login.
+On success Linux marks the account verified and stores the credential. On invalid credentials Linux rejects/deletes the pending credential. The actual account-to-slot sticky binding is created later when the user presses Start Bot.
 
 ## MT5 Adapter Boundary
 
@@ -379,6 +391,10 @@ This reduces noisy state updates while keeping order/audit observability high.
 
 Operational files live under runner-local storage:
 
+- bot source packages live under `bot-trading/`, for example `bot-trading/GsAlgo`
+- runner-local package URIs such as `runner://runner-win-01/GsAlgo` resolve to `bot-trading/GsAlgo`
+- `runner://runner-win-01/mt5` resolves to the configured MT5 slots root
+- `runner://runner-win-01/workers` resolves to runner-local bot runtime storage
 - `runner/app/storage/active_jobs/`
 - `runner/app/storage/pending_jobs/`
 - `runner/app/storage/warm_registry/`
@@ -402,20 +418,20 @@ Correlate investigations by:
 Run compile validation:
 
 ```powershell
-python -m compileall C:\hethongspider\spider-windows\runner
+python -m compileall C:\hatang\runner
 ```
 
 Run the new unit test suite:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 Start the new node control service directly:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python -m runner.services.node_control --runner-profile normal
 ```
 
@@ -428,7 +444,7 @@ python runner\app\check_connectivity.py
 Supervise it with the Python watchdog:
 
 ```powershell
-cd C:\hethongspider\spider-windows
+cd C:\hatang
 python runner\watchdog.py --mode cluster
 ```
 

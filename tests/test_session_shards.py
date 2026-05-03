@@ -28,10 +28,10 @@ class SessionShardTests(unittest.TestCase):
         self.assertEqual(current_shard_name(""), "session-3-a")
 
     def test_suffixed_path_inserts_suffix_before_extension(self) -> None:
-        path = Path(r"C:\hethongspider\spider-windows\logs\warm_guard_live.stdout.log")
+        path = Path(r"C:\hatang\logs\warm_guard_live.stdout.log")
         self.assertEqual(
             str(suffixed_path(path, "session-2-a")),
-            r"C:\hethongspider\spider-windows\logs\warm_guard_live.stdout.session-2-a.log",
+            r"C:\hatang\logs\warm_guard_live.stdout.session-2-a.log",
         )
 
     def test_manifest_helpers_resolve_slots_and_target_session(self) -> None:
@@ -57,7 +57,7 @@ class SessionShardTests(unittest.TestCase):
             self.assertEqual(shard_target_session_id("session-2-a", str(manifest_path)), 2)
             self.assertEqual(shard_slot_ids("session-2-a", str(manifest_path)), ["slot_01", "slot_02", "slot_03"])
 
-    @mock.patch.dict(os.environ, {"HETHONGSPIDER_MT5_REPORT_SUFFIX": "session-4-a"}, clear=False)
+    @mock.patch.dict(os.environ, {"CNTX_MT5_REPORT_SUFFIX": "session-4-a"}, clear=False)
     def test_current_report_suffix_uses_env(self) -> None:
         self.assertEqual(current_report_suffix(""), "session-4-a")
 

@@ -48,13 +48,32 @@ def slot_contract_id(slot_id: Any) -> str:
 
 def slot_control_plane_state(state: SlotState | str | None) -> str:
     raw = str(state.value if isinstance(state, SlotState) else state or "").strip().upper()
-    if raw in {SlotState.EMPTY.value, SlotState.READY.value, SlotState.STOPPED.value}:
+    if raw in {
+        SlotState.EMPTY.value,
+        SlotState.CREATED.value,
+        SlotState.SEEDED.value,
+        SlotState.IPC_READY.value,
+        SlotState.WARM_IDLE.value,
+        SlotState.READY.value,
+        SlotState.STOPPED.value,
+    }:
         return "ready"
-    if raw in {SlotState.PREPARING.value, SlotState.VERIFYING.value, SlotState.ACTIVE.value, SlotState.STOPPING.value}:
+    if raw in {
+        SlotState.PROVISIONING.value,
+        SlotState.RESIDENT_STARTING.value,
+        SlotState.TERMINAL_LAUNCHED.value,
+        SlotState.IPC_CHECKING.value,
+        SlotState.RESERVED.value,
+        SlotState.PREPARING.value,
+        SlotState.VERIFYING.value,
+        SlotState.ACTIVE.value,
+        SlotState.RUNNING.value,
+        SlotState.STOPPING.value,
+    }:
         return "allocated"
     if raw in {SlotState.DEGRADED.value, SlotState.REBUILDING.value}:
         return "degraded"
-    if raw == SlotState.BROKEN.value:
+    if raw in {SlotState.BROKEN.value, SlotState.REJECTED.value}:
         return "broken"
     return raw.lower() or "unknown"
 
@@ -73,9 +92,37 @@ def _available_for_new_account(record: SlotRuntimeRecord, *, now: float | None =
         return False
     if str(record.sticky_account_id or "").strip():
         return False
+    if "ipc_ready" in record.metadata and not bool(record.metadata.get("ipc_ready", False)):
+        return False
     if _safe_float(record.metadata.get("verification_retry_after")) > float(now if now is not None else time.time()):
         return False
-    return True
+    # Product safety: a Windows MT5 runtime slot is not available just because
+    # the folder exists or MT5 can be opened. START_BOT for Python/MT5 runtimes
+    # requires a slot that has already passed the worker-owned IPC_READY gate.
+    return bool(record.metadata.get("ipc_ready", False))
+
+
+def _supported_runtime_adapters(record: SlotRuntimeRecord) -> list[str]:
+    supported: list[str] = []
+    if bool(record.metadata.get("ipc_ready", False)):
+        supported.append("python_mt5_ipc")
+    return supported
+
+
+def _start_block_reason(record: SlotRuntimeRecord, *, now: float | None = None) -> str:
+    observed_at = float(now if now is not None else time.time())
+    if slot_control_plane_state(record.state) != "ready":
+        return f"slot_unavailable_state:{record.state.value}"
+    if record.binding:
+        return "slot_has_active_binding"
+    if str(record.sticky_account_id or "").strip():
+        return "slot_reserved_for_sticky_account"
+    retry_after = _safe_float(record.metadata.get("verification_retry_after"))
+    if retry_after > observed_at:
+        return "slot_verification_cooldown"
+    if bool(record.metadata.get("ipc_ready", False)):
+        return ""
+    return "slot_not_ipc_ready"
 
 
 def slot_inventory_entry(
@@ -119,6 +166,15 @@ def slot_inventory_entry(
     retry_pending = retry_after > observed_at
     recently_recovered = last_recovered_at > 0.0 and (observed_at - last_recovered_at) <= max(30.0, float(recent_recovery_window_sec))
     mt5_observed = bool(record.binding or liveness or recovery_status or retry_after or last_recovered_at or record.failure_category == SlotFailureCategory.MT5)
+    ipc_ready = bool(record.metadata.get("ipc_ready", False))
+    ipc_health_at = _safe_float(record.metadata.get("last_ipc_healthcheck_at"))
+    ipc_health_result = str(record.metadata.get("last_ipc_healthcheck_result") or "").strip()
+    resident_worker_owner = bool(record.metadata.get("resident_worker_owner", False))
+    resident_worker_pid = int(record.metadata.get("resident_worker_pid") or 0)
+    resident_worker_heartbeat_at = _safe_float(record.metadata.get("resident_worker_heartbeat_at"))
+    supported_runtime_adapters = _supported_runtime_adapters(record)
+    start_block_reason = _start_block_reason(record, now=observed_at)
+    available_for_new_account = _available_for_new_account(record, now=observed_at)
     return {
         "slot_id": slot_contract_id(record.slot_id),
         "storage_slot_id": slot_storage_id(record.slot_id),
@@ -136,7 +192,25 @@ def slot_inventory_entry(
         "failure_category": record.failure_category,
         "updated_at": record.updated_at,
         "has_binding": bool(record.binding),
-        "available_for_new_account": _available_for_new_account(record, now=observed_at),
+        "available_for_new_account": available_for_new_account,
+        "start_eligible": available_for_new_account,
+        "start_block_reason": start_block_reason,
+        "supported_runtime_adapters": supported_runtime_adapters,
+        "requires_ipc_ready_before_start": True,
+        "ipc_ready": ipc_ready,
+        "broker": str(record.metadata.get("broker") or "").strip(),
+        "server": str(record.metadata.get("server") or "").strip(),
+        "last_ipc_healthcheck_at": ipc_health_at,
+        "last_ipc_healthcheck_result": ipc_health_result,
+        "ipc_ready_reason": str(record.metadata.get("ipc_ready_reason") or "").strip(),
+        "degraded_reason": str(record.metadata.get("degraded_reason") or "").strip(),
+        "provisioned_at": _safe_float(record.metadata.get("provisioned_at")),
+        "provision_attempts": int(record.metadata.get("provision_attempts") or 0),
+        "resident_worker_owner": resident_worker_owner,
+        "resident_worker_pid": resident_worker_pid,
+        "resident_worker_status": str(record.metadata.get("resident_worker_status") or "").strip(),
+        "resident_worker_heartbeat_at": resident_worker_heartbeat_at,
+        "terminal_pid": int(record.metadata.get("terminal_pid") or 0),
         "verification_job_id": verification_job_id,
         "verification_account_id": verification_account_id,
         "verification_trace_id": verification_trace_id,

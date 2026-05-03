@@ -15,6 +15,7 @@ except ImportError:  # pragma: no cover - exercised on hosts without psutil
 
 TERMINAL_PROCESS_NAME = "terminal64.exe"
 TERMINAL_STATES = {"completed", "failed", "acknowledged", "rejected", "done"}
+DEFAULT_EVENT_METRICS_SCAN_LIMIT = 2000
 
 
 def default_project_root() -> Path:
@@ -38,6 +39,29 @@ def _json_files(path: Path) -> list[Path]:
         return sorted(item for item in path.glob("*.json") if item.is_file())
     except Exception:
         return []
+
+
+def _json_files_recent(path: Path, *, limit: int = DEFAULT_EVENT_METRICS_SCAN_LIMIT) -> tuple[list[Path], int, bool]:
+    try:
+        if not path.is_dir():
+            return [], 0, False
+        entries: list[tuple[float, str, Path]] = []
+        total = 0
+        for item in path.glob("*.json"):
+            if not item.is_file():
+                continue
+            total += 1
+            try:
+                mtime = item.stat().st_mtime
+            except Exception:
+                mtime = 0.0
+            entries.append((mtime, item.name, item))
+        entries.sort(reverse=True)
+        bounded = max(1, int(limit or DEFAULT_EVENT_METRICS_SCAN_LIMIT))
+        selected = [item for _, _, item in entries[:bounded]]
+        return selected, total, total > len(selected)
+    except Exception:
+        return [], 0, False
 
 
 def _count_json_files(path: Path) -> int:
@@ -376,7 +400,8 @@ def _pending_command_count(commands_dir: Path) -> int:
 def _event_retry_snapshot(events_dir: Path, now: float) -> dict[str, Any]:
     pending = 0
     latest_heartbeat_at: float | None = None
-    for path in _json_files(events_dir):
+    files, total_files, truncated = _json_files_recent(events_dir)
+    for path in files:
         payload = _read_json(path)
         if not bool(payload.get("published")):
             pending += 1
@@ -396,6 +421,9 @@ def _event_retry_snapshot(events_dir: Path, now: float) -> dict[str, Any]:
 
     return {
         "event_retry_pending": pending,
+        "event_retry_files_scanned": len(files),
+        "event_retry_total_files": total_files,
+        "event_retry_scan_truncated": truncated,
         "last_heartbeat_age_sec": round(max(0.0, now - latest_heartbeat_at), 3)
         if latest_heartbeat_at is not None
         else None,
@@ -527,6 +555,9 @@ def collect_runner_metrics(
         ),
         "pending_commands": _pending_command_count(control_plane_dir / "commands"),
         "event_retry_pending": event_snapshot["event_retry_pending"],
+        "event_retry_files_scanned": event_snapshot["event_retry_files_scanned"],
+        "event_retry_total_files": event_snapshot["event_retry_total_files"],
+        "event_retry_scan_truncated": event_snapshot["event_retry_scan_truncated"],
         "last_heartbeat_age_sec": event_snapshot["last_heartbeat_age_sec"],
         "total_rss_mb": _round_mb(total_rss_mb),
         "total_private_mb": _round_mb(total_private_mb),
@@ -536,6 +567,21 @@ def collect_runner_metrics(
         "verification_latency_p95_ms": latency_snapshot["verification_latency_p95_ms"],
         "runtime_snapshots": _count_json_files(storage_dir / "runtime_snapshots"),
     }
+    if isinstance(slot_summary, dict):
+        for key in (
+            "slot_inventory",
+            "slots_registered",
+            "slots_start_eligible",
+            "slots_ipc_ready",
+            "scale_vps",
+            "accepting_new_accounts",
+            "shift_to_other_vps",
+            "sticky_reuse_only",
+        ):
+            if key in slot_summary:
+                payload[key] = slot_summary[key]
+        if "mt5_recovery" in slot_summary:
+            payload["mt5_recovery"] = slot_summary["mt5_recovery"]
     return payload
 
 

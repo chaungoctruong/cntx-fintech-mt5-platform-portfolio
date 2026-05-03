@@ -114,10 +114,11 @@ class ChildState:
 
 
 class BackendWatchdogAlertPublisher:
-    def __init__(self, *, mode: str, log: logging.Logger) -> None:
+    def __init__(self, *, mode: str, log: logging.Logger, alert_notifier=None) -> None:
         self._mode = mode
         self._log = log
         self._timeout_sec = max(0.5, _env_float("WATCHDOG_ALERT_TIMEOUT_SEC", 3.0))
+        self._alert_notifier = alert_notifier
 
     def publish(self, payload: dict) -> bool:
         try:
@@ -126,9 +127,6 @@ class BackendWatchdogAlertPublisher:
             from runner.schemas.events import EventType, RunnerEvent
 
             env = RunnerEnv()
-            client = LinuxBackendClient(env)
-            if not client.enabled:
-                return False
             event = RunnerEvent(
                 event_type=EventType.RUNTIME_LOG,
                 runner_id=str(env.node_id or ""),
@@ -139,6 +137,14 @@ class BackendWatchdogAlertPublisher:
                     **dict(payload or {}),
                 },
             )
+            if self._alert_notifier is None:
+                from runner.alerts.telegram import TelegramErrorNotifier
+
+                self._alert_notifier = TelegramErrorNotifier(env)
+            self._alert_notifier.notify_event(event, source="watchdog")
+            client = LinuxBackendClient(env)
+            if not client.enabled:
+                return False
             client.post_event(event, timeout_sec=self._timeout_sec)
             return True
         except Exception as exc:
@@ -464,7 +470,7 @@ class EnterpriseWatchdog:
         if hasattr(signal, "SIGBREAK"):
             signal.signal(signal.SIGBREAK, self.handle_shutdown)
 
-        self.log.info("=== SPIDER WATCHDOG STARTED ===")
+        self.log.info("=== CNTX WATCHDOG STARTED ===")
         self.log.info(
             "Mode=%s supervising components=%s base_delay_sec=%.1f max_delay_sec=%.1f stable_uptime_sec=%.1f health_failure_limit=%s max_consecutive_failures=%s escalation_cooldown_sec=%.1f",
             self.mode,
@@ -497,7 +503,7 @@ class EnterpriseWatchdog:
 
 
 def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Spider runner watchdog")
+    ap = argparse.ArgumentParser(description="CNTx labs runner watchdog")
     ap.add_argument("--mode", choices=sorted(MODE_COMPONENT_NAMES.keys()), default="cluster")
     return ap.parse_args()
 

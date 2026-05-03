@@ -19,6 +19,8 @@ __pycache__/
 venv/
 ENV/
 env/
+.runtime/
+.cache/
 node_modules/
 
 # Secrets / env
@@ -56,6 +58,8 @@ interactive_verification_requests/
 runtime/
 state/
 cache/
+downloads/
+_backup/
 system_monitor.log
 user_login.log
 logs/*.json
@@ -63,9 +67,36 @@ logs/*.jsonl
 frontend-v2/.next/
 frontend-v2/out/
 
+# Generated MT5 runtime/slot copies. These can contain terminal binaries,
+# broker cache, account state, history, and local license/runtime files.
+engineer/bridge_demo/
+engineer/bridge_templates/
+engineer/slot_recovery_lab/
+engineer/slots_quarantine/
+**/Config/accounts.dat
+**/Config/terminal.lic
+**/terminal64.exe
+**/MetaEditor64.exe
+**/metatester64.exe
+**/uninstall.exe
+*.ex5
+
 # Large binaries / temp
 engineer/templates/exness/terminal64.exe
+engineer/templates/exness/MetaEditor64.exe
+engineer/templates/exness/metatester64.exe
+engineer/templates/exness/uninstall.exe
+engineer/templates/exness/Bases/
+engineer/templates/exness/Config/
+engineer/templates/exness/Profiles/
+engineer/templates/exness/MQL5/Profiles/Tester/
 engineer/templates/exness/temp/
+engineer/templates/verify-worker-*/
+engineer/templates/verify-dbgmarkets-*/
+engineer/templates/exness_ipc_golden_*/
+engineer/runtime_bases/
+ops/
+bot-trading/
 
 # Archived runner/logs evidence (operator history, not for git tracking)
 archive/runner_logs_evidence_*/*

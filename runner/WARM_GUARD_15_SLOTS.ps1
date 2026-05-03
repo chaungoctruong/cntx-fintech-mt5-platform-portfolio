@@ -1,8 +1,8 @@
 param(
     [int]$Slots = 15,
     [int]$WarmChartMaxBars = 500,
-    [double]$PollSec = 15,
-    [double]$RepairCooldownSec = 45,
+    [double]$PollSec = 2,
+    [double]$RepairCooldownSec = 5,
     [int]$RepairBatch = 1,
     [double]$StableSec = 20,
     [double]$VerificationWakePollSec = 0.1,
@@ -51,6 +51,7 @@ $effectiveSuffix = Get-EffectiveShardSuffix
 $sessionPolicyPath = Get-SuffixedPath -BasePath (Join-Path $repoRoot "logs\\mt5_session_policy.json") -Suffix $effectiveSuffix
 $guardLogPath = Get-SuffixedPath -BasePath (Join-Path $repoRoot "logs\\warm_guard_live.log") -Suffix $effectiveSuffix
 $guardPythonLogPath = Get-SuffixedPath -BasePath (Join-Path $repoRoot "logs\\warm_guard_live.python.log") -Suffix $effectiveSuffix
+$minimizeScript = Join-Path $runnerRoot "MINIMIZE_MT5_SLOTS.ps1"
 
 function Write-GuardLog {
     param(
@@ -63,7 +64,7 @@ function Write-GuardLog {
     Add-Content -LiteralPath $guardLogPath -Value ("{0} {1}" -f (Get-Date).ToString("o"), [string]$Message)
 }
 
-function Resolve-SpiderPath {
+function Resolve-CntxPath {
     param(
         [string[]]$Candidates
     )
@@ -78,20 +79,20 @@ function Resolve-SpiderPath {
     return $null
 }
 
-function Resolve-SpiderPython {
+function Resolve-CntxPython {
     param(
         [string]$RepoRoot
     )
     $candidatePaths = @(
-        $env:SPIDER_PYTHON,
-        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python312\\python.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python311\\python.exe"),
+        $env:CNTX_PYTHON,
         (Join-Path $RepoRoot ".venv\\Scripts\\python.exe"),
         (Join-Path $RepoRoot "venv\\Scripts\\python.exe"),
-        (Join-Path (Split-Path $RepoRoot -Parent) "venv\\Scripts\\python.exe")
+        (Join-Path (Split-Path $RepoRoot -Parent) "venv\\Scripts\\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python312\\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python311\\python.exe")
     )
     foreach ($candidate in $candidatePaths) {
-        $resolved = Resolve-SpiderPath @($candidate)
+        $resolved = Resolve-CntxPath @($candidate)
         if (-not $resolved) {
             continue
         }
@@ -109,7 +110,7 @@ function Resolve-SpiderPython {
         }
     }
 
-    throw "Khong tim thay python.exe tuong thich (>= 3.11). Hay set SPIDER_PYTHON den Python 3.11+."
+    throw "Khong tim thay python.exe tuong thich (>= 3.11). Hay set CNTX_PYTHON den Python 3.11+."
 }
 
 function Set-MT5SessionPolicy {
@@ -118,9 +119,9 @@ function Set-MT5SessionPolicy {
     )
     $sessionId = (Get-Process -Id $PID).SessionId
     if ($sessionId -le 0) {
-        throw "hethongspider yeu cau MT5 warm pool chi duoc chay trong interactive session > 0. Session hien tai: $sessionId"
+        throw "CNTx labs yeu cau MT5 warm pool chi duoc chay trong interactive session > 0. Session hien tai: $sessionId"
     }
-    $env:HETHONGSPIDER_MT5_TARGET_SESSION_ID = [string]$sessionId
+    $env:CNTX_MT5_TARGET_SESSION_ID = [string]$sessionId
     $parent = Split-Path $sessionPolicyPath -Parent
     if (-not (Test-Path $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
@@ -143,20 +144,21 @@ $env:MT5_WARM_CHART_MAX_BARS = [string]$WarmChartMaxBars
 $env:MT5_WARM_OBSERVATION_UI_ENABLED = "0"
 if (-not [string]::IsNullOrWhiteSpace($ShardName)) {
     $env:SESSION_SHARD_ID = $ShardName
-    $env:HETHONGSPIDER_MT5_SHARD_NAME = $ShardName
+    $env:CNTX_MT5_SHARD_NAME = $ShardName
 }
 if (-not [string]::IsNullOrWhiteSpace($effectiveSuffix)) {
-    $env:HETHONGSPIDER_MT5_REPORT_SUFFIX = $effectiveSuffix
+    $env:CNTX_MT5_REPORT_SUFFIX = $effectiveSuffix
 }
 if (-not [string]::IsNullOrWhiteSpace($SessionShardManifestPath)) {
     $env:SESSION_SHARD_MANIFEST_PATH = $SessionShardManifestPath
 }
 Set-MT5SessionPolicy -Source "warm_guard"
-Write-GuardLog ("start slots={0} poll_sec={1} verification_wake_poll_sec={2} repair_batch={3} stable_sec={4}" -f $Slots, $PollSec, $VerificationWakePollSec, $RepairBatch, $StableSec)
+Write-GuardLog ("start slots={0} poll_sec={1} verification_wake_poll_sec={2} repair_batch={3} stagger_sec={4} settle_sec={5} stable_sec={6} final_settle_sec={7}" -f $Slots, $PollSec, $VerificationWakePollSec, $RepairBatch, $StaggerSec, $SettleSec, $StableSec, $FinalSettleSec)
+Start-TemplateVerificationWorker
 
 Push-Location $repoRoot
 try {
-    $argList = @("-m", "runner.app.warm_slot_guard", "--slots", $Slots, "--poll-sec", $PollSec, "--verification-wake-poll-sec", $VerificationWakePollSec, "--repair-cooldown-sec", $RepairCooldownSec, "--repair-batch", $RepairBatch, "--stagger-sec", 4, "--settle-sec", 8, "--stable-sec", $StableSec, "--final-settle-sec", 20, "--attempts", 2)
+    $argList = @("-m", "runner.app.warm_slot_guard", "--slots", $Slots, "--poll-sec", $PollSec, "--verification-wake-poll-sec", $VerificationWakePollSec, "--repair-cooldown-sec", $RepairCooldownSec, "--repair-batch", $RepairBatch, "--stagger-sec", $StaggerSec, "--settle-sec", $SettleSec, "--stable-sec", $StableSec, "--final-settle-sec", $FinalSettleSec, "--attempts", 2)
     if (-not [string]::IsNullOrWhiteSpace($SlotIds)) {
         $argList += @("--slot-ids", $SlotIds)
     }
@@ -174,6 +176,16 @@ try {
     Write-GuardLog ("python_exit={0}" -f $exitCode)
     if ($exitCode -ne 0) {
         throw "warm_guard_python_failed:$exitCode"
+    }
+    if (Test-Path $minimizeScript) {
+        $minimizeArgs = @{
+            Slots = $Slots
+            SlotsRoot = (Join-Path $repoRoot "engineer\slots")
+        }
+        if (-not [string]::IsNullOrWhiteSpace($SlotIds)) {
+            $minimizeArgs["SlotIds"] = $SlotIds
+        }
+        & $minimizeScript @minimizeArgs *>> $guardPythonLogPath
     }
 }
 catch {

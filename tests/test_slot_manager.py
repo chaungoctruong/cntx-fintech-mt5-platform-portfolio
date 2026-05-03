@@ -1220,6 +1220,18 @@ class SlotManagerTests(unittest.TestCase):
         self.assertEqual(inventory["mt5_recovery_status"], "recovering")
         self.assertTrue(inventory["mt5_recovery_retry_pending"])
 
+    def test_metrics_snapshot_stops_accepting_when_no_ipc_ready_start_slots(self) -> None:
+        manager, _publisher, _proc = self._build_manager()
+        manager._env.require_ipc_ready_for_start = True
+
+        snapshot = manager.metrics_snapshot()
+
+        self.assertEqual(snapshot["slots_start_eligible"], 0)
+        self.assertEqual(snapshot["slots_ipc_ready"], 0)
+        self.assertFalse(snapshot["accepting_new_accounts"])
+        self.assertFalse(snapshot["scale_vps"]["allow_start_on_this_runner"])
+        self.assertEqual(snapshot["scale_vps"]["reason"], "no_ipc_ready_start_slots")
+
     def test_scale_vps_redirects_new_accounts_when_active_users_hit_soft_limit(self) -> None:
         ctx = runner_test_env(
             max_slots=15,
@@ -1323,6 +1335,7 @@ class SlotManagerTests(unittest.TestCase):
     def test_slot_inventory_marks_unreserved_ready_slot_available_for_new_account(self) -> None:
         manager, _publisher, _proc = self._build_manager()
         record = next(item for item in manager.list_records() if item.slot_id == "slot_01")
+        record.metadata["ipc_ready"] = True
 
         inventory = slot_inventory_entry(record)
 
@@ -1331,6 +1344,19 @@ class SlotManagerTests(unittest.TestCase):
         self.assertEqual(inventory["active_account_id"], "")
         self.assertFalse(inventory["has_binding"])
         self.assertTrue(inventory["available_for_new_account"])
+        self.assertTrue(inventory["start_eligible"])
+        self.assertIn("python_mt5_ipc", inventory["supported_runtime_adapters"])
+
+    def test_slot_inventory_blocks_unprovisioned_clean_slot_from_start_pool(self) -> None:
+        manager, _publisher, _proc = self._build_manager()
+        record = next(item for item in manager.list_records() if item.slot_id == "slot_01")
+
+        inventory = slot_inventory_entry(record)
+
+        self.assertFalse(inventory["available_for_new_account"])
+        self.assertFalse(inventory["start_eligible"])
+        self.assertEqual(inventory["start_block_reason"], "slot_not_ipc_ready")
+        self.assertEqual(inventory["supported_runtime_adapters"], [])
 
     def test_slot_inventory_ignores_retired_standby_metadata(self) -> None:
         legacy_prefix = "park" + "ing_"
@@ -1555,6 +1581,32 @@ class SlotManagerTests(unittest.TestCase):
         self.assertEqual(refreshed.state, SlotState.READY)
         self.assertEqual(refreshed.last_reason, "attach_probe_passed_after_job31")
         self.assertEqual(refreshed.last_error, "")
+
+    def test_metrics_snapshot_refreshes_newer_ipc_ready_registry_state(self) -> None:
+        manager, _publisher, _proc = self._build_manager()
+        record = next(item for item in manager._candidate_slots() if item.slot_id == "slot_01")
+        record.state = SlotState.WARM_IDLE
+        record.last_reason = "stale_warm_idle"
+        record.metadata["ipc_ready"] = False
+        record.updated_at = time.time()
+        record.state_version = 1
+
+        persisted = record.clone()
+        persisted.state = SlotState.IPC_READY
+        persisted.last_reason = "resident_ipc_ready"
+        persisted.metadata["ipc_ready"] = True
+        persisted.metadata["last_ipc_healthcheck_result"] = "PASS"
+        persisted.updated_at = record.updated_at + 30.0
+        persisted.state_version = 2
+        manager._state_store.save(persisted)
+
+        snapshot = manager.metrics_snapshot()
+
+        self.assertEqual(snapshot["slots_ipc_ready"], 1)
+        self.assertEqual(snapshot["slots_start_eligible"], 1)
+        refreshed = next(item for item in manager.list_records() if item.slot_id == "slot_01")
+        self.assertEqual(refreshed.state, SlotState.IPC_READY)
+        self.assertTrue(refreshed.metadata["ipc_ready"])
 
     def test_start_selection_skips_slot_in_verification_cooldown(self) -> None:
         manager, _publisher, _proc = self._build_manager()

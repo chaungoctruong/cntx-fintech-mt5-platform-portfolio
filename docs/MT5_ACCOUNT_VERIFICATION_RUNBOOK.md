@@ -1,6 +1,6 @@
 # MT5 Account Verification Runbook
 
-Scope: Windows runner account verification for Spider AI MT5 slots.
+Scope: Windows runner account verification for CNTx labs MT5 slots.
 
 This document records the root cause and operating model for the Exness verification timeout issue fixed on 2026-04-26. Use it before changing `runner/control_plane/verification.py`, `runner/app/interactive_verification_worker.py`, slot template bootstrap, or Linux verification callback contracts.
 
@@ -70,7 +70,7 @@ Fix applied:
 
 ## Debug Checklist
 
-Run these from `C:\hethongspider\spider-windows`.
+Run these from `C:\hatang`.
 
 Find recent verification records:
 

@@ -1,8 +1,8 @@
 param(
     [int]$Slots = 15,
     [int]$WarmChartMaxBars = 500,
-    [double]$PollSec = 15,
-    [double]$RepairCooldownSec = 45,
+    [double]$PollSec = 2,
+    [double]$RepairCooldownSec = 5,
     [int]$RepairBatch = 1,
     [double]$StableSec = 20,
     [double]$VerificationWakePollSec = 0.1,
@@ -52,14 +52,18 @@ $effectiveSuffix = Get-EffectiveShardSuffix
 $launchLog = Get-SuffixedPath -BasePath (Join-Path $repoRoot "logs\\warm_guard_launch.log") -Suffix $effectiveSuffix
 $currentSessionId = (Get-Process -Id $PID).SessionId
 if ($currentSessionId -le 0) {
-    throw "hethongspider warm guard launcher must run in an interactive session. Current session: $currentSessionId"
+    throw "CNTx labs warm guard launcher must run in an interactive session. Current session: $currentSessionId"
 }
 
+$currentPid = $PID
 $existing = Get-CimInstance Win32_Process |
     Where-Object {
+        [int]$_.ProcessId -ne [int]$currentPid -and
         $_.Name -eq "powershell.exe" -and
         [int]$_.SessionId -eq [int]$currentSessionId -and
         $_.CommandLine -like "*$guardScript*" -and
+        $_.CommandLine -notlike "*LAUNCH_WARM_GUARD*" -and
+        $_.CommandLine -like "*-Slots $Slots*" -and
         (
             [string]::IsNullOrWhiteSpace($ShardName) -or
             $_.CommandLine -like "*-ShardName $ShardName*"
@@ -77,7 +81,7 @@ if ($existing) {
     exit 0
 }
 
-$argList = "-NoProfile -ExecutionPolicy Bypass -File `"$guardScript`" -Slots $Slots -WarmChartMaxBars $WarmChartMaxBars -PollSec $PollSec -VerificationWakePollSec $VerificationWakePollSec -RepairCooldownSec $RepairCooldownSec -RepairBatch $RepairBatch -StableSec $StableSec"
+$argList = "-NoProfile -ExecutionPolicy Bypass -File `"$guardScript`" -Slots $Slots -WarmChartMaxBars $WarmChartMaxBars -PollSec $PollSec -VerificationWakePollSec $VerificationWakePollSec -RepairCooldownSec $RepairCooldownSec -RepairBatch $RepairBatch -StaggerSec $StaggerSec -SettleSec $SettleSec -StableSec $StableSec -FinalSettleSec $FinalSettleSec"
 if (-not [string]::IsNullOrWhiteSpace($SlotIds)) {
     $argList += " -SlotIds `"$SlotIds`""
 }

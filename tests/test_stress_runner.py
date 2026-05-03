@@ -97,6 +97,7 @@ class RunnerStressTests(unittest.TestCase):
                 "COLD_START_CONCURRENCY": "8",
                 "HEARTBEAT_SEC": "1",
                 "WORKER_TELEMETRY_SEC": "1",
+                "RUNNER_MT5_AUTO_RECOVERY_ENABLED": "0",
                 "RUNNER_SCALE_REDIRECT_AT": str(account_count + 4),
                 "RUNNER_SCALE_HARD_LIMIT": str(account_count + 4),
                 "RUNNER_MT5_AUTO_RECOVERY_ENABLED": "0",
