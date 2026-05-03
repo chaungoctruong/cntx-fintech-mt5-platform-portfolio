@@ -244,6 +244,23 @@ def main() -> None:
     ensure_required_env()
 
     env = RunnerEnv()
+    target_python = str(getattr(env, "worker_python", "") or "").strip()
+    if target_python:
+        try:
+            current_python = str(Path(sys.executable).resolve())
+            resolved_target = str(Path(target_python).resolve())
+        except Exception:
+            current_python = str(sys.executable)
+            resolved_target = target_python
+        if (
+            resolved_target
+            and current_python.lower() != resolved_target.lower()
+            and os.getenv("RUNNER_WORKER_PYTHON_REEXECED") != "1"
+            and Path(resolved_target).is_file()
+        ):
+            child_env = os.environ.copy()
+            child_env["RUNNER_WORKER_PYTHON_REEXECED"] = "1"
+            os.execve(resolved_target, [resolved_target, *sys.argv], child_env)
     env.logs_dir.mkdir(parents=True, exist_ok=True)
     env.slots_logs_dir().mkdir(parents=True, exist_ok=True)
 

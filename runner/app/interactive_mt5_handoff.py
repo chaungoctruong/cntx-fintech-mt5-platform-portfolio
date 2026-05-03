@@ -79,6 +79,7 @@ def write_launch_request(
     path = request_path(env, slot_key)
     payload = _read_json(path)
     requested_at = float(payload.get("requested_at") or now)
+    request_type_value = str(request_type or payload.get("request_type") or "ensure_warm_slots")
     response_path(env, slot_key).unlink(missing_ok=True)
     payload.update(
         {
@@ -169,6 +170,7 @@ def write_launch_response(
     worker_pid: int | None = None,
     worker_status: str = "",
     active_job_path: str = "",
+    runtime_state: str = "",
 ) -> dict[str, Any]:
     slot_key = _slot_key(slot_id)
     payload = {

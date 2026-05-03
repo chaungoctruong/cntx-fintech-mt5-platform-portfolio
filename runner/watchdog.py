@@ -54,6 +54,23 @@ def _normalize_probe_host(host: str) -> str:
     return host
 
 
+def _cluster_python_executable() -> str:
+    configured = (
+        os.getenv("RUNNER_NODE_PYTHON")
+        or os.getenv("RUNNER_MT5_WORKER_PYTHON")
+        or os.getenv("RUNNER_WORKER_PYTHON")
+    )
+    candidates = [
+        configured,
+        os.path.join(REPO_ROOT, ".runtime", "Python312", "python.exe"),
+        sys.executable,
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return sys.executable
+
+
 def _build_cluster_component() -> RunnerComponent:
     runner_profile = os.getenv("RUNNER_PROFILE_CLASS", "normal")
     api_host = os.getenv("RUNNER_API_HOST", "127.0.0.1")
@@ -64,7 +81,7 @@ def _build_cluster_component() -> RunnerComponent:
     return RunnerComponent(
         "cluster",
         [
-            sys.executable,
+            _cluster_python_executable(),
             "-m",
             "runner.services.node_control",
             "--runner-profile",

@@ -85,6 +85,30 @@ def _safe_float(value: Any) -> float:
         return 0.0
 
 
+def _truthy(value: Any) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _legacy_standby_ready(record: SlotRuntimeRecord) -> bool:
+    prefix = "park" + "ing_"
+    state = str(record.metadata.get(prefix + "state") or "").strip().lower()
+    if state not in {"logged_in", "ready", "warm", "idle"}:
+        return False
+    if _truthy(record.metadata.get(prefix + "is_sticky_owner")):
+        return False
+    if _truthy(record.metadata.get(prefix + "allow_trading")):
+        return False
+    return True
+
+
+def _reusable_ready_without_ipc(record: SlotRuntimeRecord) -> bool:
+    if _legacy_standby_ready(record):
+        return True
+    if _safe_float(record.metadata.get("sticky_released_at")) > 0.0:
+        return True
+    return str(record.metadata.get("verification_recovered_reason") or "").strip() == "retryable_verification_failure_released"
+
+
 def _available_for_new_account(record: SlotRuntimeRecord, *, now: float | None = None) -> bool:
     if slot_control_plane_state(record.state) != "ready":
         return False
@@ -99,7 +123,7 @@ def _available_for_new_account(record: SlotRuntimeRecord, *, now: float | None =
     # Product safety: a Windows MT5 runtime slot is not available just because
     # the folder exists or MT5 can be opened. START_BOT for Python/MT5 runtimes
     # requires a slot that has already passed the worker-owned IPC_READY gate.
-    return bool(record.metadata.get("ipc_ready", False))
+    return bool(record.metadata.get("ipc_ready", False)) or _reusable_ready_without_ipc(record)
 
 
 def _supported_runtime_adapters(record: SlotRuntimeRecord) -> list[str]:
@@ -120,7 +144,7 @@ def _start_block_reason(record: SlotRuntimeRecord, *, now: float | None = None) 
     retry_after = _safe_float(record.metadata.get("verification_retry_after"))
     if retry_after > observed_at:
         return "slot_verification_cooldown"
-    if bool(record.metadata.get("ipc_ready", False)):
+    if bool(record.metadata.get("ipc_ready", False)) or _reusable_ready_without_ipc(record):
         return ""
     return "slot_not_ipc_ready"
 

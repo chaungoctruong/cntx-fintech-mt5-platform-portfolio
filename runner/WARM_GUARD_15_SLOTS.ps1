@@ -85,6 +85,7 @@ function Resolve-CntxPython {
     )
     $candidatePaths = @(
         $env:CNTX_PYTHON,
+        (Join-Path $RepoRoot ".runtime\\Python312\\python.exe"),
         (Join-Path $RepoRoot ".venv\\Scripts\\python.exe"),
         (Join-Path $RepoRoot "venv\\Scripts\\python.exe"),
         (Join-Path (Split-Path $RepoRoot -Parent) "venv\\Scripts\\python.exe"),

@@ -356,7 +356,7 @@ class ProcessManager:
         *,
         extra_env: dict[str, str] | None = None,
     ) -> int | None:
-        python = sys.executable
+        python = str(getattr(self._env, "worker_python", "") or sys.executable)
         cmd = [python, "-m", "worker.bootstrap", self._normalize_slot_id(slot_id), profile_id]
         return self._spawn_process(slot_id, profile_id, cmd, extra_env=extra_env)
 
@@ -472,7 +472,7 @@ class ProcessManager:
             self.log.warning("spawn_warm_worker skipped unhealthy slot=%s", norm)
             return None
 
-        python = sys.executable
+        python = str(getattr(self._env, "worker_python", "") or sys.executable)
         cmd = [python, "-m", "worker.bootstrap", "--warm", norm]
         env = os.environ.copy()
         env["RUNNER_SLOT_ID"] = norm

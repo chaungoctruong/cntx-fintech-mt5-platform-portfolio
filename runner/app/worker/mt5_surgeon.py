@@ -1010,6 +1010,8 @@ def _copy_template_tree(templates_root: Path, slot_dir: Path) -> None:
     dst_root = Path(slot_dir).resolve()
     for src_path in src_root.rglob("*"):
         relative = src_path.relative_to(src_root)
+        if relative.parts and relative.parts[0].lower() == "logs":
+            continue
         dst_path = dst_root / relative
         if src_path.is_dir():
             dst_path.mkdir(parents=True, exist_ok=True)

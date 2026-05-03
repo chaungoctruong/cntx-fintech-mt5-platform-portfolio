@@ -419,13 +419,83 @@ class SlotManager:
         machine.transition(SlotState.READY, reason="execution_snapshot_stale_recovered")
         return record.clone()
 
-    def _find_active_for_account(self, account_id: str) -> SlotRuntimeRecord | None:
+    def _overlay_stop_active_job(
+        self,
+        record: SlotRuntimeRecord,
+        account_id: str,
+        deployment_id: str,
+    ) -> bool:
+        try:
+            payload = self._runtime_launcher.load_active_job(account_id)
+        except Exception:
+            return False
+        if not payload:
+            return False
+        job_account_id = str(payload.get("account_id") or payload.get("profile_id") or "").strip()
+        job_deployment_id = str(payload.get("deployment_id") or "").strip()
+        job_slot_id = slot_storage_id(str(payload.get("slot_id") or ""))
+        if job_account_id and job_account_id != account_id:
+            return False
+        if deployment_id and job_deployment_id and job_deployment_id != deployment_id:
+            return False
+        if job_slot_id and job_slot_id != record.slot_id:
+            return False
+        try:
+            worker_pid = int(payload.get("worker_pid") or payload.get("pid") or payload.get("launcher_pid") or 0)
+        except Exception:
+            worker_pid = 0
+        if worker_pid > 0:
+            record.worker_pid = worker_pid
+        terminal_path = str(payload.get("terminal_path") or "").strip()
+        if terminal_path:
+            record.terminal_path = terminal_path
+        if job_deployment_id and record.binding and not record.binding.deployment_id:
+            record.binding.deployment_id = job_deployment_id
+        record.metadata["stop_lookup_active_job_fallback"] = True
+        record.metadata["stop_lookup_active_job_pid"] = worker_pid
+        record.metadata["stop_lookup_active_job_at"] = time.time()
+        return True
+
+    def _find_active_for_account(
+        self,
+        account_id: str,
+        *,
+        include_warm_bound: bool = False,
+        hydrate_from_active_job: bool = False,
+        deployment_id: str = "",
+    ) -> SlotRuntimeRecord | None:
+        account_id = str(account_id or "").strip()
+        deployment_id = str(deployment_id or "").strip()
+        lookup_states = {
+            SlotState.PREPARING,
+            SlotState.VERIFYING,
+            SlotState.READY,
+            SlotState.ACTIVE,
+            SlotState.RUNNING,
+            SlotState.DEGRADED,
+            SlotState.STOPPING,
+        }
+        if include_warm_bound:
+            lookup_states.update({SlotState.IPC_READY, SlotState.WARM_IDLE})
         for record in self._candidate_slots():
             if not record.binding:
                 continue
             if record.binding.account_id != account_id:
                 continue
-            if record.state in {SlotState.PREPARING, SlotState.VERIFYING, SlotState.READY, SlotState.ACTIVE, SlotState.RUNNING, SlotState.DEGRADED, SlotState.STOPPING}:
+            if deployment_id and record.binding.deployment_id and record.binding.deployment_id != deployment_id:
+                continue
+            if record.state in lookup_states:
+                if hydrate_from_active_job:
+                    hydrated = self._overlay_stop_active_job(record, account_id, deployment_id)
+                    if hydrated and record.state in {SlotState.IPC_READY, SlotState.WARM_IDLE}:
+                        self._log.info(
+                            "[SLOT_MANAGER] stop_lookup_active_job_fallback account_id=%s deployment_id=%s slot_id=%s state=%s pid=%s",
+                            account_id,
+                            deployment_id,
+                            record.slot_id,
+                            record.state.value,
+                            record.worker_pid,
+                        )
                 return record
         return None
 
@@ -504,13 +574,36 @@ class SlotManager:
         )
         return SlotCommandResult(record=result_record, message="bot_stop_idempotent_cleanup")
 
-    def _available_for_start(self, record: SlotRuntimeRecord, account_id: str) -> bool:
-        if record.state in {SlotState.BROKEN, SlotState.REBUILDING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.ACTIVE, SlotState.STOPPING, SlotState.DEGRADED}:
-            return False
+    def _ipc_ready_status(self, record: SlotRuntimeRecord, command: RunnerCommand | None = None) -> tuple[bool, str]:
+        if not bool(getattr(self._env, "require_ipc_ready_for_start", True)):
+            return True, ""
+        if bool(record.metadata.get("ipc_ready", False)):
+            return True, ""
+        if record.state in {SlotState.IPC_READY, SlotState.WARM_IDLE}:
+            return True, ""
+        return False, "slot_not_ipc_ready"
+
+    def _start_availability_reason(
+        self,
+        record: SlotRuntimeRecord,
+        account_id: str,
+        command: RunnerCommand | None = None,
+    ) -> str:
+        if record.state in {
+            SlotState.BROKEN,
+            SlotState.REBUILDING,
+            SlotState.PREPARING,
+            SlotState.VERIFYING,
+            SlotState.ACTIVE,
+            SlotState.RUNNING,
+            SlotState.STOPPING,
+            SlotState.DEGRADED,
+        }:
+            return f"slot_not_available:{record.state.value}"
         if record.binding and record.account_id and record.account_id != account_id:
-            return False
+            return "slot_bound_to_other_account"
         if record.sticky_account_id and record.sticky_account_id != account_id:
-            return False
+            return "slot_reserved_for_sticky_account"
         if self._verification_slot_retry_after(record) > time.time():
             return "slot_verification_cooldown"
         ok, reason = self._ipc_ready_status(record, command)
@@ -684,8 +777,8 @@ class SlotManager:
         if command.slot_id:
             requested_slot_id = slot_storage_id(command.slot_id)
             record = self._record_for_slot(requested_slot_id)
-            reason = self._start_unavailable_reason(record, account_id)
-            if reason != "ok":
+            reason = self._start_availability_reason(record, account_id, command)
+            if reason:
                 self._log.warning(
                     "[SLOT_MANAGER] selected slot rejected account_id=%s deployment_id=%s requested_slot_id=%s reason=%s",
                     command.account_id,
@@ -698,6 +791,8 @@ class SlotManager:
 
         sticky: SlotRuntimeRecord | None = None
         neutral: SlotRuntimeRecord | None = None
+        reusable: SlotRuntimeRecord | None = None
+        reject_reasons: list[str] = []
         for record in self._candidate_slots():
             reject_reason = self._start_availability_reason(record, account_id, command)
             if reject_reason:
@@ -717,6 +812,15 @@ class SlotManager:
             return sticky
         if neutral is not None:
             return neutral
+        if reusable is not None:
+            return reusable
+        if reject_reasons:
+            self._log.warning(
+                "[SLOT_MANAGER] no eligible slot account_id=%s deployment_id=%s reasons=%s",
+                command.account_id,
+                command.deployment_id,
+                sorted(set(reject_reasons)),
+            )
         raise RuntimeError("no_free_slot")
 
     def _build_binding(self, command: RunnerCommand) -> SlotBinding:
@@ -762,7 +866,7 @@ class SlotManager:
         except Exception:
             return max(self._interactive_handoff_timeout_sec(), 15.0)
 
-    def _interactive_handoff_deadline(self) -> float:
+    def _interactive_handoff_deadline(self, request_type: str = "") -> float:
         return time.time() + self._interactive_handoff_final_timeout_sec()
 
     def _inline_handoff_owned_until(self, record: SlotRuntimeRecord) -> float:
@@ -1840,7 +1944,12 @@ class SlotManager:
 
     def stop_bot(self, command: RunnerCommand, *, keep_sticky: bool = True) -> SlotCommandResult:
         with self._lock:
-            record = self._find_active_for_account(command.account_id)
+            record = self._find_active_for_account(
+                command.account_id,
+                include_warm_bound=True,
+                hydrate_from_active_job=True,
+                deployment_id=command.deployment_id,
+            )
             if record is not None:
                 if command.slot_id and slot_storage_id(command.slot_id) != slot_storage_id(record.slot_id):
                     raise RuntimeError("active_finder_slot_mismatch")
@@ -1854,6 +1963,7 @@ class SlotManager:
         with self._lock:
             if stopped:
                 record.clear_binding(keep_sticky=keep_sticky)
+                self._clear_interactive_handoff_metadata(record)
             machine = self._machine(record)
             if (
                 bool(getattr(self._env, "require_resident_worker_for_start", True))

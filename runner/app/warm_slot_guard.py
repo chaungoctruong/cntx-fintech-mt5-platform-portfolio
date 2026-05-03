@@ -750,7 +750,8 @@ def _spawn_runtime_worker_in_current_session(
     runtime_owner_token: str = "",
     runtime_generation: object = None,
 ) -> int:
-    cmd = [sys.executable, "-m", "worker.bootstrap", str(slot_id), str(profile_id)]
+    python = str(getattr(env, "worker_python", "") or sys.executable)
+    cmd = [python, "-m", "worker.bootstrap", str(slot_id), str(profile_id)]
     child_env = os.environ.copy()
     child_env["RUNNER_SLOT_ID"] = str(slot_id)
     child_env["RUNNER_PROFILE_ID"] = str(profile_id)

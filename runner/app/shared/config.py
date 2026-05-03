@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -193,6 +194,47 @@ def _env_list(name: str, default: str = "") -> list[str]:
     if not text or text.lower() in {"0", "false", "no", "none", "off"}:
         return []
     return [item.strip() for item in text.replace(";", ",").split(",") if item.strip()]
+
+
+def _slot_ids_from_count(count: int, max_slots: int) -> list[str]:
+    limit = max(0, min(int(count or 0), int(max_slots or 0)))
+    return [f"slot_{idx:02d}" for idx in range(1, limit + 1)]
+
+
+def _slot_ids_from_csv(raw: str, max_slots: int) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    max_slot_number = max(1, int(max_slots or 1))
+    text = str(raw or "").strip()
+    if not text or text.lower() in {"0", "false", "no", "none", "off"}:
+        return result
+    for item in text.replace(";", ",").split(","):
+        normalized = slot_storage_id(item)
+        if not normalized:
+            continue
+        digits = "".join(ch for ch in normalized if ch.isdigit())
+        if not digits:
+            continue
+        try:
+            number = int(digits)
+        except Exception:
+            continue
+        if number < 1 or number > max_slot_number:
+            continue
+        slot_id = f"slot_{number:02d}"
+        if slot_id in seen:
+            continue
+        seen.add(slot_id)
+        result.append(slot_id)
+    return result
+
+
+def _resolve_config_path(value: str | Path | None, default: str | Path) -> Path:
+    raw = str(value or "").strip()
+    path = Path(raw or str(default)).expanduser()
+    if not path.is_absolute():
+        path = find_project_root() / path
+    return path.resolve()
 
 
 class RunnerEnv:
@@ -518,6 +560,10 @@ class RunnerEnv:
         self.prepare_account_legacy_mt5 = _env_bool("PREPARE_ACCOUNT_LEGACY_MT5", False)
 
         self.cntx_root = Path(_env("CNTX_ROOT", str(find_project_root()))).resolve()
+        worker_python_raw = _env("RUNNER_MT5_WORKER_PYTHON") or _env("RUNNER_WORKER_PYTHON")
+        default_worker_python = (self.cntx_root / ".runtime" / "Python312" / "python.exe").resolve()
+        worker_python = Path(worker_python_raw).expanduser().resolve() if worker_python_raw else default_worker_python
+        self.worker_python = str(worker_python if worker_python.exists() else Path(sys.executable).resolve())
         default_bot_trading_root = (find_project_root() / "bot-trading").resolve()
         self.bot_trading_root = str(Path(_env("BOT_TRADING_ROOT", str(default_bot_trading_root))).expanduser().resolve())
         self.runner_bot_catalog_enabled = _env_bool("RUNNER_BOT_CATALOG_ENABLED", True)
