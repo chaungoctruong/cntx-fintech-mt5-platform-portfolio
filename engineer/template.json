@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "kind": "template_verify_manifest",
+  "root": "engineer/templates",
+  "secret_policy": {
+    "store_backend_password_in_repo": false,
+    "store_backend_password_on_disk": false,
+    "credential_source": "backend_request_payload"
+  },
+  "backend_payload_required_fields": [
+    "request_id",
+    "account_login",
+    "account_password",
+    "account_server"
+  ],
+  "verify_workers": [
+    {
+      "id": "verify_01",
+      "path": "engineer/templates/verify_01",
+      "role": "account_password_verify",
+      "accepts_backend_payload": true,
+      "required_verify_steps": [
+        "mt5_login",
+        "account_info_match"
+      ],
+      "returns": [
+        "request_id",
+        "verified",
+        "account_login",
+        "account_server",
+        "reason"
+      ]
+    },
+    {
+      "id": "verify_02",
+      "path": "engineer/templates/verify_02",
+      "role": "account_password_verify",
+      "accepts_backend_payload": true,
+      "required_verify_steps": [
+        "mt5_login",
+        "account_info_match"
+      ],
+      "returns": [
+        "request_id",
+        "verified",
+        "account_login",
+        "account_server",
+        "reason"
+      ]
+    }
+  ]
+}
