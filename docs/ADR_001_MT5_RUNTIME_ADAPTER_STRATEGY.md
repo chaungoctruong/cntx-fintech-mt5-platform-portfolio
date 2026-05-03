@@ -57,10 +57,7 @@ Linux handoff remains blocked while:
 IPC_READY_SLOT_COUNT = 0
 ```
 
-If Python MT5 IPC continues to be unstable for a broker/runtime package, the strategic adapter options are:
-
-- MT5-side bridge
-- broker API where available
+If Python MT5 IPC continues to be unstable for a broker/runtime package, evaluate broker API integration where available.
 
 ## 3. Invariants
 
@@ -181,20 +178,7 @@ Use this only with fail-fast rules:
 - no debug loop beyond the agreed timebox
 - mark failed slots `DEGRADED/REJECTED`
 
-Option B: Implement MT5-side bridge.
-
-Target direction:
-
-```text
-Python worker
--> local per-slot channel
--> MT5 EA/bridge inside terminal
--> MT5 account/trade APIs
-```
-
-This avoids relying on Python `MetaTrader5.initialize()` as the terminal attach path.
-
-Option C: Use broker API where available.
+Option B: Use broker API where available.
 
 This should be evaluated per broker and must preserve:
 

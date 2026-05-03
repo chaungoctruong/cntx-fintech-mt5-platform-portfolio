@@ -96,7 +96,33 @@ def _available_for_new_account(record: SlotRuntimeRecord, *, now: float | None =
         return False
     if _safe_float(record.metadata.get("verification_retry_after")) > float(now if now is not None else time.time()):
         return False
-    return True
+    # Product safety: a Windows MT5 runtime slot is not available just because
+    # the folder exists or MT5 can be opened. START_BOT for Python/MT5 runtimes
+    # requires a slot that has already passed the worker-owned IPC_READY gate.
+    return bool(record.metadata.get("ipc_ready", False))
+
+
+def _supported_runtime_adapters(record: SlotRuntimeRecord) -> list[str]:
+    supported: list[str] = []
+    if bool(record.metadata.get("ipc_ready", False)):
+        supported.append("python_mt5_ipc")
+    return supported
+
+
+def _start_block_reason(record: SlotRuntimeRecord, *, now: float | None = None) -> str:
+    observed_at = float(now if now is not None else time.time())
+    if slot_control_plane_state(record.state) != "ready":
+        return f"slot_unavailable_state:{record.state.value}"
+    if record.binding:
+        return "slot_has_active_binding"
+    if str(record.sticky_account_id or "").strip():
+        return "slot_reserved_for_sticky_account"
+    retry_after = _safe_float(record.metadata.get("verification_retry_after"))
+    if retry_after > observed_at:
+        return "slot_verification_cooldown"
+    if bool(record.metadata.get("ipc_ready", False)):
+        return ""
+    return "slot_not_ipc_ready"
 
 
 def slot_inventory_entry(
@@ -149,6 +175,9 @@ def slot_inventory_entry(
     resident_worker_owner = bool(record.metadata.get("resident_worker_owner", False))
     resident_worker_pid = int(record.metadata.get("resident_worker_pid") or 0)
     resident_worker_heartbeat_at = _safe_float(record.metadata.get("resident_worker_heartbeat_at"))
+    supported_runtime_adapters = _supported_runtime_adapters(record)
+    start_block_reason = _start_block_reason(record, now=observed_at)
+    available_for_new_account = _available_for_new_account(record, now=observed_at)
     return {
         "slot_id": slot_contract_id(record.slot_id),
         "storage_slot_id": slot_storage_id(record.slot_id),
@@ -171,7 +200,11 @@ def slot_inventory_entry(
         "failure_category": record.failure_category,
         "updated_at": record.updated_at,
         "has_binding": bool(record.binding),
-        "available_for_new_account": _available_for_new_account(record, now=observed_at),
+        "available_for_new_account": available_for_new_account,
+        "start_eligible": available_for_new_account,
+        "start_block_reason": start_block_reason,
+        "supported_runtime_adapters": supported_runtime_adapters,
+        "requires_ipc_ready_before_start": True,
         "ipc_ready": ipc_ready,
         "broker": str(record.metadata.get("broker") or "").strip(),
         "server": str(record.metadata.get("server") or "").strip(),

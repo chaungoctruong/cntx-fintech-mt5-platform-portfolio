@@ -161,24 +161,16 @@ class WarmSlotGuardTests(unittest.TestCase):
 
             (slot_dir / "Config").mkdir(parents=True, exist_ok=True)
             (slot_dir / "Config" / "servers.dat").write_text("keep", encoding="utf-8")
-            (templates_root / "MQL5" / "Experts" / "Examples").mkdir(parents=True, exist_ok=True)
-            (templates_root / "MQL5" / "Indicators" / "Examples").mkdir(parents=True, exist_ok=True)
             (templates_root / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
             (templates_root / "MQL5" / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
-            (templates_root / "MQL5" / "Experts" / "Examples" / "Moving Average.ex5").write_text("template", encoding="utf-8")
-            (templates_root / "MQL5" / "Indicators" / "Examples" / "MACD.ex5").write_text("template", encoding="utf-8")
             (templates_root / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("template", encoding="utf-8")
             (templates_root / "MQL5" / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("template", encoding="utf-8")
 
             self.assertTrue(_slot_has_core_runtime(slot_dir))
             self.assertFalse(_slot_has_core_runtime(slot_dir, templates_root))
 
-            (slot_dir / "MQL5" / "Experts" / "Examples").mkdir(parents=True, exist_ok=True)
-            (slot_dir / "MQL5" / "Indicators" / "Examples").mkdir(parents=True, exist_ok=True)
             (slot_dir / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
             (slot_dir / "MQL5" / "Profiles" / "Charts" / "Default").mkdir(parents=True, exist_ok=True)
-            (slot_dir / "MQL5" / "Experts" / "Examples" / "Moving Average.ex5").write_text("slot", encoding="utf-8")
-            (slot_dir / "MQL5" / "Indicators" / "Examples" / "MACD.ex5").write_text("slot", encoding="utf-8")
             (slot_dir / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("slot", encoding="utf-8")
             (slot_dir / "MQL5" / "Profiles" / "Charts" / "Default" / "chart04.chr").write_text("slot", encoding="utf-8")
             self.assertTrue(_slot_has_core_runtime(slot_dir, templates_root))
@@ -245,6 +237,9 @@ class WarmSlotGuardTests(unittest.TestCase):
                     metadata={
                         "warm_guard_recovery_status": "RECOVERING",
                         "warm_guard_missing_pid": 100,
+                        "mt5_liveness": {"state": "degraded", "reason": "stale_ipc_failure"},
+                        "mt5_recovery_status": "failed",
+                        "last_mt5_recovery_error": "-10003 stale",
                     },
                 )
             )
@@ -273,6 +268,10 @@ class WarmSlotGuardTests(unittest.TestCase):
         self.assertEqual(record.state, SlotState.READY)
         self.assertEqual(record.last_reason, "warm_guard_running_slot_recovered")
         self.assertEqual(record.metadata["warm_guard_recovery_status"], "READY")
+        self.assertNotIn("mt5_liveness", record.metadata)
+        self.assertNotIn("last_mt5_recovery_error", record.metadata)
+        self.assertEqual(record.metadata["mt5_recovery_status"], "recovered")
+        self.assertEqual(record.metadata["mt5_recovery_attempts"], 0)
 
     def test_clear_stale_always_on_idle_binding_returns_slot_to_ready(self) -> None:
         with runner_test_env(

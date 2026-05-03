@@ -1,0 +1,14 @@
+{
+  "DBGMarkets": {
+    "servers": ["DBGMarkets-Live"],
+    "package_path": "C:\\hatang\\engineer\\packages\\dbgmarkets",
+    "verify_workers": [],
+    "slots_root": "C:\\hatang\\engineer\\slots\\dbgmarkets"
+  },
+  "Exness": {
+    "servers": ["Exness-MT5Trial17"],
+    "package_path": "C:\\hatang\\engineer\\packages\\exness",
+    "verify_workers": [],
+    "slots_root": "C:\\hatang\\engineer\\slots\\exness"
+  }
+}

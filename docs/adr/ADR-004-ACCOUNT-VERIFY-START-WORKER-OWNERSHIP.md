@@ -99,7 +99,7 @@ Windows runner capacity is not the number of copied slot folders.
 Capacity is:
 
 ```text
-count(slots where ipc_ready=true or bridge_ready=true, resident owner is fresh, broker/server match, and slot is not degraded)
+count(slots where ipc_ready=true, resident owner is fresh, broker/server match, and slot is not degraded)
 ```
 
 If no slot passes that gate:

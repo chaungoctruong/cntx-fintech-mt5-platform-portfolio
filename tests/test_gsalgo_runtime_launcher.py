@@ -51,6 +51,7 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
                 process_manager = ProcessManager(env, logging.getLogger("gsalgo-test"))
                 launcher = RuntimeLauncher(env, process_manager, logging.getLogger("gsalgo-test"))
                 command = build_command(payload={"symbol": "XAUUSD.G"})
+                command.account.password = "gsalgo-runtime-password"
                 command.bot = BotPackageSpec(
                     bot_name="gsalgo_mt5_bot",
                     bot_version="v0.1.2",
@@ -87,8 +88,10 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
             self.assertEqual(config["mt5"]["terminal_path"], record.terminal_path)
             self.assertEqual(config["mt5"]["login"], int(command.login))
             self.assertEqual(config["mt5"]["password"], command.account.password)
+            self.assertEqual(config["mt5"]["password_storage"], "plaintext_external_runtime_config")
             self.assertEqual(config["mt5"]["server"], command.server)
             self.assertGreater(int(config["mt5"]["magic"]), 0)
+            self.assertNotIn(command.account.password, json.dumps(payload))
 
             active_job = launcher.save_active_job(command.account_id, payload)
             self.assertTrue(active_job.is_file())

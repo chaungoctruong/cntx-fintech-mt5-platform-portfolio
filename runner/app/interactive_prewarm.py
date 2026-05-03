@@ -25,7 +25,12 @@ try:
     from session_shards import current_report_suffix, current_shard_name, suffixed_path
     from shared.mt5_credential_state import detect_dirty_mt5_credential_state
     from worker.parking_policy import record_parking_state, slot_allows_parking
-    from worker.mt5_surgeon import kill_existing_terminal, prepare_files, sanitize_slot_for_warm_prewarm
+    from worker.mt5_surgeon import (
+        clear_slot_mql5_runtime_surface,
+        kill_existing_terminal,
+        prepare_files,
+        sanitize_slot_for_warm_prewarm,
+    )
 except Exception:
     from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
     from runner.app.shared.mt5_credential_state import detect_dirty_mt5_credential_state
@@ -37,7 +42,12 @@ except Exception:
     )
     from runner.app.session_shards import current_report_suffix, current_shard_name, suffixed_path
     from runner.app.worker.parking_policy import record_parking_state, slot_allows_parking
-    from runner.app.worker.mt5_surgeon import kill_existing_terminal, prepare_files, sanitize_slot_for_warm_prewarm
+    from runner.app.worker.mt5_surgeon import (
+        clear_slot_mql5_runtime_surface,
+        kill_existing_terminal,
+        prepare_files,
+        sanitize_slot_for_warm_prewarm,
+    )
 
 
 @dataclass
@@ -209,9 +219,16 @@ def _existing_warm_credentials(slot_dir: Path) -> WarmSlotCredentials | None:
     return None
 
 
+def _allow_legacy_slot_warm_credentials(env: RunnerEnv | None) -> bool:
+    raw = str(
+        getattr(env, "allow_preserve_slot_warm_credentials", "")
+        or os.getenv("RUNNER_ALLOW_PRESERVE_SLOT_WARM_CREDENTIALS", "")
+        or ""
+    ).strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 _TEMPLATE_RUNTIME_SENTINELS = (
-    Path("MQL5") / "Experts" / "Examples" / "Moving Average.ex5",
-    Path("MQL5") / "Indicators" / "Examples" / "MACD.ex5",
     Path("Profiles") / "Charts" / "Default" / "chart04.chr",
     Path("MQL5") / "Profiles" / "Charts" / "Default" / "chart04.chr",
 )
@@ -275,9 +292,12 @@ def _prepare_and_launch_slot(
         result.error = "missing_terminal"
         return result
 
-    preserved_credentials = None if parking_allowed else _existing_warm_credentials(slot_dir)
+    allow_preserved_credentials = _allow_legacy_slot_warm_credentials(env)
+    preserved_credentials = None
+    if not parking_allowed and allow_preserved_credentials:
+        preserved_credentials = _existing_warm_credentials(slot_dir)
     if env is not None and not parking_allowed and preserved_credentials is None:
-        result.error = "warm_credentials_missing"
+        result.error = "warm_credentials_missing" if allow_preserved_credentials else "warm_credentials_disabled"
         result.parking_state = "blocked_missing_credentials"
         return result
     if preserved_credentials is not None:
@@ -331,6 +351,7 @@ def _prepare_and_launch_slot(
                 result.last_checked_at = time.time()
                 stable_pid = _find_running_pid(terminal)
                 if stable_pid:
+                    clear_slot_mql5_runtime_surface(slot_dir)
                     result.stable_running = True
                     result.running = True
                     result.stable_pid = stable_pid
@@ -348,6 +369,7 @@ def _prepare_and_launch_slot(
                     break
                 result.error = "terminal_exited_before_stable_window"
             else:
+                clear_slot_mql5_runtime_surface(slot_dir)
                 result.stable_running = True
                 result.running = True
                 result.stable_pid = pid

@@ -55,6 +55,20 @@ logs/*.jsonl
 frontend-v2/.next/
 frontend-v2/out/
 
+# Generated MT5 runtime/slot copies. These can contain terminal binaries,
+# broker cache, account state, history, and local license/runtime files.
+engineer/bridge_demo/
+engineer/bridge_templates/
+engineer/slot_recovery_lab/
+engineer/slots_quarantine/
+**/Config/accounts.dat
+**/Config/terminal.lic
+**/terminal64.exe
+**/MetaEditor64.exe
+**/metatester64.exe
+**/uninstall.exe
+*.ex5
+
 # Large binaries / temp
 engineer/templates/exness/terminal64.exe
 engineer/templates/exness/MetaEditor64.exe

@@ -48,19 +48,19 @@ flowchart TB
         subgraph slot01["slot-01"]
             worker01["Bot Runtime Worker\nPython / C++"]
             risk01["Per-slot Risk Guard"]
-            adapter01["MT5 Adapter / EA Bridge"]
+            adapter01["MT5 Execution Adapter"]
             mt501["Dedicated MT5 Terminal"]
         end
 
         subgraph slot02["slot-02"]
             worker02["Bot Runtime Worker"]
-            adapter02["MT5 Adapter / EA Bridge"]
+            adapter02["MT5 Execution Adapter"]
             mt502["Dedicated MT5 Terminal"]
         end
 
         subgraph slotN["slot-N"]
             workerN["Bot Runtime Worker"]
-            adapterN["MT5 Adapter / EA Bridge"]
+            adapterN["MT5 Execution Adapter"]
             mt5N["Dedicated MT5 Terminal"]
         end
     end

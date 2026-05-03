@@ -31,6 +31,7 @@ class MT5SurgeonTests(unittest.TestCase):
             (slot_dir / "MQL5" / "Indicators" / "Examples").mkdir(parents=True, exist_ok=True)
             (slot_dir / "MQL5" / "Scripts" / "Examples").mkdir(parents=True, exist_ok=True)
             (slot_dir / "MQL5" / "Services" / "Noise").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "MQL5" / "Include" / "Expert").mkdir(parents=True, exist_ok=True)
             (slot_dir / "Config").mkdir(parents=True, exist_ok=True)
             (slot_dir / "bases" / "Default" / "trades" / "0").mkdir(parents=True, exist_ok=True)
             (slot_dir / "Tester" / "Agent-01").mkdir(parents=True, exist_ok=True)
@@ -50,6 +51,7 @@ class MT5SurgeonTests(unittest.TestCase):
             (slot_dir / "Config" / "hotkeys.ini").write_text("drop", encoding="utf-8")
             (slot_dir / "Config" / "servers.dat").write_text("keep", encoding="utf-8")
             (slot_dir / "Config" / "terminal.lic").write_text("keep", encoding="utf-8")
+            (slot_dir / "MQL5" / "Include" / "Expert" / "ExpertBase.mqh").write_text("drop", encoding="utf-8")
             (slot_dir / "bases" / "Default" / "trades" / "0" / "cache.dat").write_text("drop", encoding="utf-8")
             (slot_dir / "Tester" / "Agent-01" / "agent.log").write_text("drop", encoding="utf-8")
             (slot_dir / "Config" / "terminal.ini").write_text(
@@ -75,10 +77,11 @@ class MT5SurgeonTests(unittest.TestCase):
                 [line for line in (slot_dir / "MQL5" / "Profiles" / "Charts" / "Default" / "order.wnd").read_text(encoding="ascii").splitlines() if line],
                 ["chart01.chr"],
             )
-            self.assertEqual(list((slot_dir / "MQL5" / "Experts").iterdir()), [])
-            self.assertEqual(list((slot_dir / "MQL5" / "Indicators").iterdir()), [])
-            self.assertEqual(list((slot_dir / "MQL5" / "Scripts").iterdir()), [])
-            self.assertEqual(list((slot_dir / "MQL5" / "Services").iterdir()), [])
+            self.assertFalse((slot_dir / "MQL5" / "Experts").exists())
+            self.assertFalse((slot_dir / "MQL5" / "Indicators").exists())
+            self.assertFalse((slot_dir / "MQL5" / "Scripts").exists())
+            self.assertFalse((slot_dir / "MQL5" / "Services").exists())
+            self.assertFalse((slot_dir / "MQL5" / "Include" / "Expert").exists())
             self.assertFalse((slot_dir / "Config" / "accounts.dat").exists())
             self.assertFalse((slot_dir / "Config" / "agents.dat").exists())
             self.assertFalse((slot_dir / "Config" / "settings.ini").exists())
@@ -93,7 +96,7 @@ class MT5SurgeonTests(unittest.TestCase):
             config_ini = (slot_dir / "Config" / "config.ini").read_text(encoding="utf-16le")
             common_ini = (slot_dir / "Config" / "common.ini").read_text(encoding="utf-16le")
             self.assertIn("[Start]", terminal_ini)
-            self.assertIn("LastPage=7", terminal_ini)
+            self.assertIn("LastPage=0", terminal_ini)
             self.assertIn("AutoConnect=0", common_ini)
             self.assertIn("Enabled=0", terminal_ini)
             self.assertIn("AllowLiveTrading=0", terminal_ini)
@@ -206,8 +209,8 @@ class MT5SurgeonTests(unittest.TestCase):
                 templates_root=templates_root,
             )
 
-            self.assertTrue((slot_dir / "MQL5" / "Experts" / "Examples" / "keep.ex5").exists())
-            self.assertTrue((slot_dir / "MQL5" / "Indicators" / "Examples" / "keep.ex5").exists())
+            self.assertFalse((slot_dir / "MQL5" / "Experts").exists())
+            self.assertFalse((slot_dir / "MQL5" / "Indicators").exists())
             self.assertTrue((slot_dir / "Profiles" / "Charts" / "Default" / "chart04.chr").exists())
             self.assertTrue((slot_dir / "Sounds" / "alert.wav").exists())
             self.assertFalse((slot_dir / "MQL5" / "Experts" / "Stale").exists())
@@ -220,7 +223,7 @@ class MT5SurgeonTests(unittest.TestCase):
             self.assertIn("Campaign=", common_ini)
             self.assertIn("Source=", common_ini)
 
-    def test_prepare_files_keeps_template_mql5_defaults_for_warm_slots(self) -> None:
+    def test_prepare_files_strips_template_mql5_defaults_for_warm_slots(self) -> None:
         with runner_test_env(extra_env={"MT5_WARM_MINIMAL_UI_ENABLED": "1"}) as (_env, root):
             templates_root = root / "templates"
             slot_dir = root / "instances" / "slot_10"
@@ -245,8 +248,8 @@ class MT5SurgeonTests(unittest.TestCase):
                 warm_mode=True,
             )
 
-            self.assertTrue((slot_dir / "MQL5" / "Experts" / "Examples" / "keep.ex5").exists())
-            self.assertTrue((slot_dir / "MQL5" / "Indicators" / "Examples" / "keep.ex5").exists())
+            self.assertFalse((slot_dir / "MQL5" / "Experts").exists())
+            self.assertFalse((slot_dir / "MQL5" / "Indicators").exists())
             self.assertTrue((slot_dir / "Profiles" / "Charts" / "Default" / "chart04.chr").exists())
             self.assertTrue((slot_dir / "MQL5" / "Profiles" / "Charts" / "Default" / "chart04.chr").exists())
 
@@ -384,7 +387,7 @@ class MT5SurgeonTests(unittest.TestCase):
             common_ini = (slot_dir / "Config" / "common.ini").read_text(encoding="utf-16le")
             self.assertTrue(any(path.endswith("terminal.ini") for path in touched))
             self.assertIn("[Start]", terminal_ini)
-            self.assertIn("NextPage=7", terminal_ini)
+            self.assertIn("NextPage=0", terminal_ini)
             self.assertIn("LastScanServer=Exness-MT5Trial", terminal_ini)
             self.assertNotIn("Environment=ABC123", common_ini)
             self.assertIn("Server=Exness-MT5Trial17", common_ini)
@@ -549,7 +552,7 @@ class MT5SurgeonTests(unittest.TestCase):
             self.assertIn("Services=0", common_ini)
             self.assertIn("Campaign=", common_ini)
             self.assertIn("Source=", common_ini)
-            self.assertIn("NextPage=7", terminal_ini)
+            self.assertIn("NextPage=0", terminal_ini)
             self.assertIn("Onboarding=0", terminal_ini)
             self.assertIn("MarketWatchTab=0", terminal_ini)
             self.assertIn("Login=63262242", config_ini)

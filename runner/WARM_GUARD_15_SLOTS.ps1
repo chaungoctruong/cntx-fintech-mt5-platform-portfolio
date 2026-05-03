@@ -4,7 +4,10 @@ param(
     [double]$PollSec = 15,
     [double]$RepairCooldownSec = 45,
     [int]$RepairBatch = 1,
+    [double]$StaggerSec = 4,
+    [double]$SettleSec = 8,
     [double]$StableSec = 20,
+    [double]$FinalSettleSec = 20,
     [double]$VerificationWakePollSec = 0.5,
     [string]$SlotIds = "",
     [string]$ShardName = "",
@@ -199,12 +202,12 @@ if (-not [string]::IsNullOrWhiteSpace($SessionShardManifestPath)) {
     $env:SESSION_SHARD_MANIFEST_PATH = $SessionShardManifestPath
 }
 Set-MT5SessionPolicy -Source "warm_guard"
-Write-GuardLog ("start slots={0} poll_sec={1} verification_wake_poll_sec={2} repair_batch={3} stable_sec={4}" -f $Slots, $PollSec, $VerificationWakePollSec, $RepairBatch, $StableSec)
+Write-GuardLog ("start slots={0} poll_sec={1} verification_wake_poll_sec={2} repair_batch={3} stagger_sec={4} settle_sec={5} stable_sec={6} final_settle_sec={7}" -f $Slots, $PollSec, $VerificationWakePollSec, $RepairBatch, $StaggerSec, $SettleSec, $StableSec, $FinalSettleSec)
 Start-TemplateVerificationWorker
 
 Push-Location $repoRoot
 try {
-    $argList = @("-m", "runner.app.warm_slot_guard", "--slots", $Slots, "--poll-sec", $PollSec, "--verification-wake-poll-sec", $VerificationWakePollSec, "--repair-cooldown-sec", $RepairCooldownSec, "--repair-batch", $RepairBatch, "--stagger-sec", 4, "--settle-sec", 8, "--stable-sec", $StableSec, "--final-settle-sec", 20, "--attempts", 2)
+    $argList = @("-m", "runner.app.warm_slot_guard", "--slots", $Slots, "--poll-sec", $PollSec, "--verification-wake-poll-sec", $VerificationWakePollSec, "--repair-cooldown-sec", $RepairCooldownSec, "--repair-batch", $RepairBatch, "--stagger-sec", $StaggerSec, "--settle-sec", $SettleSec, "--stable-sec", $StableSec, "--final-settle-sec", $FinalSettleSec, "--attempts", 2)
     if (-not [string]::IsNullOrWhiteSpace($SlotIds)) {
         $argList += @("--slot-ids", $SlotIds)
     }

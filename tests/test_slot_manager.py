@@ -705,6 +705,18 @@ class SlotManagerTests(unittest.TestCase):
         self.assertEqual(inventory["mt5_recovery_status"], "recovering")
         self.assertTrue(inventory["mt5_recovery_retry_pending"])
 
+    def test_metrics_snapshot_stops_accepting_when_no_ipc_ready_start_slots(self) -> None:
+        manager, _publisher, _proc = self._build_manager()
+        manager._env.require_ipc_ready_for_start = True
+
+        snapshot = manager.metrics_snapshot()
+
+        self.assertEqual(snapshot["slots_start_eligible"], 0)
+        self.assertEqual(snapshot["slots_ipc_ready"], 0)
+        self.assertFalse(snapshot["accepting_new_accounts"])
+        self.assertFalse(snapshot["scale_vps"]["allow_start_on_this_runner"])
+        self.assertEqual(snapshot["scale_vps"]["reason"], "no_ipc_ready_start_slots")
+
     def test_scale_vps_redirects_new_accounts_when_active_users_hit_soft_limit(self) -> None:
         ctx = runner_test_env(
             max_slots=15,
@@ -808,6 +820,7 @@ class SlotManagerTests(unittest.TestCase):
     def test_slot_inventory_marks_unreserved_ready_slot_available_for_new_account(self) -> None:
         manager, _publisher, _proc = self._build_manager()
         record = next(item for item in manager.list_records() if item.slot_id == "slot_01")
+        record.metadata["ipc_ready"] = True
 
         inventory = slot_inventory_entry(record)
 
@@ -816,6 +829,19 @@ class SlotManagerTests(unittest.TestCase):
         self.assertEqual(inventory["active_account_id"], "")
         self.assertFalse(inventory["has_binding"])
         self.assertTrue(inventory["available_for_new_account"])
+        self.assertTrue(inventory["start_eligible"])
+        self.assertIn("python_mt5_ipc", inventory["supported_runtime_adapters"])
+
+    def test_slot_inventory_blocks_unprovisioned_clean_slot_from_start_pool(self) -> None:
+        manager, _publisher, _proc = self._build_manager()
+        record = next(item for item in manager.list_records() if item.slot_id == "slot_01")
+
+        inventory = slot_inventory_entry(record)
+
+        self.assertFalse(inventory["available_for_new_account"])
+        self.assertFalse(inventory["start_eligible"])
+        self.assertEqual(inventory["start_block_reason"], "slot_not_ipc_ready")
+        self.assertEqual(inventory["supported_runtime_adapters"], [])
 
     def test_slot_inventory_keeps_parking_separate_from_sticky_and_active_account(self) -> None:
         record = SlotRuntimeRecord(
@@ -829,6 +855,7 @@ class SlotManagerTests(unittest.TestCase):
                 "parking_server": "Exness-MT5Trial14",
                 "parking_is_sticky_owner": False,
                 "parking_allow_trading": False,
+                "ipc_ready": True,
             },
         )
 

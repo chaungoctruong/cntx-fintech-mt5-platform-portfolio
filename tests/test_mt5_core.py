@@ -219,6 +219,91 @@ class MT5CoreRetryTests(unittest.TestCase):
         popen_mock.assert_not_called()
         log.error.assert_called()
 
+    def test_spawn_mt5_subprocess_blocks_stale_slot_autologin_credentials(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        log = Mock()
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True)
+            terminal = slot_dir / "terminal64.exe"
+            terminal.write_text("binary", encoding="utf-8")
+            config_path = config_dir / "config.ini"
+            config_path.write_text(
+                "[Common]\r\nLogin=5205028\r\nPassword=secret-value\r\nServer=DBGMarkets-Live\r\nAutoConnect=1\r\n",
+                encoding="utf-16le",
+            )
+
+            with (
+                patch.object(mt5_core, "_mt5_spawn_allowed", return_value=(True, 2, 2, "")),
+                patch.object(mt5_core.subprocess, "Popen") as popen_mock,
+                patch.object(mt5_core, "_mark_slot_unhealthy"),
+            ):
+                ok = mt5_core._spawn_mt5_subprocess(
+                    terminal_path=str(terminal),
+                    slot_dir=str(slot_dir),
+                    config_path=str(config_path),
+                    log=log,
+                )
+
+        self.assertFalse(ok)
+        popen_mock.assert_not_called()
+        log.error.assert_called()
+
+    def test_spawn_mt5_subprocess_allows_explicit_transient_runtime_config(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        log = Mock()
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True)
+            terminal = slot_dir / "terminal64.exe"
+            terminal.write_text("binary", encoding="utf-8")
+            config_path = config_dir / "provisioning_login.ini"
+            config_path.write_text(
+                "[Common]\r\nLogin=5205028\r\nPassword=secret-value\r\nServer=DBGMarkets-Live\r\nAutoConnect=1\r\n",
+                encoding="utf-16le",
+            )
+
+            with (
+                patch.object(mt5_core, "_mt5_spawn_allowed", return_value=(True, 2, 2, "")),
+                patch.object(mt5_core.subprocess, "Popen") as popen_mock,
+            ):
+                ok = mt5_core._spawn_mt5_subprocess(
+                    terminal_path=str(terminal),
+                    slot_dir=str(slot_dir),
+                    config_path=str(config_path),
+                    log=log,
+                    allow_runtime_credential_config=True,
+                )
+
+        self.assertTrue(ok)
+        popen_mock.assert_called_once()
+
+    def test_spawn_mt5_subprocess_can_disable_experts_even_when_env_enabled(self) -> None:
+        log = Mock()
+
+        with (
+            patch.dict(mt5_core.os.environ, {"MT5_SPAWN_ENABLE_EXPERTS": "1"}, clear=True),
+            patch("pathlib.Path.is_file", return_value=True),
+            patch.object(mt5_core, "_mt5_spawn_allowed", return_value=(True, 2, 2, "")),
+            patch.object(mt5_core.subprocess, "Popen") as popen_mock,
+        ):
+            ok = mt5_core._spawn_mt5_subprocess(
+                terminal_path="C:/virtual/slot_01/terminal64.exe",
+                slot_dir="C:/virtual/slot_01",
+                config_path="C:/virtual/slot_01/config/provisioning_login.ini",
+                log=log,
+                allow_runtime_credential_config=True,
+                enable_experts=False,
+            )
+
+        self.assertTrue(ok)
+        cmd = popen_mock.call_args.args[0]
+        self.assertNotIn("/enable_experts", cmd)
+
     def test_mt5_initialize_call_does_not_use_unbounded_fallback_by_default(self) -> None:
         class FakeMT5:
             def __init__(self) -> None:
@@ -412,6 +497,62 @@ class MT5CoreRetryTests(unittest.TestCase):
         spawn_mock.assert_called_once()
         ready_mock.assert_called_once()
         init_mock.assert_not_called()
+
+    def test_prelaunch_runtime_credentials_waits_for_terminal_log_ready(self) -> None:
+        log = Mock()
+
+        with (
+            patch.dict(mt5_core.os.environ, {}, clear=True),
+            patch("pathlib.Path.is_file", return_value=True),
+            patch.object(mt5_core, "_write_transient_credential_config", return_value=Path("C:/virtual/slot_01/config/provisioning_login.ini")),
+            patch.object(mt5_core, "_cleanup_transient_credential_config") as cleanup_mock,
+            patch.object(mt5_core, "_spawn_mt5_subprocess", return_value=True) as spawn_mock,
+            patch.object(mt5_core, "_latest_terminal_log_cursor", return_value=(Path("C:/virtual/slot_01/logs/20260503.log"), 10)) as cursor_mock,
+            patch.object(mt5_core, "_wait_for_terminal_log_ready", return_value=True) as ready_mock,
+            patch.object(mt5_core.time, "sleep") as sleep_mock,
+        ):
+            ok, reason = mt5_core.prelaunch_mt5_with_runtime_credentials(
+                terminal_path="C:/virtual/slot_01/terminal64.exe",
+                login=5205028,
+                password="unit-demo-password",
+                server="DBGMarkets-Live",
+                log=log,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(reason, "terminal_prelaunched_with_runtime_credentials_log_ready")
+        cursor_mock.assert_called_once_with("C:\\virtual\\slot_01" if sys.platform == "win32" else "C:/virtual/slot_01")
+        spawn_mock.assert_called_once()
+        ready_mock.assert_called_once()
+        sleep_mock.assert_not_called()
+        cleanup_mock.assert_called_once()
+
+    def test_prelaunch_runtime_credentials_fails_closed_when_log_ready_required(self) -> None:
+        log = Mock()
+
+        with (
+            patch.dict(mt5_core.os.environ, {}, clear=True),
+            patch("pathlib.Path.is_file", return_value=True),
+            patch.object(mt5_core, "_write_transient_credential_config", return_value=Path("C:/virtual/slot_01/config/provisioning_login.ini")),
+            patch.object(mt5_core, "_cleanup_transient_credential_config") as cleanup_mock,
+            patch.object(mt5_core, "_spawn_mt5_subprocess", return_value=True),
+            patch.object(mt5_core, "_latest_terminal_log_cursor", return_value=(None, 0)),
+            patch.object(mt5_core, "_wait_for_terminal_log_ready", return_value=False) as ready_mock,
+            patch.object(mt5_core.time, "sleep") as sleep_mock,
+        ):
+            ok, reason = mt5_core.prelaunch_mt5_with_runtime_credentials(
+                terminal_path="C:/virtual/slot_01/terminal64.exe",
+                login=5205028,
+                password="unit-demo-password",
+                server="DBGMarkets-Live",
+                log=log,
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(reason, "terminal_log_ready_timeout")
+        ready_mock.assert_called_once()
+        sleep_mock.assert_not_called()
+        cleanup_mock.assert_called_once()
 
     def test_is_ipc_error_treats_ipc_timeout_as_ipc_family(self) -> None:
         self.assertTrue(mt5_core._is_ipc_error(-10005, "IPC timeout"))

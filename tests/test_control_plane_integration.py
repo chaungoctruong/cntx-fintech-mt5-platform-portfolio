@@ -463,6 +463,35 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             self.assertFalse(payload["slots"][0]["metadata"]["available_for_new_account"])
             self.assertNotIn("account_id", payload["slots"][0]["metadata"])
 
+    def test_runner_registration_does_not_advertise_unprovisioned_free_slot_as_ready(self) -> None:
+        with runner_test_env(max_slots=1, extra_env={"NODE_ID": "runner-win-01"}) as (env, _root):
+            record = SlotRuntimeRecord(
+                slot_id="slot_01",
+                runner_id=env.node_id,
+                runner_profile="normal",
+                state=SlotState.WARM_IDLE,
+                metadata={
+                    "broker": "DBGMarkets",
+                    "server": "DBGMarkets-Live",
+                    "ipc_ready": False,
+                },
+            )
+
+            payload = build_runner_registration_payload(
+                env=env,
+                runner_id=env.node_id,
+                runner_profile="normal",
+                records=[record],
+                scale_vps={"accepting_new_accounts": True},
+            )
+
+            slot = payload["slots"][0]
+            self.assertEqual(slot["status"], "degraded")
+            self.assertFalse(slot["metadata"]["available_for_new_account"])
+            self.assertFalse(slot["metadata"]["start_eligible"])
+            self.assertEqual(slot["metadata"]["start_block_reason"], "slot_not_ipc_ready")
+            self.assertEqual(slot["metadata"]["supported_runtime_adapters"], [])
+
     def test_build_runner_registration_payload_derives_supported_profiles_from_canonical_policy(self) -> None:
         with runner_test_env(max_slots=1, extra_env={"NODE_ID": "runner-win-01"}) as (env, _root):
             record = SlotRuntimeRecord(
@@ -600,6 +629,20 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertEqual(hydrated.account.server, "Exness-MT5Real8")
         self.assertEqual(hydrated.bot.config_path, "config/default.json")
         self.assertEqual(hydrated.broker_metadata["binding_state"], "active")
+
+    def test_hydrate_start_command_strict_mode_rejects_missing_package_credentials(self) -> None:
+        for missing_field in ("login", "password", "server"):
+            with self.subTest(missing_field=missing_field):
+                base = resolve_runner_command(linux_command_row())
+                base.account.login = "raw-command-login"
+                base.account.password = "raw-command-password"
+                base.account.server = "raw-command-server"
+                package_payload = linux_package_response()
+                package_payload["account"][missing_field] = ""
+
+                with patch.dict(os.environ, {"RUNNER_STRICT_DB_CREDENTIAL_SOURCE": "1"}, clear=False):
+                    with self.assertRaisesRegex(RuntimeError, "missing_runtime_credentials"):
+                        hydrate_start_command(base, package_payload)
 
     def test_start_bot_hydrates_package_and_updates_delivery(self) -> None:
         with runner_test_env(

@@ -17,6 +17,11 @@ from runner.app.runner_live_status import _current_process_session_id, _policy_t
 from runner.app.orchestrator.process_manager import ProcessManager
 from runner.app.shared.config import RunnerEnv
 from runner.app.shared.execution_artifacts import clear_slot_execution_artifacts
+from runner.app.shared.runtime_secrets import (
+    cleanup_runtime_secret_ref,
+    scrub_plaintext_password_fields,
+    write_runtime_password_secret,
+)
 from runner.models.resource_policy import resolve_runner_resource_policy
 from runner.models.slot_runtime import SlotRuntimeRecord
 from runner.schemas.commands import RunnerCommand, RuntimeLanguage
@@ -48,7 +53,7 @@ class RuntimeLauncher:
 
     def save_active_job(self, profile_id: str, payload: dict[str, Any]) -> Path:
         path = self._active_job_path(profile_id)
-        self._write_json(path, payload)
+        self._write_active_job(path, profile_id, payload)
         return path
 
     def _write_json(self, path: Path, payload: dict[str, Any]) -> None:
@@ -63,6 +68,26 @@ class RuntimeLauncher:
         except Exception:
             return {}
         return dict(payload) if isinstance(payload, dict) else {}
+
+    def _prepare_active_job_payload(self, profile_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        prepared = dict(payload or {})
+        password = str(prepared.get("account_password") or prepared.get("password") or "").strip()
+        if password and not isinstance(prepared.get("credential_ref"), dict):
+            prepared["credential_ref"] = write_runtime_password_secret(
+                self._env,
+                profile_id=str(prepared.get("profile_id") or profile_id or "").strip(),
+                password=password,
+                command_id=str(prepared.get("cmd_id") or "").strip(),
+                trace_id=str(prepared.get("trace_id") or "").strip(),
+            )
+        scrub_plaintext_password_fields(prepared)
+        return prepared
+
+    def _write_active_job(self, path: Path, profile_id: str, payload: dict[str, Any]) -> None:
+        prepared = self._prepare_active_job_payload(profile_id, payload)
+        payload.clear()
+        payload.update(prepared)
+        self._write_json(path, payload)
 
     @staticmethod
     def _runtime_generation(value: Any) -> int:
@@ -93,30 +118,39 @@ class RuntimeLauncher:
         return env
 
     @staticmethod
+    def _runtime_secret_env(payload: dict[str, Any]) -> dict[str, str]:
+        ref = payload.get("credential_ref")
+        if not isinstance(ref, dict):
+            return {}
+        env: dict[str, str] = {"RUNNER_PASSWORD_PRESENT": "1"}
+        path = str(ref.get("path") or "").strip()
+        secret_id = str(ref.get("secret_id") or "").strip()
+        if path:
+            env["RUNNER_CREDENTIAL_REF_PATH"] = path
+        if secret_id:
+            env["RUNNER_CREDENTIAL_SECRET_ID"] = secret_id
+        return env
+
+    @staticmethod
     def _requested_broker(command: RunnerCommand) -> str:
         broker_metadata = dict(command.broker_metadata or {})
         return str(command.account.broker or broker_metadata.get("broker") or "").strip()
 
-    @staticmethod
-    def _requested_runtime_adapter(command: RunnerCommand, record: SlotRuntimeRecord) -> str:
-        sources = [
-            dict(command.payload or {}),
-            dict(command.strategy_params or {}),
-            dict(command.broker_metadata or {}),
-            dict(record.metadata or {}),
-        ]
-        if command.bot is not None:
-            sources.append(dict(command.bot.resource_hints or {}))
-        for source in sources:
-            for key in ("runtime_adapter", "mt5_runtime_adapter", "execution_adapter", "adapter"):
-                value = str(source.get(key) or "").strip().lower()
-                if value:
-                    return value
-        return ""
+    def _strict_db_credential_source_enabled(self) -> bool:
+        return bool(getattr(self._env, "strict_db_credential_source", True))
 
-    def _bridge_adapter_requested(self, command: RunnerCommand, record: SlotRuntimeRecord) -> bool:
-        adapter = self._requested_runtime_adapter(command, record)
-        return adapter in {"mt5_side_bridge", "mt5_bridge", "bridge", "cntx_mt5_bridge"}
+    def _validate_runtime_credentials_for_start(self, command: RunnerCommand) -> None:
+        if not self._strict_db_credential_source_enabled():
+            return
+        login = str(command.login or "").strip()
+        password = str(command.account.password or "").strip()
+        server = str(command.server or "").strip()
+        try:
+            login_valid = int(login) > 0
+        except Exception:
+            login_valid = False
+        if not (login_valid and password and server):
+            raise RuntimeError("missing_runtime_credentials")
 
     def _validate_ipc_ready_for_launch(self, command: RunnerCommand, record: SlotRuntimeRecord) -> None:
         if not bool(getattr(self._env, "require_ipc_ready_for_start", True)):
@@ -130,11 +164,7 @@ class RuntimeLauncher:
             raise RuntimeError("slot_degraded" if record.state.value == "DEGRADED" else f"slot_unavailable_state:{record.state.value}")
         if record.state.value not in {"IPC_READY", "WARM_IDLE", "READY", "STOPPED", "PREPARING"}:
             raise RuntimeError("slot_not_ipc_ready")
-        bridge_requested = self._bridge_adapter_requested(command, record)
-        if bridge_requested:
-            if not bool(record.metadata.get("bridge_ready", False)):
-                raise RuntimeError("slot_bridge_not_ready")
-        elif not bool(record.metadata.get("ipc_ready", False)):
+        if not bool(record.metadata.get("ipc_ready", False)):
             raise RuntimeError("slot_not_ipc_ready")
         if bool(getattr(self._env, "require_resident_worker_for_start", True)):
             if not bool(record.metadata.get("resident_worker_owner", False)):
@@ -160,19 +190,11 @@ class RuntimeLauncher:
         freshness_sec = float(getattr(self._env, "ipc_ready_freshness_sec", 0.0) or 0.0)
         if freshness_sec > 0.0:
             try:
-                if bridge_requested:
-                    last_health = float(
-                        record.metadata.get("last_bridge_healthcheck_at")
-                        or record.metadata.get("bridge_heartbeat_at")
-                        or record.metadata.get("bridge_ready_at")
-                        or 0.0
-                    )
-                else:
-                    last_health = float(record.metadata.get("last_ipc_healthcheck_at") or 0.0)
+                last_health = float(record.metadata.get("last_ipc_healthcheck_at") or 0.0)
             except Exception:
                 last_health = 0.0
             if last_health <= 0.0 or (time.time() - last_health) > freshness_sec:
-                raise RuntimeError("slot_bridge_ready_stale" if bridge_requested else "slot_ipc_ready_stale")
+                raise RuntimeError("slot_ipc_ready_stale")
 
     @staticmethod
     def _coerce_symbols(value: Any) -> list[str]:
@@ -595,7 +617,9 @@ class RuntimeLauncher:
             mt5["login"] = int(command.login)
         except Exception:
             mt5["login"] = command.login
+        # GsAlgo still expects this config field; cleanup_slot removes the file and the marker keeps the risk explicit.
         mt5["password"] = command.account.password
+        mt5["password_storage"] = "plaintext_external_runtime_config"
         mt5["server"] = command.server
         magic_value = self._first_value(command_payload, strategy_params, broker_metadata, keys=("magic", "mt5_magic"))
         try:
@@ -678,6 +702,7 @@ class RuntimeLauncher:
                 "RUNNER_ATTACH_EXISTING_TERMINAL": "1" if attach_existing_terminal else "0",
                 "RUNNER_REQUIRE_INTERACTIVE_MT5_SESSION": "1" if attach_existing_terminal else "0",
                 "RUNNER_MT5_TARGET_SESSION_ID": target_session_id,
+                **self._runtime_secret_env(payload),
             },
         )
 
@@ -700,12 +725,13 @@ class RuntimeLauncher:
                     "RUNNER_DEPLOYMENT_ID": str(payload.get("deployment_id") or record.deployment_id or "").strip(),
                     "RUNNER_TRACE_ID": str(payload.get("trace_id") or "").strip(),
                     **self._runtime_owner_env(payload),
+                    **self._runtime_secret_env(payload),
                 },
             )
         return self._process_manager.spawn_worker(
             record.slot_id,
             profile_id,
-            extra_env=self._runtime_owner_env(payload),
+            extra_env={**self._runtime_owner_env(payload), **self._runtime_secret_env(payload)},
         )
 
     def _mt5_slot_roots(self) -> list[Path]:
@@ -788,7 +814,7 @@ class RuntimeLauncher:
                 "updated_at": now,
             }
         )
-        self._write_json(path, payload)
+        self._write_active_job(path, profile_id, payload)
         write_launch_request(
             self._env,
             record.slot_id,
@@ -856,7 +882,8 @@ class RuntimeLauncher:
         attached_terminal: bool,
     ) -> RuntimeLaunchResult:
         self._ensure_runtime_owner(payload)
-        self._write_json(path, payload)
+        profile_id = str(payload.get("profile_id") or record.account_id or "").strip() or record.account_id
+        self._write_active_job(path, profile_id, payload)
         worker_pid = self._spawn_worker_from_payload(payload, record)
         if not worker_pid:
             payload["spawn_pending"] = False
@@ -865,7 +892,7 @@ class RuntimeLauncher:
                 if attached_terminal
                 else "fatal_spawn_worker_failed"
             )
-            self._write_json(path, payload)
+            self._write_active_job(path, profile_id, payload)
             raise RuntimeError(
                 "spawn_worker_failed_attached_terminal" if attached_terminal else "spawn_worker_failed"
             )
@@ -888,7 +915,7 @@ class RuntimeLauncher:
         else:
             payload.pop("adapter_pid", None)
             payload["execution_bridge_owner"] = "worker_inline" if worker_owns_mt5 or attached_terminal else "none"
-        self._write_json(path, payload)
+        self._write_active_job(path, profile_id, payload)
         if self._log is not None:
             self._log.info(
                 "[RUNTIME_LAUNCH] command=start_bot account_id=%s deployment_id=%s slot_id=%s pid=%s adapter_pid=%s attached_terminal=%s runtime=%s",
@@ -919,10 +946,18 @@ class RuntimeLauncher:
     ) -> dict[str, Any]:
         bot = command.bot
         assert bot is not None
+        self._validate_runtime_credentials_for_start(command)
         resource_policy = resolve_runner_resource_policy(record.runner_profile, self._env.max_slots)
         symbols = self._resolve_job_symbols(command)
         bot_name = str(bot.bot_name or "").strip()
         is_gsalgo_runtime = self._is_gsalgo_external_runtime(command)
+        credential_ref = write_runtime_password_secret(
+            self._env,
+            profile_id=command.profile_id,
+            password=command.account.password,
+            command_id=command.command_id,
+            trace_id=command.trace_id,
+        )
         if not symbols and is_gsalgo_runtime:
             symbols = self._resolve_gsalgo_default_symbols(command)
         if not symbols and bot_name in {"mt5_runner_canary", "mt5_canary_noop_bot"}:
@@ -941,11 +976,12 @@ class RuntimeLauncher:
             "slot_id": record.slot_id,
             "terminal_path": record.terminal_path,
             "account_login": command.login,
-            "account_password": command.account.password,
             "account_server": command.server,
             "login": command.login,
-            "password": command.account.password,
             "server": command.server,
+            "credential_ref": credential_ref,
+            "password_present": True,
+            "account_password_present": True,
             "symbol": symbols[0] if symbols else "",
             "symbols": symbols,
             "strategy_id": bot_name,
@@ -983,9 +1019,11 @@ class RuntimeLauncher:
         if attach_existing_terminal:
             payload["attach_existing_terminal"] = True
             payload["already_initialized"] = True
+        scrub_plaintext_password_fields(payload)
         return payload
 
     def launch_start(self, command: RunnerCommand, record: SlotRuntimeRecord) -> RuntimeLaunchResult:
+        self._validate_runtime_credentials_for_start(command)
         self._validate_ipc_ready_for_launch(command, record)
         profile_id = command.profile_id
         path = self._active_job_path(profile_id)
@@ -1005,7 +1043,7 @@ class RuntimeLauncher:
             )
 
         payload = self.build_job_payload(command, record)
-        self._write_json(path, payload)
+        self._write_active_job(path, profile_id, payload)
         try:
             return self._spawn_runtime_from_payload(
                 payload=payload,
@@ -1014,6 +1052,7 @@ class RuntimeLauncher:
                 attached_terminal=False,
             )
         except Exception:
+            cleanup_runtime_secret_ref(self._env, payload.get("credential_ref"))
             try:
                 path.unlink(missing_ok=True)
             except Exception:
@@ -1083,7 +1122,7 @@ class RuntimeLauncher:
                 "updated_at": now,
             }
         )
-        self._write_json(path, payload)
+        self._write_active_job(path, record.account_id, payload)
         if self._log is not None:
             self._log.info(
                 "[RUNTIME_LAUNCH] adopted interactive worker account_id=%s deployment_id=%s slot_id=%s pid=%s",
@@ -1169,6 +1208,7 @@ class RuntimeLauncher:
                 )
 
     def _cleanup_external_runtime_secrets(self, payload: dict[str, Any]) -> None:
+        cleanup_runtime_secret_ref(self._env, payload.get("credential_ref"))
         external = payload.get("external_bot_runtime")
         if not isinstance(external, dict):
             return

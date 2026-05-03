@@ -8,6 +8,7 @@ from runner.app.shared.mt5_credential_state import (
     MT5_CREDENTIAL_CLEAN,
     MT5_CREDENTIAL_DIRTY_CACHED_ACCOUNT_STATE,
     MT5_CREDENTIAL_DIRTY_LOGIN_WITHOUT_PASSWORD,
+    MT5_CREDENTIAL_DIRTY_RUNTIME_AUTOLOGIN_CREDENTIALS,
     MT5_CREDENTIAL_NEEDS_REVIEW,
     detect_dirty_mt5_credential_state,
 )
@@ -49,6 +50,24 @@ class MT5CredentialStateTests(unittest.TestCase):
 
         self.assertEqual(state.status, MT5_CREDENTIAL_CLEAN)
         self.assertFalse(state.is_dirty)
+
+    def test_runtime_slot_autologin_credentials_are_dirty_without_secret_dump(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True)
+            config_path = config_dir / "config.ini"
+            config_path.write_text(
+                "[Common]\r\nLogin=5205028\r\nPassword=secret-value\r\nServer=DBGMarkets-Live\r\nAutoConnect=1\r\n",
+                encoding="utf-16le",
+            )
+
+            state = detect_dirty_mt5_credential_state(config_path)
+
+        self.assertEqual(state.status, MT5_CREDENTIAL_DIRTY_RUNTIME_AUTOLOGIN_CREDENTIALS)
+        self.assertEqual(state.reason, "runtime_slot_contains_autologin_credentials")
+        self.assertTrue(state.password_present)
+        self.assertNotEqual(state.login_masked, "5205028")
 
     def test_accounts_dat_in_clean_template_needs_review_not_secret_dump(self) -> None:
         with TemporaryDirectory() as tmpdir:

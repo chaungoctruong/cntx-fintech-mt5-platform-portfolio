@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import runner.runtime_launcher.launcher as launcher_module
 import runner.app.orchestrator.process_manager as process_manager_module
 from runner.app.orchestrator.process_manager import ProcessManager
+from runner.app.shared.runtime_secrets import cleanup_stale_runtime_secrets, runtime_secrets_dir, write_runtime_password_secret
 from runner.models.slot_runtime import SlotBinding, SlotRuntimeRecord
 from runner.runtime_launcher.launcher import RuntimeLauncher
 from runner.schemas.commands import BotPackageSpec, RuntimeLanguage
@@ -86,6 +88,7 @@ class RuntimeLauncherTests(unittest.TestCase):
             process_manager = FakeProcessManager()
             launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
             command = build_command()
+            command.account.password = "unit-runtime-password"
             record = self._record_for(command)
 
             result = launcher.launch_start(command, record)
@@ -108,6 +111,15 @@ class RuntimeLauncherTests(unittest.TestCase):
 
             self.assertEqual(result.worker_pid, 4101)
             self.assertIsNone(result.adapter_pid)
+            payload_text = result.active_job_path.read_text(encoding="utf-8")
+            self.assertNotIn(command.account.password, payload_text)
+            self.assertNotIn("account_password", payload)
+            self.assertNotIn("password", payload)
+            self.assertTrue(payload["password_present"])
+            secret_ref = payload["credential_ref"]
+            secret_path = Path(secret_ref["path"])
+            secret_path.relative_to(runtime_secrets_dir(env))
+            self.assertTrue(secret_path.is_file())
             self.assertEqual(payload["profile_id"], command.account_id)
             self.assertEqual(payload["runner_resource_policy"]["profile_class"], "normal")
             self.assertEqual(payload["runtime_state"], "bootstrapping")
@@ -123,15 +135,54 @@ class RuntimeLauncherTests(unittest.TestCase):
             stopped = launcher.stop(record, keep_sticky=True)
             self.assertTrue(stopped)
             self.assertFalse(result.active_job_path.exists())
+            self.assertFalse(secret_path.exists())
             self.assertTrue(all(not artifact.exists() for artifact in artifacts))
             self.assertEqual(process_manager.stop_calls[0][0], command.account_id)
             self.assertFalse(process_manager.stop_calls[0][3])
+
+    def test_stale_runtime_secret_cleanup_removes_expired_secret(self) -> None:
+        with runner_test_env(extra_env={"RUNNER_RUNTIME_SECRET_TTL_SEC": "1"}) as (env, _root):
+            ref = write_runtime_password_secret(
+                env,
+                profile_id="acc-01",
+                password="secret",
+                command_id="cmd-1",
+                ttl_sec=1,
+            )
+            secret_path = Path(ref["path"])
+            self.assertTrue(secret_path.is_file())
+
+            removed = cleanup_stale_runtime_secrets(env, now=time.time() + 2)
+
+            self.assertIn(secret_path, removed)
+            self.assertFalse(secret_path.exists())
+
+    def test_launch_start_missing_runtime_credentials_fails_before_active_job_or_spawn(self) -> None:
+        for missing_field in ("login", "password", "server"):
+            with self.subTest(missing_field=missing_field):
+                with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "0"}) as (env, _root):
+                    process_manager = FakeProcessManager()
+                    launcher = RuntimeLauncher(
+                        env,
+                        process_manager,
+                        logging.getLogger("runtime-launcher-credentials-test"),
+                    )
+                    command = build_command()
+                    setattr(command.account, missing_field, "")
+                    record = self._record_for(command)
+
+                    with self.assertRaisesRegex(RuntimeError, "missing_runtime_credentials"):
+                        launcher.launch_start(command, record)
+
+                    self.assertEqual(process_manager.spawn_calls, [])
+                    self.assertFalse((env.active_jobs_dir() / f"{command.account_id}.json").exists())
 
     def test_cpp_launcher_uses_external_process_path(self) -> None:
         with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "0"}) as (env, _root):
             process_manager = FakeProcessManager()
             launcher = RuntimeLauncher(env, process_manager, logging.getLogger("runtime-launcher-test"))
             command = build_command(runtime_language=RuntimeLanguage.CPP)
+            command.account.password = "cpp-runtime-password"
             record = self._record_for(command)
 
             result = launcher.launch_start(command, record)
@@ -145,6 +196,8 @@ class RuntimeLauncherTests(unittest.TestCase):
                 process_manager.spawn_external_calls[0][3]["RUNNER_DEPLOYMENT_ID"],
                 command.deployment_id,
             )
+            self.assertIn("RUNNER_CREDENTIAL_REF_PATH", process_manager.spawn_external_calls[0][3])
+            self.assertNotIn(command.account.password, json.dumps(process_manager.spawn_external_calls[0][3]))
 
     def test_slot_adapter_sidecar_is_explicit_compatibility_mode(self) -> None:
         with runner_test_env(

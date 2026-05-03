@@ -48,11 +48,27 @@ class ActiveViewProfileTests(unittest.TestCase):
             terminal_ini = (slot_dir / "Config" / "terminal.ini").read_text(encoding="utf-16le")
 
             self.assertIn("AllowLiveTrading=1", terminal_ini)
+            self.assertIn("ExpertsEnable=1", terminal_ini)
+            self.assertIn("Enabled=1", terminal_ini)
             self.assertIn("ChartHistory=1", terminal_ini)
             self.assertIn("ChartData=1", terminal_ini)
             self.assertIn("MarketWatchTab=0", terminal_ini)
             self.assertIn("Right=960", terminal_ini)
             self.assertIn("Bottom=640", terminal_ini)
+
+    def test_patch_terminal_ini_active_mode_fallback_creates_experts_enabled_ini(self) -> None:
+        with runner_test_env() as (_env, root):
+            slot_dir = root / "instances" / "slot_04"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            (slot_dir / "terminal64.exe").write_text("", encoding="utf-8")
+
+            patch_terminal_ini(str((slot_dir / "terminal64.exe").resolve()), warm_mode=False)
+            terminal_ini = (slot_dir / "config" / "terminal.ini").read_text(encoding="utf-16le")
+
+            self.assertIn("Enabled=1", terminal_ini)
+            self.assertIn("AllowLiveTrading=1", terminal_ini)
+            self.assertIn("ExpertsEnable=1", terminal_ini)
+            self.assertIn("AllowDllImport=1", terminal_ini)
 
     def test_reset_warm_startup_profile_can_enable_view_ready_mode_for_prewarm_slots(self) -> None:
         with runner_test_env(

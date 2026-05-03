@@ -1090,21 +1090,67 @@ def _cleanup_bases_dat(slot_dir: Path) -> None:
             log.debug("Could not remove %s: %s", f, e)
 
 
+_MQL5_RUNTIME_SOURCE_PATTERNS = ("*.mq4", "*.mq5", "*.mqh", "*.mqproj", "*.set", "*.ex4", "*.ex5")
+
+
 def _clear_slot_mql5_defaults(slot_dir: Path) -> None:
-    for subdir in ("Experts", "Indicators"):
-        d = Path(slot_dir).resolve() / "MQL5" / subdir
+    base = Path(slot_dir).resolve()
+    root = base / "MQL5"
+    if not root.is_dir():
+        return
+
+    for subdir in ("Experts", "Indicators", "Scripts", "Services"):
+        d = root / subdir
         if not d.is_dir():
             continue
-        for item in list(d.iterdir()):
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+            log.debug("Removed MQL5 runtime dir %s", d)
+        except OSError as e:
+            log.debug("Could not remove %s: %s", d, e)
+
+    for pattern in _MQL5_RUNTIME_SOURCE_PATTERNS:
+        for item in root.rglob(pattern):
+            if not item.is_file():
+                continue
             try:
-                if item.is_file():
-                    item.unlink()
-                    log.debug("Removed %s", item)
-                elif item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-                    log.debug("Removed dir %s", item)
+                item.unlink()
+                log.debug("Removed MQL5 runtime file %s", item)
             except OSError as e:
                 log.debug("Could not remove %s: %s", item, e)
+
+    for expert_dir in root.rglob("Expert"):
+        if not expert_dir.is_dir():
+            continue
+        try:
+            shutil.rmtree(expert_dir, ignore_errors=True)
+            log.debug("Removed MQL5 Expert dir %s", expert_dir)
+        except OSError as e:
+            log.debug("Could not remove %s: %s", expert_dir, e)
+
+    for item in base.rglob("experts.dat"):
+        if not item.is_file():
+            continue
+        try:
+            item.unlink()
+            log.debug("Removed %s", item)
+        except OSError as e:
+            log.debug("Could not remove %s: %s", item, e)
+
+    for item in base.rglob("expert.wav"):
+        if not item.is_file():
+            continue
+        try:
+            item.unlink()
+            log.debug("Removed %s", item)
+        except OSError as e:
+            log.debug("Could not remove %s: %s", item, e)
+
+
+def clear_slot_mql5_runtime_surface(slot_dir_or_terminal_path: str | Path) -> None:
+    path = Path(slot_dir_or_terminal_path).resolve()
+    slot_dir = path.parent if path.name.lower() == "terminal64.exe" else path
+    _clear_slot_mql5_defaults(slot_dir)
 
 
 def _trim_chart_profile_tree(charts_root: Path) -> None:
@@ -1129,19 +1175,7 @@ def _trim_chart_profile_tree(charts_root: Path) -> None:
 
 
 def _clear_slot_mql5_verification_noise(slot_dir: Path) -> None:
-    root = Path(slot_dir).resolve() / "MQL5"
-    for subdir in ("Experts", "Indicators", "Scripts", "Services"):
-        d = root / subdir
-        if not d.is_dir():
-            continue
-        for item in list(d.iterdir()):
-            try:
-                if item.is_file():
-                    item.unlink()
-                elif item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-            except OSError as e:
-                log.debug("Could not remove %s: %s", item, e)
+    _clear_slot_mql5_defaults(slot_dir)
 
 
 def sanitize_slot_for_verification(
@@ -1178,6 +1212,7 @@ def sanitize_slot_for_warm_prewarm(
     cleanup_stale_mt5_ipc_artifacts(slot_dir)
     if templates_root:
         _sync_templates(slot_dir, Path(templates_root).resolve(), hard_reset=True)
+    _clear_slot_mql5_defaults(slot_dir)
     reset_warm_startup_profile(terminal_path, server=server, templates_root=templates_root)
 
 
@@ -1343,17 +1378,20 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
         # experts_on set at start of patch_terminal_ini — must match write_config.ini (Python API bots).
         if experts_on:
             if "[Experts]" not in text:
-                text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDLLImport=1\r\n"
+                text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n"
             else:
                 text = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", text)
                 text = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", text)
-                text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDLLImport=1", text)
+                text = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", text)
+                text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", text)
                 if not re.search(r"(?im)^Enabled\s*=", text):
                     text += "Enabled=1\r\n"
                 if not re.search(r"(?im)^AllowLiveTrading\s*=", text):
                     text += "AllowLiveTrading=1\r\n"
+                if not re.search(r"(?im)^ExpertsEnable\s*=", text):
+                    text += "ExpertsEnable=1\r\n"
                 if not re.search(r"(?im)^AllowDllImport\s*=", text):
-                    text += "AllowDLLImport=1\r\n"
+                    text += "AllowDllImport=1\r\n"
         else:
             if "[Experts]" not in text:
                 text += "\r\n[Experts]\r\nEnabled=0\r\nAllowLiveTrading=0\r\nExpertsEnable=0\r\nAllowDllImport=0\r\n"
@@ -1435,7 +1473,7 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
 
         if "[Settings]" not in text:
             text += (
-                "\r\n[Settings]\r\nLastPage=7\r\nToolboxTab=-1\r\nNavigatorTab=-1\r\n"
+                "\r\n[Settings]\r\nLastPage=0\r\nToolboxTab=-1\r\nNavigatorTab=-1\r\n"
                 f"MarketWatchTab={market_watch_value}\r\nTesterTab=-1\r\n"
             )
         else:
@@ -1483,7 +1521,7 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
 
         with open(fallback, "w", encoding="utf-16le", newline="") as f:
             if experts_on:
-                f.write("[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDLLImport=1\r\n")
+                f.write("[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n")
             else:
                 f.write("[Experts]\r\nEnabled=0\r\nAllowLiveTrading=0\r\nExpertsEnable=0\r\nAllowDllImport=0\r\n")
 
@@ -1721,8 +1759,7 @@ def prepare_files(
                             slot_id,
                             step="removed=%d" % len(purged),
                         )
-                if not warm_mode and not preserve_golden_profile:
-                    _clear_slot_mql5_defaults(sp)
+                _clear_slot_mql5_defaults(sp)
 
             _prepare_files_timed_block(
                 runtime_log,
@@ -1737,6 +1774,8 @@ def prepare_files(
             raise FileNotFoundError(
                 "Slot thieu terminal64.exe (TEMPLATES_ROOT chua set hoac slot chua duoc prepare): %s" % sp
             )
+        else:
+            _clear_slot_mql5_defaults(sp)
 
         def _write_cfg_and_creds() -> None:
             _prepare_files_runtime_log(runtime_log, "write_credentials_begin", profile_id, slot_id)

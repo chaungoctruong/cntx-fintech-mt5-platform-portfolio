@@ -29,7 +29,7 @@ Execution-plane outcome:
 2. Bot logic does not live fully inside MQL5.
 3. Bot logic lives in the per-slot Bot Runtime Worker written in Python or C++.
 4. MT5 is only the execution adapter.
-5. The EA Bridge or Adapter must remain thin.
+5. Do not run bot strategy logic inside MT5; MT5 remains a thin broker execution adapter.
 6. Queueing is isolated by account and slot.
 7. One active account maps to one slot.
 8. One slot maps to one dedicated MT5 instance.
@@ -60,7 +60,7 @@ Execution-plane outcome:
     |       - Bot Runtime Worker (Python / C++ process)
     |       - Risk Guard
     |       - MT5 Terminal
-    |       - EA Bridge / Adapter
+    |       - MT5 Execution Adapter
     |       - State Sync
     |
     +--> [Slot 02]
@@ -119,7 +119,7 @@ Each slot must contain:
 - Bot Runtime Worker
 - Risk Guard
 - MT5 Terminal
-- EA Bridge / Adapter
+- MT5 Execution Adapter
 - State Sync
 
 Responsibilities:
@@ -163,7 +163,7 @@ When the user presses `Start Bot`:
 4. Account Binding binds the account credentials to that slot.
 5. Bot Runtime Worker launches with the selected bot package, profile, and config.
 6. MT5 for that slot is started or attached.
-7. EA Bridge or Adapter becomes execution-ready.
+7. MT5 execution adapter becomes ready through the worker-owned IPC gate.
 8. State Sync starts tracking:
    - positions
    - orders
@@ -319,7 +319,7 @@ Rule:
 
 - Mini App implementation
 - Backend auth or billing
-- Putting the full strategy into the EA
+- Putting the full strategy into MQL5/terminal-side logic
 - UI automation to click terminal buttons
 - Letting Linux send broker orders directly instead of the runner
 
@@ -335,7 +335,7 @@ The execution-plane work is not complete until the project contains:
 6. Event Publisher
 7. Slot runtime model
 8. Bot Runtime Worker launcher
-9. MT5 adapter or EA bridge integration layer
+9. MT5 adapter integration layer
 10. State Sync
 11. Heartbeat, log, and metrics pipeline
 12. Watchdog and Auto Restart

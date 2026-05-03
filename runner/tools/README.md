@@ -23,6 +23,7 @@ Current manual tools:
 - `mt5_attach_probe.py`: bounded path + `portable=True` MT5 attach probe for an already-live slot terminal; must be run from the interactive MT5 session
 - `mt5_parking_seed.py`: bounded one-slot parking seed/login probe for an unreserved warm slot; must be run from the interactive MT5 session and reads `PARKING_PASSWORD` only from local env/secret
 - `mt5_runtime_health.py`: read-only MT5 runtime health snapshot and optional sequential attach stress harness; without `--probe` it is safe from Session 0 because it only reads slot registry, terminal process/session ownership, config summaries, and MT5 logs with passwords masked; use `--probe` only from the interactive MT5 session
+- `certify_runtime_slot.ps1`: bounded single-slot IPC_READY certification harness; loads demo MT5 credentials from DPAPI, calls the resident-worker certification path, never takes a password on the command line, and only accepts `ipc_ready=true` when the worker returns credential-first PASS evidence
 - `runner_metrics_report.py`: read-only node observability snapshot writer; writes `runner/logs/runner_metrics.json` from warm-pool reports, slot registry, local job stores, event retry state, and verification lifecycle files without reading credential bundles or emitting secrets
 - `bot_catalog_report.py`: read-only bot-trading catalog scanner; prints the bot names and metadata included in runner registration and heartbeat payloads for Linux/Mini App projection
 - `run_parking_seed_canary.ps1`: Session 2 wrapper that prompts for the parking password without echo, seeds/probes slot-03 then slot-02, and leaves `warm_guard.pause` in place; use `-RelaunchSlot` to restart only the targeted slot after writing parking config when a live Open Account popup is already blocking MT5 attach; use `-AllEligibleSlots` to process every unreserved/non-active slot while skipping sticky/user-owned slots
@@ -52,6 +53,10 @@ MT5 runtime stabilization gates:
   `python -m runner.tools.runner_metrics_report --pretty`
 - Single-slot attach probe, interactive Session 2 only:
   `python -m runner.tools.mt5_runtime_health --slot-id slot-03 --probe --timeout-sec 15 --single-call-timeout-ms 5000`
+- Single-slot runtime certification harness, interactive Session 2 recommended:
+  `powershell -ExecutionPolicy Bypass -File .\runner\tools\certify_runtime_slot.ps1 -SlotId slot_01`
+- Optional second bounded mode after user approval:
+  `powershell -ExecutionPolicy Bypass -File .\runner\tools\certify_runtime_slot.ps1 -SlotId slot_01 -IncludeSlotConfigMode`
 - If the operator shell is Session 0, launch exactly one Session 2 probe:
   `python -m runner.tools.launch_runtime_health_probe_session --slot-id slot-03 --timeout-sec 15 --single-call-timeout-ms 5000 --use-schtasks-fallback`
 - Repeated attach stress, interactive Session 2 only and only after one probe passes:

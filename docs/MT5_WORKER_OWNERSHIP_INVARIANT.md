@@ -65,7 +65,7 @@ The product rule is:
 
 ```text
 resident worker connects and proves account_info/login match
--> slot can become IPC_READY or bridge_ready
+-> slot can become IPC_READY
 
 resident worker cannot prove readiness
 -> mark slot DEGRADED/REJECTED
@@ -96,8 +96,7 @@ Never kill every `terminal64.exe` process to recover one slot.
 
 VPS scale-out is allowed only with inventory evidence:
 
-- `ipc_ready=true` for Python MT5 IPC adapter, or
-- `bridge_ready=true` for MT5-side bridge adapter
+- `ipc_ready=true` for Python MT5 IPC adapter
 - resident worker owner is present
 - heartbeat is fresh
 - broker/server match

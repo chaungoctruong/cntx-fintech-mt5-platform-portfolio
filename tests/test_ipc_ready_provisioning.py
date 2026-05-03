@@ -98,18 +98,6 @@ def _mark_ipc_ready(record, *, broker: str = "Exness", server: str = "Exness-MT5
     record.metadata["last_ipc_healthcheck_result"] = "PASS"
 
 
-def _mark_bridge_ready(record, *, broker: str = "DBGMarkets", server: str = "DBGMarkets-Live") -> None:
-    record.state = SlotState.WARM_IDLE
-    record.metadata["runtime_adapter"] = "mt5_side_bridge"
-    record.metadata["ipc_ready"] = False
-    record.metadata["bridge_ready"] = True
-    record.metadata["broker"] = broker
-    record.metadata["server"] = server
-    record.metadata["last_bridge_healthcheck_at"] = time.time()
-    record.metadata["bridge_heartbeat_at"] = time.time()
-    record.metadata["bridge_account_login_match"] = True
-
-
 def _bound_record(command) -> SlotRuntimeRecord:
     record = SlotRuntimeRecord(slot_id="slot_01", runner_id="test-node", runner_profile="normal")
     record.set_binding(
@@ -198,33 +186,6 @@ class IPCReadyProvisioningTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "slot_ipc_ready_stale"):
             manager.start_bot(build_command(account_id="acc-05", deployment_id="dep-05"))
 
-    def test_start_accepts_bridge_ready_slot_for_bridge_adapter(self) -> None:
-        ctx, _env, _root, manager, runtime_launcher = _build_manager(max_slots=1)
-        self.addCleanup(ctx.__exit__, None, None, None)
-        record = manager._records["slot_01"]
-        _mark_bridge_ready(record)
-        manager._state_store.save(record)
-        command = build_command(account_id="acc-bridge", deployment_id="dep-bridge")
-        command.broker_metadata["runtime_adapter"] = "mt5_side_bridge"
-        command.account.broker = "DBGMarkets"
-        command.account.server = "DBGMarkets-Live"
-
-        started = manager.start_bot(command)
-
-        self.assertEqual(started.record.slot_id, "slot_01")
-        self.assertEqual(runtime_launcher.started, ["slot_01"])
-
-    def test_start_rejects_bridge_slot_when_adapter_not_requested(self) -> None:
-        ctx, _env, _root, manager, _runtime_launcher = _build_manager(max_slots=1)
-        self.addCleanup(ctx.__exit__, None, None, None)
-        record = manager._records["slot_01"]
-        _mark_bridge_ready(record)
-        record.metadata.pop("runtime_adapter", None)
-        manager._state_store.save(record)
-
-        with self.assertRaisesRegex(RuntimeError, "slot_not_ipc_ready"):
-            manager.start_bot(build_command(account_id="acc-no-bridge", deployment_id="dep-no-bridge"))
-
     def test_runtime_launcher_rejects_direct_launch_for_seeded_slot(self) -> None:
         with runner_test_env(
             extra_env={
@@ -260,28 +221,6 @@ class IPCReadyProvisioningTests(unittest.TestCase):
 
             self.assertEqual(result.worker_pid, 3102)
             self.assertEqual(process_manager.spawn_calls[0][0:2], ("slot_01", "acc-07"))
-
-    def test_runtime_launcher_accepts_bridge_ready_slot_for_bridge_adapter(self) -> None:
-        with runner_test_env(
-            extra_env={
-                "RUNNER_REQUIRE_IPC_READY_FOR_START": "1",
-                "RUNNER_IPC_READY_FRESHNESS_SEC": "0",
-                "INTERACTIVE_MT5_HANDOFF_ENABLED": "0",
-            }
-        ) as (env, _root):
-            process_manager = FakeProcessManager()
-            launcher = RuntimeLauncher(env, process_manager, logging.getLogger("bridge-ready-launcher-test"))
-            command = build_command(account_id="acc-bridge-launch", deployment_id="dep-bridge-launch")
-            command.broker_metadata["runtime_adapter"] = "mt5_side_bridge"
-            command.account.broker = "DBGMarkets"
-            command.account.server = "DBGMarkets-Live"
-            record = _bound_record(command)
-            _mark_bridge_ready(record)
-
-            result = launcher.launch_start(command, record)
-
-            self.assertEqual(result.worker_pid, 3102)
-            self.assertEqual(process_manager.spawn_calls[0][0:2], ("slot_01", "acc-bridge-launch"))
 
     def test_provisioning_success_sets_ipc_ready_manifest_and_registry(self) -> None:
         with runner_test_env(

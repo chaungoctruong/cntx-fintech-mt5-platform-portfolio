@@ -4,7 +4,10 @@ param(
     [double]$PollSec = 15,
     [double]$RepairCooldownSec = 45,
     [int]$RepairBatch = 1,
+    [double]$StaggerSec = 4,
+    [double]$SettleSec = 8,
     [double]$StableSec = 20,
+    [double]$FinalSettleSec = 20,
     [double]$VerificationWakePollSec = 0.5,
     [string]$SlotIds = "",
     [string]$ShardName = "",
@@ -81,7 +84,7 @@ if ($existing) {
     exit 0
 }
 
-$argList = "-NoProfile -ExecutionPolicy Bypass -File `"$guardScript`" -Slots $Slots -WarmChartMaxBars $WarmChartMaxBars -PollSec $PollSec -VerificationWakePollSec $VerificationWakePollSec -RepairCooldownSec $RepairCooldownSec -RepairBatch $RepairBatch -StableSec $StableSec"
+$argList = "-NoProfile -ExecutionPolicy Bypass -File `"$guardScript`" -Slots $Slots -WarmChartMaxBars $WarmChartMaxBars -PollSec $PollSec -VerificationWakePollSec $VerificationWakePollSec -RepairCooldownSec $RepairCooldownSec -RepairBatch $RepairBatch -StaggerSec $StaggerSec -SettleSec $SettleSec -StableSec $StableSec -FinalSettleSec $FinalSettleSec"
 if (-not [string]::IsNullOrWhiteSpace($SlotIds)) {
     $argList += " -SlotIds `"$SlotIds`""
 }

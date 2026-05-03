@@ -124,7 +124,7 @@ class InteractivePrewarmTests(unittest.TestCase):
                     max_attempts=1,
                 )
 
-        self.assertEqual(result.error, "warm_credentials_missing")
+        self.assertEqual(result.error, "warm_credentials_disabled")
         self.assertEqual(result.parking_state, "blocked_missing_credentials")
         self.assertEqual(result.attempt_count, 0)
         kill_mock.assert_not_called()
@@ -148,7 +148,55 @@ class InteractivePrewarmTests(unittest.TestCase):
 
         popen_mock.assert_not_called()
 
-    def test_prepare_and_launch_preserves_existing_slot_credentials_without_parking(self) -> None:
+    def test_launch_terminal_blocks_stale_runtime_autologin_credentials(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+            (config_dir / "config.ini").write_text(
+                "[Common]\r\nLogin=5205028\r\nPassword=secret-value\r\nServer=DBGMarkets-Live\r\nAutoConnect=1\r\n",
+                encoding="utf-16le",
+            )
+
+            with patch.object(interactive_prewarm.subprocess, "Popen") as popen_mock:
+                with self.assertRaisesRegex(RuntimeError, "runtime_slot_contains_autologin_credentials"):
+                    interactive_prewarm._launch_terminal(slot_dir)
+
+        popen_mock.assert_not_called()
+
+    def test_prepare_and_launch_refuses_preserved_slot_credentials_by_default(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_02"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True, exist_ok=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+            (config_dir / "config.ini").write_text(
+                "[Common]\r\nLogin=415572012\r\nPassword=test-secret\r\nServer=Exness-MT5Trial14\r\n",
+                encoding="utf-16le",
+            )
+
+            with (
+                patch.object(interactive_prewarm, "kill_existing_terminal") as kill_mock,
+                patch.object(interactive_prewarm, "prepare_files") as prepare_mock,
+                patch.object(interactive_prewarm, "_launch_terminal") as launch_mock,
+            ):
+                result = interactive_prewarm._prepare_and_launch_slot(
+                    slot_dir,
+                    templates_root=None,
+                    env=self._fake_env(),
+                    stagger_sec=0.0,
+                    settle_sec=0.0,
+                    stable_sec=0.0,
+                    max_attempts=1,
+                )
+
+        self.assertEqual(result.error, "warm_credentials_disabled")
+        kill_mock.assert_not_called()
+        prepare_mock.assert_not_called()
+        launch_mock.assert_not_called()
+
+    def test_prepare_and_launch_preserves_existing_slot_credentials_only_with_legacy_flag(self) -> None:
         with TemporaryDirectory() as tmpdir:
             slot_dir = Path(tmpdir) / "slot_02"
             config_dir = slot_dir / "config"
@@ -160,6 +208,8 @@ class InteractivePrewarmTests(unittest.TestCase):
             )
 
             prepare_calls: list[dict[str, object]] = []
+            env = self._fake_env()
+            env.allow_preserve_slot_warm_credentials = True
 
             def _capture_prepare(*args, **kwargs):
                 prepare_calls.append(dict(kwargs))
@@ -176,7 +226,7 @@ class InteractivePrewarmTests(unittest.TestCase):
                 result = interactive_prewarm._prepare_and_launch_slot(
                     slot_dir,
                     templates_root=None,
-                    env=self._fake_env(),
+                    env=env,
                     stagger_sec=0.0,
                     settle_sec=0.0,
                     stable_sec=0.0,

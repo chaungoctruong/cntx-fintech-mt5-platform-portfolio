@@ -8,12 +8,14 @@ from pathlib import Path
 MT5_CREDENTIAL_CLEAN = "clean"
 MT5_CREDENTIAL_DIRTY_LOGIN_WITHOUT_PASSWORD = "dirty_login_without_password"
 MT5_CREDENTIAL_DIRTY_CACHED_ACCOUNT_STATE = "dirty_cached_account_state"
+MT5_CREDENTIAL_DIRTY_RUNTIME_AUTOLOGIN_CREDENTIALS = "dirty_runtime_autologin_credentials"
 MT5_CREDENTIAL_NEEDS_REVIEW = "needs_review"
 
 DIRTY_MT5_CREDENTIAL_STATUSES = frozenset(
     {
         MT5_CREDENTIAL_DIRTY_LOGIN_WITHOUT_PASSWORD,
         MT5_CREDENTIAL_DIRTY_CACHED_ACCOUNT_STATE,
+        MT5_CREDENTIAL_DIRTY_RUNTIME_AUTOLOGIN_CREDENTIALS,
     }
 )
 
@@ -148,8 +150,9 @@ def detect_dirty_mt5_credential_state(
     config_path_or_slot_path: str | Path,
     *,
     clean_template: bool = False,
+    runtime_slot: bool = True,
 ) -> MT5CredentialState:
-    """Detect MT5 account state that can trigger a password-empty Login modal.
+    """Detect MT5 account state that can make a slot unsafe for runtime use.
 
     This intentionally reports only sanitized metadata. It never returns the
     password or the full login.
@@ -198,6 +201,22 @@ def detect_dirty_mt5_credential_state(
                 login_masked=mask_login(login_raw),
                 server_present=True,
                 password_present=False,
+                autoconnect_enabled=True,
+                accounts_dat_count=accounts_dat_count,
+                servers_dat_count=servers_dat_count,
+            )
+        if runtime_slot and login > 0 and server_present and password_present and autoconnect:
+            # START_BOT must use the hydrated runtime credential, not an
+            # auto-login credential cached in the MT5 slot folder. This state
+            # can attach the terminal to a stale user before the worker gets a
+            # chance to prove account_info.login == expected_login.
+            return MT5CredentialState(
+                status=MT5_CREDENTIAL_DIRTY_RUNTIME_AUTOLOGIN_CREDENTIALS,
+                reason="runtime_slot_contains_autologin_credentials",
+                source_path=str(ini_path),
+                login_masked=mask_login(login_raw),
+                server_present=True,
+                password_present=True,
                 autoconnect_enabled=True,
                 accounts_dat_count=accounts_dat_count,
                 servers_dat_count=servers_dat_count,

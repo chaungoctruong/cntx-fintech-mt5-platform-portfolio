@@ -34,6 +34,11 @@ from .mt5_core import _safe_mt5_init_with_retry, _wait_for_broker_connection
 from .strategy import _run_strategy
 
 try:
+    from runner.app.shared.runtime_secrets import consume_runtime_password_secret
+except Exception:
+    from shared.runtime_secrets import consume_runtime_password_secret
+
+try:
     from runner.runtime_launcher.snapshot_store import (
         load_snapshot_envelope,
         save_snapshot_envelope,
@@ -114,6 +119,33 @@ def _load_slot_credentials_from_terminal(terminal_path: str) -> dict[str, Any]:
     return {}
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    raw = str(os.getenv(name, "1" if default else "0") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _strict_db_credential_source_enabled() -> bool:
+    return _env_flag("RUNNER_STRICT_DB_CREDENTIAL_SOURCE", True)
+
+
+def _legacy_slot_credential_fallback_enabled() -> bool:
+    return _env_flag("ALLOW_LEGACY_SLOT_CREDENTIAL_FALLBACK", False) or _env_flag(
+        "RUNNER_ALLOW_LEGACY_SLOT_CREDENTIAL_FALLBACK",
+        False,
+    )
+
+
+def _parse_mt5_login(value: Any) -> int:
+    try:
+        return int(str(value or "").strip() or "0")
+    except Exception:
+        return 0
+
+
+def _runtime_credentials_complete(login: int, password: str, server: str) -> bool:
+    return bool(int(login or 0) > 0 and str(password or "").strip() and str(server or "").strip())
+
+
 def _write_json_file(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -163,6 +195,13 @@ def _update_active_job(profile_id: str, log, **patch: Any) -> None:
         recorded_pid=recorded_pid_int,
         foreign_owner=foreign_owner,
     )
+    remove_keys_raw = patch.pop("_remove_keys", ()) or ()
+    try:
+        remove_keys = {str(key) for key in remove_keys_raw}
+    except Exception:
+        remove_keys = set()
+    for key in remove_keys:
+        data.pop(key, None)
     protected_patch_keys = {"runtime_owner_token", "runtime_generation"}
     update = {k: v for k, v in patch.items() if v is not None and k not in protected_patch_keys}
     if foreign_owner and "pid" in update:
@@ -224,6 +263,38 @@ def _mark_active_job_terminal(
         )
     except Exception as e:
         log.debug("[ACTIVE_JOB] terminal mark failed profile_id=%s reason=%s err=%s", profile_id, reason, e)
+
+
+def _consume_runtime_password_ref(job: dict[str, Any], log, profile_id: str) -> str:
+    ref = job.get("credential_ref")
+    if not isinstance(ref, dict):
+        return ""
+    try:
+        password = consume_runtime_password_secret(_runner_env_storage(), ref, profile_id=profile_id)
+    except Exception as exc:
+        log.warning(
+            "[RUNTIME_SECRET] consume failed profile_id=%s reason=%s",
+            profile_id,
+            str(exc),
+        )
+        return ""
+    job["account_password"] = password
+    job.pop("password", None)
+    job["password_present"] = True
+    job["account_password_present"] = True
+    try:
+        _update_active_job(
+            profile_id,
+            log,
+            password_present=True,
+            account_password_present=True,
+            credential_ref_consumed=True,
+            credential_ref_consumed_at=time.time(),
+            _remove_keys=("credential_ref", "account_password", "password"),
+        )
+    except Exception:
+        pass
+    return password
 
 
 def _prepared_start_path(profile_id: str) -> Path:
@@ -338,7 +409,7 @@ def _slot_is_always_on_runtime(slot_id: str, cfg: Any | None = None) -> bool:
 
 
 def _verify_prepared_runtime(job: dict[str, Any], log, profile_id: str, slot_id: str) -> bool:
-    login = int(job.get("account_login") or job.get("login") or 0)
+    login = _parse_mt5_login(job.get("account_login") or job.get("login") or 0)
     server = str(job.get("account_server") or job.get("server") or "").strip()
     ok_v, why_v = verify_login_session(mt5, int(login), server, log, slot_id, profile_id)
     if not ok_v:
@@ -383,9 +454,9 @@ def _enable_runtime_algo_config(
 ) -> None:
     try:
         try:
-            from worker.mt5_surgeon import set_experts_enabled_for_runtime, write_config_ini
+            from worker.mt5_surgeon import clear_slot_mql5_runtime_surface, set_experts_enabled_for_runtime, write_config_ini
         except ImportError:
-            from runner.app.worker.mt5_surgeon import set_experts_enabled_for_runtime, write_config_ini
+            from runner.app.worker.mt5_surgeon import clear_slot_mql5_runtime_surface, set_experts_enabled_for_runtime, write_config_ini
         write_config_ini(
             terminal_path=terminal_path,
             login=int(login),
@@ -394,6 +465,7 @@ def _enable_runtime_algo_config(
             warm_mode=False,
         )
         set_experts_enabled_for_runtime(terminal_path, runtime_log=log)
+        clear_slot_mql5_runtime_surface(terminal_path)
         log.info(
             "[AUTOTRADING] config enabled profile_id=%s slot_id=%s terminal=%s",
             profile_id,
@@ -407,6 +479,17 @@ def _enable_runtime_algo_config(
             slot_id,
             exc,
         )
+
+
+def _clear_runtime_mql_surface(terminal_path: str, log, profile_id: str, slot_id: str) -> None:
+    try:
+        try:
+            from worker.mt5_surgeon import clear_slot_mql5_runtime_surface
+        except ImportError:
+            from runner.app.worker.mt5_surgeon import clear_slot_mql5_runtime_surface
+        clear_slot_mql5_runtime_surface(terminal_path)
+    except Exception as exc:
+        log.debug("[AUTOTRADING] MQL surface cleanup skipped profile_id=%s slot_id=%s err=%s", profile_id, slot_id, exc)
 
 
 @contextlib.contextmanager
@@ -459,6 +542,7 @@ def _ensure_start_bot_trade_ready(
     )
     ok, reason, terminal_allowed, account_allowed = _terminal_trade_ready_state()
     if ok:
+        _clear_runtime_mql_surface(terminal_path, log, profile_id, slot_id)
         log.info(
             "[AUTOTRADING] ready profile_id=%s slot_id=%s terminal_trade_allowed=%s account_trade_allowed=%s",
             profile_id,
@@ -561,6 +645,7 @@ def _ensure_start_bot_trade_ready(
             return False
         ok, reason, terminal_allowed, account_allowed = _terminal_trade_ready_state()
         if ok:
+            _clear_runtime_mql_surface(terminal_path, log, profile_id, slot_id)
             log.info(
                 "[AUTOTRADING] ready after recycle profile_id=%s slot_id=%s terminal_trade_allowed=%s account_trade_allowed=%s",
                 profile_id,
@@ -596,7 +681,7 @@ def run_bot(
     prepare_only = cmd_type == "prepare_account"
 
     terminal_path = str(job.get("terminal_path", "")).strip()
-    login = int(job.get("account_login") or job.get("login") or 0)
+    login = _parse_mt5_login(job.get("account_login") or job.get("login") or 0)
     password = str(job.get("account_password") or job.get("password") or "").strip()
     server = str(job.get("account_server") or job.get("server") or "").strip()
     profile_id = str(job.get("profile_id") or "").strip()
@@ -658,37 +743,50 @@ def run_bot(
         _push_event(_make_error_event(job, "missing_terminal_path", "missing terminal path", cmd_type))
         return
 
-    if not login or not password or not server:
+    runtime_start = cmd_type == "start_bot"
+    if runtime_start and not password:
+        password = _consume_runtime_password_ref(job, log, profile_id)
+    if runtime_start and _strict_db_credential_source_enabled() and not _runtime_credentials_complete(login, password, server):
+        log.error(
+            "[MINIAPP_LOGIN] ERROR missing_runtime_credentials profile_id=%s login_present=%s server_present=%s",
+            profile_id,
+            bool(login),
+            bool(server),
+        )
+        _mark_active_job_fatal(
+            profile_id,
+            log,
+            reason="missing_runtime_credentials",
+            message="missing_runtime_credentials",
+        )
+        _push_event(_make_error_event(job, "missing_runtime_credentials"))
+        return
+
+    if not runtime_start and _legacy_slot_credential_fallback_enabled() and (not login or not password or not server):
         fallback = _load_slot_credentials_from_terminal(terminal_path)
         if fallback:
-            login = int(fallback.get("account_login") or login or 0)
+            login = _parse_mt5_login(fallback.get("account_login") or login or 0)
             password = str(fallback.get("account_password") or password or "").strip()
             server = str(fallback.get("account_server") or server or "").strip()
             if login and password and server:
-                job["account_login"] = login
-                job["account_password"] = password
-                job["account_server"] = server
-                try:
-                    _update_active_job(
-                        profile_id,
-                        log,
-                        account_login=login,
-                        account_password=password,
-                        account_server=server,
-                    )
-                except Exception:
-                    pass
                 log.info(
-                    "[MINIAPP_LOGIN] credentials backfilled from slot config profile_id=%s slot_id=%s source=%s",
+                    "[MINIAPP_LOGIN] legacy slot credential fallback used profile_id=%s slot_id=%s source=%s",
                     profile_id,
                     slot_id,
                     fallback.get("_cred_source") or "config.ini",
                 )
 
     if not login or not password or not server:
-        log.error("[MINIAPP_LOGIN] ERROR missing_credentials profile_id=%s login=%s server=%s", profile_id, login, server)
-        _mark_active_job_fatal(profile_id, log, reason="missing_credentials", message="missing_credentials")
-        _push_event(_make_error_event(job, "missing_credentials"))
+        reason = "missing_runtime_credentials" if runtime_start else "missing_credentials"
+        log.error(
+            "[MINIAPP_LOGIN] ERROR %s profile_id=%s login_present=%s server_present=%s",
+            reason,
+            profile_id,
+            bool(login),
+            bool(server),
+        )
+        _mark_active_job_fatal(profile_id, log, reason=reason, message=reason)
+        _push_event(_make_error_event(job, reason))
         return
 
     if prepare_only:

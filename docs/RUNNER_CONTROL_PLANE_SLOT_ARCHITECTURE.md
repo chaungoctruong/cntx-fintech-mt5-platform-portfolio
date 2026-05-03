@@ -102,7 +102,7 @@ The active bot worker owns the slot lifecycle from account context to bot runtim
 
 Verification success is not runtime ownership. A verified account means Linux may store the encrypted credential and allow a later deployment; it does not mean a runtime terminal is holding the user's session.
 
-For this Windows runner, runtime MT5 terminals may be kept always-on as a warm pool, but idle bot workers are not. Warm terminal count is not user capacity. Capacity is the count of slots that are resident-owned, fresh, broker/server matched, and `ipc_ready=true` or `bridge_ready=true`. `START_BOT` attaches a per-slot worker to the selected terminal and logs in the user account from the hydrated runtime command. `STOP_BOT` stops the worker process tree and clears active runtime artifacts, while preserving only the exact per-slot terminal process when warm policy allows. The template terminal is separate and remains online for account verification.
+For this Windows runner, runtime MT5 terminals may be kept always-on as a warm pool, but idle bot workers are not. Warm terminal count is not user capacity. Capacity is the count of slots that are resident-owned, fresh, broker/server matched, and `ipc_ready=true`. `START_BOT` attaches a per-slot worker to the selected terminal and logs in the user account from the hydrated runtime command. `STOP_BOT` stops the worker process tree and clears active runtime artifacts, while preserving only the exact per-slot terminal process when warm policy allows. The template terminal is separate and remains online for account verification.
 
 One active account maps to exactly:
 

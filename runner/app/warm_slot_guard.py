@@ -46,6 +46,15 @@ from runner.slot_manager.state_store import SlotStateStore
 
 
 _IDLE_WARM_SLOT_STATES = frozenset({"", "READY", "EMPTY", "STOPPED", "DEGRADED", "BROKEN", "WARM_IDLE"})
+_STALE_MT5_RECOVERY_METADATA_KEYS = (
+    "mt5_liveness",
+    "mt5_recovery_retry_after",
+    "mt5_recovery_retry_pending",
+    "mt5_recovery_last_attempt_at",
+    "mt5_recovery_last_failed_at",
+    "last_mt5_recovery_reason",
+    "last_mt5_recovery_error",
+)
 
 
 def _pause_path(report_suffix: str = "") -> Path:
@@ -111,6 +120,43 @@ def _transition_slot_record(
         metadata=metadata,
     )
     return True
+
+
+def _clear_stale_mt5_recovery_metadata(record: SlotRuntimeRecord, *, recovered_at: float) -> None:
+    for key in _STALE_MT5_RECOVERY_METADATA_KEYS:
+        record.metadata.pop(key, None)
+    record.metadata["mt5_recovery_status"] = "recovered"
+    record.metadata["mt5_recovery_attempts"] = 0
+    record.metadata["mt5_recovery_last_recovered_at"] = recovered_at
+
+
+def _cleanup_warm_mql_surfaces(rows: list[dict[str, Any]], selected_slots: list[str]) -> int:
+    selected = {str(slot_id).strip().lower() for slot_id in selected_slots}
+    cleaned = 0
+    try:
+        from runner.app.worker.mt5_surgeon import clear_slot_mql5_runtime_surface
+    except Exception:
+        try:
+            from worker.mt5_surgeon import clear_slot_mql5_runtime_surface
+        except Exception:
+            return 0
+    for row in rows:
+        slot_id = str(row.get("slot_id") or "").strip().lower()
+        if slot_id not in selected:
+            continue
+        if not bool(row.get("running")):
+            continue
+        if bool(row.get("active_job")) or bool(row.get("has_binding")):
+            continue
+        terminal_path = str(row.get("path") or row.get("terminal_path") or "").strip()
+        if not terminal_path:
+            continue
+        try:
+            clear_slot_mql5_runtime_surface(terminal_path)
+            cleaned += 1
+        except Exception:
+            continue
+    return cleaned
 
 
 def _mark_repair_candidates_degraded(
@@ -190,6 +236,7 @@ def _mark_repair_finished(
             continue
         recovered = repair_exit_code == 0 and slot_id.lower() not in missing
         if recovered:
+            _clear_stale_mt5_recovery_metadata(record, recovered_at=finished_at)
             _transition_slot_record(
                 store,
                 record,
@@ -249,6 +296,7 @@ def _mark_running_recovered_slots(
         missing_pid = int(record.metadata.get("warm_guard_missing_pid") or 0)
         if missing_pid and current_pid and current_pid == missing_pid:
             continue
+        _clear_stale_mt5_recovery_metadata(record, recovered_at=recovered_at)
         _transition_slot_record(
             store,
             record,
@@ -1224,6 +1272,10 @@ def _guard_cycle(
         final_running = int(final_report.get("running_slots") or 0)
         missing_after = list(final_report.get("missing_slots") or [])
         running_after = int(final_report.get("running_slots") or 0)
+    mql_surface_cleanup_count = _cleanup_warm_mql_surfaces(
+        list(final_report.get("slots") or []),
+        selected_slots,
+    )
     report_path_value = str(
         suffixed_path(
             (APP.parents[1] / "logs" / "interactive_prewarm_report.json").resolve(),
@@ -1296,6 +1348,7 @@ def _guard_cycle(
         "repair_exit_code": repair_exit_code,
         "stale_bindings_cleared": stale_bindings_cleared,
         "running_recovered_slots": running_recovered_slots,
+        "mql_surface_cleanup_count": mql_surface_cleanup_count,
         "skipped": skipped,
         "running_slots": final_running,
         "running_delta": final_running - initially_running,

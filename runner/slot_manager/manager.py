@@ -152,16 +152,6 @@ class SlotManager:
         observed_at = time.time()
         recent_recovery_window_sec = max(60.0, float(getattr(self._env, "mt5_recovery_cooldown_sec", 15.0)) * 4.0)
         counts = LogMetricsCollector().collect(records)
-        counts["scale_vps"] = evaluate_scale_vps(
-            records=records,
-            runner_id=self._runner_id,
-            max_slots=self._env.max_slots,
-            soft_redirect_at=self._env.scale_vps_redirect_at,
-            hard_limit=self._env.scale_vps_hard_limit,
-        )
-        counts["accepting_new_accounts"] = bool(counts["scale_vps"].get("accepting_new_accounts"))
-        counts["shift_to_other_vps"] = bool(counts["scale_vps"].get("shift_to_other_vps"))
-        counts["sticky_reuse_only"] = bool(counts["scale_vps"].get("sticky_reuse_only"))
         counts["slot_inventory"] = [
             slot_inventory_entry(
                 record,
@@ -171,6 +161,32 @@ class SlotManager:
             for record in records
         ]
         counts["slots_registered"] = len(counts["slot_inventory"])
+        counts["slots_start_eligible"] = sum(1 for item in counts["slot_inventory"] if bool(item.get("start_eligible")))
+        counts["slots_ipc_ready"] = sum(1 for item in counts["slot_inventory"] if bool(item.get("ipc_ready")))
+        counts["scale_vps"] = evaluate_scale_vps(
+            records=records,
+            runner_id=self._runner_id,
+            max_slots=self._env.max_slots,
+            soft_redirect_at=self._env.scale_vps_redirect_at,
+            hard_limit=self._env.scale_vps_hard_limit,
+        )
+        if bool(getattr(self._env, "require_ipc_ready_for_start", True)) and int(counts["slots_start_eligible"]) <= 0:
+            counts["scale_vps"].update(
+                {
+                    "accepting_new_accounts": False,
+                    "shift_to_other_vps": True,
+                    "allow_start_on_this_runner": False,
+                    "reason": "no_ipc_ready_start_slots",
+                    "eligible_start_slots": 0,
+                    "ipc_ready_slots": int(counts["slots_ipc_ready"]),
+                }
+            )
+        else:
+            counts["scale_vps"]["eligible_start_slots"] = int(counts["slots_start_eligible"])
+            counts["scale_vps"]["ipc_ready_slots"] = int(counts["slots_ipc_ready"])
+        counts["accepting_new_accounts"] = bool(counts["scale_vps"].get("accepting_new_accounts"))
+        counts["shift_to_other_vps"] = bool(counts["scale_vps"].get("shift_to_other_vps"))
+        counts["sticky_reuse_only"] = bool(counts["scale_vps"].get("sticky_reuse_only"))
         counts["mt5_recovery"] = {
             "enabled": bool(getattr(self._env, "mt5_auto_recovery_enabled", True)),
             "cooldown_sec": float(getattr(self._env, "mt5_recovery_cooldown_sec", 15.0)),
@@ -221,32 +237,6 @@ class SlotManager:
         broker_metadata = dict(command.broker_metadata or {})
         return str(command.account.broker or broker_metadata.get("broker") or "").strip()
 
-    @staticmethod
-    def _requested_runtime_adapter(command: RunnerCommand | None, record: SlotRuntimeRecord | None = None) -> str:
-        sources: list[dict] = []
-        if command is not None:
-            sources.extend(
-                [
-                    dict(command.payload or {}),
-                    dict(command.strategy_params or {}),
-                    dict(command.broker_metadata or {}),
-                ]
-            )
-            if command.bot is not None:
-                sources.append(dict(command.bot.resource_hints or {}))
-        if record is not None:
-            sources.append(dict(record.metadata or {}))
-        for source in sources:
-            for key in ("runtime_adapter", "mt5_runtime_adapter", "execution_adapter", "adapter"):
-                value = str(source.get(key) or "").strip().lower()
-                if value:
-                    return value
-        return ""
-
-    def _bridge_adapter_requested(self, command: RunnerCommand | None, record: SlotRuntimeRecord) -> bool:
-        adapter = self._requested_runtime_adapter(command, record)
-        return adapter in {"mt5_side_bridge", "mt5_bridge", "bridge", "cntx_mt5_bridge"}
-
     def _ipc_ready_status(self, record: SlotRuntimeRecord, command: RunnerCommand | None = None) -> tuple[bool, str]:
         if not bool(getattr(self._env, "require_ipc_ready_for_start", True)):
             return True, ""
@@ -264,11 +254,7 @@ class SlotManager:
             return False, "slot_degraded" if record.state == SlotState.DEGRADED else f"slot_unavailable_state:{record.state.value}"
         if record.state not in {SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.READY, SlotState.STOPPED, SlotState.PREPARING}:
             return False, "slot_not_ipc_ready"
-        bridge_requested = self._bridge_adapter_requested(command, record)
-        if bridge_requested:
-            if not bool(record.metadata.get("bridge_ready", False)):
-                return False, "slot_bridge_not_ready"
-        elif not bool(record.metadata.get("ipc_ready", False)):
+        if not bool(record.metadata.get("ipc_ready", False)):
             return False, "slot_not_ipc_ready"
         if bool(getattr(self._env, "require_resident_worker_for_start", True)):
             if not bool(record.metadata.get("resident_worker_owner", False)):
@@ -295,19 +281,11 @@ class SlotManager:
         freshness_sec = float(getattr(self._env, "ipc_ready_freshness_sec", 0.0) or 0.0)
         if freshness_sec > 0.0:
             try:
-                if bridge_requested:
-                    last_health = float(
-                        record.metadata.get("last_bridge_healthcheck_at")
-                        or record.metadata.get("bridge_heartbeat_at")
-                        or record.metadata.get("bridge_ready_at")
-                        or 0.0
-                    )
-                else:
-                    last_health = float(record.metadata.get("last_ipc_healthcheck_at") or 0.0)
+                last_health = float(record.metadata.get("last_ipc_healthcheck_at") or 0.0)
             except Exception:
                 last_health = 0.0
             if last_health <= 0.0 or (time.time() - last_health) > freshness_sec:
-                return False, "slot_bridge_ready_stale" if bridge_requested else "slot_ipc_ready_stale"
+                return False, "slot_ipc_ready_stale"
         return True, ""
 
     def _start_availability_reason(
@@ -483,8 +461,6 @@ class SlotManager:
                 "slot_not_ipc_ready",
                 "slot_resident_worker_missing",
                 "slot_resident_worker_stale",
-                "slot_bridge_not_ready",
-                "slot_bridge_ready_stale",
                 "slot_ipc_ready_stale",
                 "slot_broker_mismatch",
                 "slot_degraded",
