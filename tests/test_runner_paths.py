@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from runner.app.shared.runner_paths import (
+    canonical_broker_name,
     load_broker_configs,
     load_runner_path_config,
     resolve_broker_config,
@@ -78,6 +79,16 @@ class RunnerPathConfigTests(unittest.TestCase):
             self.assertEqual(by_broker.verify_workers[0], (root / "verify" / "dbg-01").resolve())
             self.assertIsNotNone(by_server)
             self.assertEqual(by_server.name, "Exness")
+
+    def test_canonical_broker_name_accepts_server_value(self) -> None:
+        self.assertEqual(
+            canonical_broker_name(broker="DBGMarkets-Live", server="DBGMarkets-Live"),
+            "DBGMarkets",
+        )
+        self.assertEqual(
+            canonical_broker_name(broker="", server="Exness-MT5Trial17"),
+            "Exness",
+        )
 
     def test_scan_slots_reads_manifest_and_flags_dirty_credentials(self) -> None:
         with TemporaryDirectory() as tmpdir:

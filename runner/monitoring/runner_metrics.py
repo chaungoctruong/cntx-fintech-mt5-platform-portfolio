@@ -567,6 +567,21 @@ def collect_runner_metrics(
         "verification_latency_p95_ms": latency_snapshot["verification_latency_p95_ms"],
         "runtime_snapshots": _count_json_files(storage_dir / "runtime_snapshots"),
     }
+    if isinstance(slot_summary, dict):
+        for key in (
+            "slot_inventory",
+            "slots_registered",
+            "slots_start_eligible",
+            "slots_ipc_ready",
+            "scale_vps",
+            "accepting_new_accounts",
+            "shift_to_other_vps",
+            "sticky_reuse_only",
+        ):
+            if key in slot_summary:
+                payload[key] = slot_summary[key]
+        if "mt5_recovery" in slot_summary:
+            payload["mt5_recovery"] = slot_summary["mt5_recovery"]
     return payload
 
 

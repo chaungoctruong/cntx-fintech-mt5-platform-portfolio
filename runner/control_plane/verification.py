@@ -746,7 +746,14 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
             payload["reason"] = template_error
             self._set_phase(payload, "terminal_template_invalid", terminal_template_error=template_error)
             return payload
-        credential_state = detect_dirty_mt5_credential_state(Path(slot_dir) / "config" / "config.ini")
+        # Template verification may carry a previous or freshly hydrated
+        # credential config. That is unsafe for runtime START_BOT, but valid
+        # for the dedicated verification lane because the backend bundle is
+        # the credential source and no runtime slot is bound here.
+        credential_state = detect_dirty_mt5_credential_state(
+            Path(slot_dir) / "config" / "config.ini",
+            runtime_slot=False,
+        )
         if credential_state.is_dirty:
             payload["reason"] = "mt5_dirty_credential_state"
             self._set_phase(
@@ -959,7 +966,10 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
 
         try:
             config_path = str((Path(slot_dir) / "config" / "config.ini").resolve())
-            credential_state = detect_dirty_mt5_credential_state(config_path)
+            # Same verification-only credential context as the no-kill path:
+            # keep blocking password-empty autologin state, but do not treat a
+            # hydrated verification password as stale runtime slot state.
+            credential_state = detect_dirty_mt5_credential_state(config_path, runtime_slot=False)
             if credential_state.is_dirty:
                 payload["reason"] = "mt5_dirty_credential_state"
                 self._set_phase(

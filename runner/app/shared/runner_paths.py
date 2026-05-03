@@ -243,6 +243,32 @@ def resolve_broker_config(
     return None
 
 
+def canonical_broker_name(
+    *,
+    broker: str = "",
+    server: str = "",
+    env: Mapping[str, str] | None = None,
+    project_root: Path | None = None,
+    config_path: str | os.PathLike[str] | None = None,
+) -> str:
+    """Return the configured broker name even when callers pass a server.
+
+    Linux/account payloads sometimes carry broker-ish values from broker,
+    server, or provider fields. Runtime slot matching must compare canonical
+    broker names so `DBGMarkets-Live` does not reject a `DBGMarkets` slot.
+    Unknown brokers intentionally fall back to the raw broker string.
+    """
+    raw_broker = str(broker or "").strip()
+    resolved = resolve_broker_config(
+        broker=raw_broker,
+        server=str(server or "").strip(),
+        env=env,
+        project_root=project_root,
+        config_path=config_path,
+    )
+    return resolved.name if resolved is not None else raw_broker
+
+
 def _read_text(path: Path) -> str:
     try:
         raw = path.read_bytes()

@@ -10,6 +10,7 @@ except ImportError:
     redis_lib = None
 
 from runner.schemas.events import EventType, RunnerEvent
+from runner.alerts.telegram import TelegramErrorNotifier
 
 try:
     from runner.app.shared.config import RunnerEnv
@@ -38,6 +39,7 @@ class InMemoryEventPublisher:
 class RedisEventPublisher:
     def __init__(self, env: RunnerEnv) -> None:
         self._env = env
+        self._alert_notifier = TelegramErrorNotifier(env)
 
     def publish(self, event: RunnerEvent) -> None:
         if redis_lib is None:
@@ -70,6 +72,7 @@ class RedisEventPublisher:
             client.xadd(self._env.event_stream_key, {"payload": json.dumps(rendered)}, maxlen=100000)
         finally:
             client.close()
+        self._alert_notifier.notify_event(event, source="redis_event_publisher")
 
 
 class SchemaRedisEventPublisher:

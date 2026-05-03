@@ -234,6 +234,16 @@ class RunnerEnv:
         self.runner_registration_interval_sec = max(10.0, _env_float("RUNNER_REGISTRATION_INTERVAL_SEC", 30.0))
         self.runner_label = _env("RUNNER_LABEL", self.node_id)
         self.runner_host = _env("RUNNER_HOST", os.getenv("COMPUTERNAME", ""))
+        self.telegram_error_alerts_enabled = _env_bool("RUNNER_TELEGRAM_ERROR_ALERTS_ENABLED", True)
+        self.telegram_error_bot_token = _env("RUNNER_TELEGRAM_BOT_TOKEN", _env("TELEGRAM_BOT_TOKEN"))
+        self.telegram_error_chat_id = _env(
+            "RUNNER_TELEGRAM_ERROR_CHAT_ID",
+            _env("TELEGRAM_GROUP_REPORT_ID", _env("TELEGRAM_CHAT_ID", "-1003742123017")),
+        )
+        self.telegram_error_tls_verify = _env_bool("RUNNER_TELEGRAM_ERROR_TLS_VERIFY", True)
+        self.telegram_error_timeout_sec = max(0.2, _env_float("RUNNER_TELEGRAM_ERROR_TIMEOUT_SEC", 1.5))
+        self.telegram_error_dedupe_sec = max(0.0, _env_float("RUNNER_TELEGRAM_ERROR_DEDUPE_SEC", 60.0))
+        self.telegram_error_max_text_chars = max(500, _env_int("RUNNER_TELEGRAM_ERROR_MAX_TEXT_CHARS", 3500))
         # Writer/master URL only (BOT_COMMAND_QUEUE_REDIS_URL overrides REDIS_URL). Do not point at a read replica.
         _bcq = _env("BOT_COMMAND_QUEUE_REDIS_URL")
         _ru = _env("REDIS_URL")
@@ -458,6 +468,7 @@ class RunnerEnv:
         self.verification_mt5_init_retry_count = max(0, _env_int("RUNNER_VERIFICATION_MT5_INIT_RETRY_COUNT", 1))
         self.mt5_connect_timeout_sec = max(5.0, _env_float("MT5_CONNECT_TIMEOUT_SEC", 30.0))
         self.mt5_auto_recovery_enabled = _env_bool("RUNNER_MT5_AUTO_RECOVERY_ENABLED", True)
+        self.mt5_recover_fatal_runtime_state = _env_bool("RUNNER_MT5_RECOVER_FATAL_RUNTIME_STATE", False)
         self.mt5_auto_recovery_poll_sec = max(1.0, _env_float("RUNNER_MT5_AUTO_RECOVERY_POLL_SEC", 5.0))
         self.mt5_recovery_cooldown_sec = max(5.0, _env_float("RUNNER_MT5_RECOVERY_COOLDOWN_SEC", 15.0))
         self.mt5_recovery_max_attempts = max(1, _env_int("RUNNER_MT5_RECOVERY_MAX_ATTEMPTS", 3))

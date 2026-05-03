@@ -389,11 +389,6 @@ def _resolve_credentials(
     }
 
 
-def _demo_password() -> tuple[str, str]:
-    credentials = _resolve_credentials("slot_03", require_password=True)
-    return str(credentials["password"]), str(credentials["password_source"])
-
-
 def _write_demo_config(slot_dir: Path, password: str, *, login: str, server: str) -> Path:
     config_dir = slot_dir / "Config"
     config_dir.mkdir(parents=True, exist_ok=True)

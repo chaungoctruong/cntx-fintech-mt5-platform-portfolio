@@ -167,6 +167,9 @@ class MT5RecoveryCoordinator:
             return self._failed(plan, "active_job_missing")
         if not self._identity_matches(record, active_job):
             return self._failed(plan, "identity_mismatch")
+        non_recoverable = self._non_recoverable_active_job(active_job)
+        if non_recoverable:
+            return self._blocked(record, plan, non_recoverable)
 
         self._publish_runtime_log(record, plan, "recovery_started", message="MT5 recovery started")
         handoff_required, target_session_id = self._runtime_launcher.interactive_handoff_decision()
@@ -258,6 +261,34 @@ class MT5RecoveryCoordinator:
         if slot_id and slot_id != record.slot_id:
             return False
         return True
+
+    def _non_recoverable_active_job(self, active_job: dict[str, Any]) -> str:
+        runtime_state = str(active_job.get("runtime_state") or "").strip().lower()
+        last_failure = str(active_job.get("last_failure_reason") or "").strip().lower()
+        credential_ref = active_job.get("credential_ref")
+        has_credential_ref = isinstance(credential_ref, dict) and bool(credential_ref.get("path") or credential_ref.get("secret_id"))
+        has_plaintext_password = bool(str(active_job.get("account_password") or active_job.get("password") or "").strip())
+        credential_consumed = str(active_job.get("credential_ref_consumed") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        if credential_consumed and not (has_credential_ref or has_plaintext_password):
+            return "runtime_credentials_consumed"
+        if last_failure in {
+            "missing_runtime_credentials",
+            "missing_gsalgo_postgres_dsn",
+            "invalid_gsalgo_postgres_dsn",
+            "unsafe_gsalgo_postgres_dsn_localhost",
+            "direct_gsalgo_postgres_state_disabled",
+            "missing_gsalgo_state_backend_url",
+            "backend_state_unreachable",
+        }:
+            return last_failure
+        if runtime_state.startswith("fatal_") and not bool(getattr(self._env, "mt5_recover_fatal_runtime_state", False)):
+            return "fatal_runtime_state"
+        return ""
 
     def _apply_pre_stop_updates(self, active_job: dict[str, Any], plan: MT5RecoveryPlan) -> None:
         profile_id = str(active_job.get("profile_id") or active_job.get("account_id") or "").strip()
@@ -387,3 +418,21 @@ class MT5RecoveryCoordinator:
                 )
             )
         return MT5RecoveryResult(recovered=False, plan=plan, reason=reason, error=error)
+
+    def _blocked(self, record: SlotRuntimeRecord, plan: MT5RecoveryPlan, reason: str) -> MT5RecoveryResult:
+        if self._log is not None:
+            self._log.warning(
+                "[MT5_RECOVERY] blocked slot_id=%s account_id=%s deployment_id=%s reason=%s",
+                plan.storage_slot_id,
+                plan.account_id,
+                plan.deployment_id,
+                reason,
+            )
+        self._publish_runtime_log(
+            record,
+            plan,
+            "recovery_blocked",
+            message="MT5 recovery blocked; new START command required",
+            payload={"blocked_reason": reason},
+        )
+        return MT5RecoveryResult(recovered=False, plan=plan, reason=reason)

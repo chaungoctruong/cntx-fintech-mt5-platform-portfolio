@@ -1383,7 +1383,7 @@ def main() -> int:
     parser.add_argument("--slot-ids", default="", help="Comma-separated explicit slot ids, e.g. slot_01,slot_03,5")
     parser.add_argument("--shard-name", default="", help="Optional shard name for product multi-session partitioning.")
     parser.add_argument("--report-suffix", default="", help="Optional suffix for per-shard guard/report files.")
-    parser.add_argument("--poll-sec", type=float, default=10.0, help="Seconds between guard scans.")
+    parser.add_argument("--poll-sec", type=float, default=2.0, help="Seconds between guard scans.")
     parser.add_argument(
         "--verification-wake-poll-sec",
         type=float,
@@ -1391,11 +1391,11 @@ def main() -> int:
         help="During the guard sleep window, wake early when an interactive verification request appears.",
     )
     parser.add_argument("--repair-batch", type=int, default=1, help="Maximum missing warm slots to repair per cycle.")
-    parser.add_argument("--repair-cooldown-sec", type=float, default=20.0, help="Per-slot cooldown before retrying repair.")
-    parser.add_argument("--stagger-sec", type=float, default=2.0, help="Pause between slot launches during repair.")
-    parser.add_argument("--settle-sec", type=float, default=5.0, help="Wait after slot launch before checking liveness.")
-    parser.add_argument("--stable-sec", type=float, default=20.0, help="Extra stability window for repaired slots before they count as healthy.")
-    parser.add_argument("--final-settle-sec", type=float, default=10.0, help="Wait after repair batch before final liveness check.")
+    parser.add_argument("--repair-cooldown-sec", type=float, default=5.0, help="Per-slot cooldown before retrying repair.")
+    parser.add_argument("--stagger-sec", type=float, default=1.0, help="Pause between slot launches during repair.")
+    parser.add_argument("--settle-sec", type=float, default=2.0, help="Wait after slot launch before checking liveness.")
+    parser.add_argument("--stable-sec", type=float, default=5.0, help="Extra stability window for repaired slots before they count as healthy.")
+    parser.add_argument("--final-settle-sec", type=float, default=2.0, help="Wait after repair batch before final liveness check.")
     parser.add_argument("--attempts", type=int, default=2, help="Launch attempts per repaired slot.")
     parser.add_argument("--once", action="store_true", help="Run one guard cycle and exit.")
     args = parser.parse_args()

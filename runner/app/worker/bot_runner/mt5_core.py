@@ -396,7 +396,17 @@ def cleanup_transient_mt5_provisioning_config(terminal_path: str, log=None) -> N
     if not terminal_path:
         return
     slot_dir = Path(terminal_path).resolve().parent
-    _cleanup_transient_credential_config(slot_dir / "config" / "provisioning_login.ini", log)
+    seen: set[str] = set()
+    for folder in ("config", "Config"):
+        path = slot_dir / folder / "provisioning_login.ini"
+        try:
+            key = str(path.resolve()).lower()
+        except Exception:
+            key = str(path).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        _cleanup_transient_credential_config(path, log)
 
 
 def prelaunch_mt5_with_runtime_credentials(
@@ -422,6 +432,22 @@ def prelaunch_mt5_with_runtime_credentials(
     if expected_login <= 0 or not str(password or "").strip() or not str(server or "").strip():
         return False, "missing_credentials"
     slot_dir = str(Path(tp).resolve().parent)
+    clear_mql5_surface = os.getenv("MT5_PRELAUNCH_CLEAR_MQL5_RUNTIME_SURFACE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if clear_mql5_surface:
+        try:
+            from runner.app.worker.mt5_surgeon import clear_slot_mql5_runtime_surface
+
+            clear_slot_mql5_runtime_surface(slot_dir)
+            if log:
+                log.info("[MT5_PRELAUNCH] mql5_runtime_surface_cleared slot_dir=%s", slot_dir)
+        except Exception as exc:
+            if log:
+                log.warning("[MT5_PRELAUNCH] mql5_runtime_surface_cleanup_failed slot_dir=%s err=%s", slot_dir, exc)
     log_cursor = _latest_terminal_log_cursor(slot_dir)
     cfg_path = _write_transient_credential_config(
         slot_dir=slot_dir,

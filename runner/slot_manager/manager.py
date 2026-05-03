@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from runner.app.interactive_mt5_handoff import load_launch_response, write_launch_request
+from runner.app.shared.runner_paths import canonical_broker_name
 from runner.models.slot_runtime import (
     RunnerProfileClass,
     SlotBinding,
@@ -148,6 +149,7 @@ class SlotManager:
     def metrics_snapshot(self) -> dict[str, Any]:
         from runner.monitoring.log_metrics import LogMetricsCollector
 
+        self._refresh_records_from_store()
         records = self.list_records()
         observed_at = time.time()
         recent_recovery_window_sec = max(60.0, float(getattr(self._env, "mt5_recovery_cooldown_sec", 15.0)) * 4.0)
@@ -218,6 +220,7 @@ class SlotManager:
         )
 
     def _candidate_slots(self) -> list[SlotRuntimeRecord]:
+        self._refresh_records_from_store()
         return [self._records[f"slot_{idx:02d}"] for idx in range(1, self._env.max_slots + 1)]
 
     def _find_active_for_account(self, account_id: str) -> SlotRuntimeRecord | None:
@@ -235,7 +238,25 @@ class SlotManager:
         if command is None:
             return ""
         broker_metadata = dict(command.broker_metadata or {})
-        return str(command.account.broker or broker_metadata.get("broker") or "").strip()
+        raw_broker = str(
+            command.account.broker
+            or broker_metadata.get("broker")
+            or broker_metadata.get("broker_name")
+            or ""
+        ).strip()
+        raw_server = str(
+            command.server
+            or broker_metadata.get("server")
+            or broker_metadata.get("mt5_server")
+            or ""
+        ).strip()
+        return canonical_broker_name(broker=raw_broker, server=raw_server)
+
+    @staticmethod
+    def _slot_broker(record: SlotRuntimeRecord) -> str:
+        raw_broker = str(record.metadata.get("broker") or "").strip()
+        raw_server = str(record.metadata.get("server") or "").strip()
+        return canonical_broker_name(broker=raw_broker, server=raw_server)
 
     def _ipc_ready_status(self, record: SlotRuntimeRecord, command: RunnerCommand | None = None) -> tuple[bool, str]:
         if not bool(getattr(self._env, "require_ipc_ready_for_start", True)):
@@ -271,7 +292,7 @@ class SlotManager:
                 if resident_heartbeat <= 0.0 or (time.time() - resident_heartbeat) > freshness_sec:
                     return False, "slot_resident_worker_stale"
         requested_broker = self._requested_broker(command).lower()
-        slot_broker = str(record.metadata.get("broker") or "").strip().lower()
+        slot_broker = self._slot_broker(record).strip().lower()
         if requested_broker and slot_broker and requested_broker != slot_broker:
             return False, "slot_broker_mismatch"
         requested_server = str(command.server or "").strip().lower() if command is not None else ""
@@ -397,6 +418,49 @@ class SlotManager:
             self._slot_state_source_path(storage_slot_id),
         )
         return persisted, "slot_registry_file_refresh"
+
+    def _refresh_records_from_store(self) -> None:
+        with self._lock:
+            for idx in range(1, self._env.max_slots + 1):
+                storage_slot_id = f"slot_{idx:02d}"
+                record = self._records.get(storage_slot_id)
+                try:
+                    persisted = self._state_store.load(storage_slot_id)
+                except Exception as exc:
+                    self._log.warning(
+                        "slot_registry_refresh_failed slot=%s source_path=%s err=%s",
+                        slot_contract_id(storage_slot_id),
+                        self._slot_state_source_path(storage_slot_id),
+                        exc,
+                    )
+                    continue
+                if persisted is None:
+                    continue
+                if record is None:
+                    self._records[storage_slot_id] = persisted
+                    continue
+                persisted_updated_at = float(persisted.updated_at or 0.0)
+                record_updated_at = float(record.updated_at or 0.0)
+                persisted_state_version = int(persisted.state_version or 0)
+                record_state_version = int(record.state_version or 0)
+                if persisted_updated_at <= record_updated_at and persisted_state_version <= record_state_version:
+                    continue
+                self._records[storage_slot_id] = persisted
+                self._log.info(
+                    "slot_registry_refreshed slot=%s from_state=%s to_state=%s "
+                    "from_reason=%s to_reason=%s from_updated_at=%s to_updated_at=%s "
+                    "from_state_version=%s to_state_version=%s source_path=%s",
+                    slot_contract_id(storage_slot_id),
+                    record.state.value,
+                    persisted.state.value,
+                    record.last_reason,
+                    persisted.last_reason,
+                    record_updated_at,
+                    persisted_updated_at,
+                    record_state_version,
+                    persisted_state_version,
+                    self._slot_state_source_path(storage_slot_id),
+                )
 
     def _log_verification_gate_reject(
         self,

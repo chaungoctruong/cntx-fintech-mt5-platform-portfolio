@@ -157,7 +157,7 @@ def _minimized_startupinfo() -> subprocess.STARTUPINFO | None:
     return startupinfo
 
 
-def _launch_terminal(slot_dir: Path) -> None:
+def _launch_terminal(slot_dir: Path, *, use_start_config: bool = True) -> None:
     terminal = slot_dir / "terminal64.exe"
     credential_state = detect_dirty_mt5_credential_state(slot_dir / "config" / "config.ini")
     if credential_state.is_dirty:
@@ -165,9 +165,10 @@ def _launch_terminal(slot_dir: Path) -> None:
     cmd = [
         str(terminal),
         "/portable",
-        r"/config:config\config.ini",
         "/nobanner",
     ]
+    if use_start_config:
+        cmd.insert(2, r"/config:config\config.ini")
     subprocess.Popen(
         cmd,
         cwd=str(slot_dir),
@@ -293,47 +294,56 @@ def _prepare_and_launch_slot(
         return result
 
     allow_preserved_credentials = _allow_legacy_slot_warm_credentials(env)
-    preserved_credentials = None
-    if not parking_allowed and allow_preserved_credentials:
-        preserved_credentials = _existing_warm_credentials(slot_dir)
-    if env is not None and not parking_allowed and preserved_credentials is None:
-        result.error = "warm_credentials_missing" if allow_preserved_credentials else "warm_credentials_disabled"
-        result.parking_state = "blocked_missing_credentials"
+    preserved_credentials = _existing_warm_credentials(slot_dir) if not parking_allowed else None
+    if preserved_credentials is not None and not allow_preserved_credentials:
+        result.error = "preserved_slot_credentials_disabled"
+        result.parking_state = "blocked_preserved_slot_credentials"
         return result
     if preserved_credentials is not None:
         result.parking_state = "preserved_slot_login"
         result.parking_login = str(preserved_credentials.login)
         result.parking_server = preserved_credentials.server
+    path_only_idle_warm = env is not None and not parking_allowed and preserved_credentials is None
+    if path_only_idle_warm:
+        # Product warm slots are manually bootstrapped idle terminals. Recovery
+        # must not inject parking credentials or rewrite account state; START_BOT
+        # will later log in with backend-hydrated runtime credentials.
+        if not _slot_has_core_runtime(slot_dir, None):
+            result.error = "idle_warm_core_runtime_missing"
+            result.parking_state = "blocked_missing_core_runtime"
+            return result
+        result.parking_state = "path_only_idle_warm"
 
     for attempt in range(1, max_attempts + 1):
         result.attempt_count = attempt
         try:
             result.launch_started_at = time.time()
             kill_existing_terminal(slot_dir)
-            full_template_sync = force_template_sync or not _slot_has_core_runtime(slot_dir, templates_root)
-            login = int(getattr(env, "parking_login", 0) or 0) if parking_allowed and env is not None else None
-            password = str(getattr(env, "parking_password", "") or "") if parking_allowed and env is not None else None
-            server_hint = parking_server if parking_allowed else str(os.getenv("MT5_WARM_SERVER") or "").strip()
-            if preserved_credentials is not None:
-                login = preserved_credentials.login
-                password = preserved_credentials.password
-                server_hint = preserved_credentials.server
-            sanitize_slot_for_warm_prewarm(
-                str(terminal.resolve()),
-                server=server_hint,
-                templates_root=str(templates_root) if full_template_sync and templates_root else None,
-            )
-            prepare_files(
-                slot_dir=str(slot_dir),
-                login=login,
-                password=password,
-                server=server_hint,
-                templates_root=None,
-                warm_mode=True,
-                kill_first=False,
-                warm_parking_mode=parking_allowed,
-            )
-            _launch_terminal(slot_dir)
+            if not path_only_idle_warm:
+                full_template_sync = force_template_sync or not _slot_has_core_runtime(slot_dir, templates_root)
+                login = int(getattr(env, "parking_login", 0) or 0) if parking_allowed and env is not None else None
+                password = str(getattr(env, "parking_password", "") or "") if parking_allowed and env is not None else None
+                server_hint = parking_server if parking_allowed else str(os.getenv("MT5_WARM_SERVER") or "").strip()
+                if preserved_credentials is not None:
+                    login = preserved_credentials.login
+                    password = preserved_credentials.password
+                    server_hint = preserved_credentials.server
+                sanitize_slot_for_warm_prewarm(
+                    str(terminal.resolve()),
+                    server=server_hint,
+                    templates_root=str(templates_root) if full_template_sync and templates_root else None,
+                )
+                prepare_files(
+                    slot_dir=str(slot_dir),
+                    login=login,
+                    password=password,
+                    server=server_hint,
+                    templates_root=None,
+                    warm_mode=True,
+                    kill_first=False,
+                    warm_parking_mode=parking_allowed,
+                )
+            _launch_terminal(slot_dir, use_start_config=not path_only_idle_warm)
             result.launched = True
         except Exception as exc:
             result.error = f"{type(exc).__name__}:{exc}"

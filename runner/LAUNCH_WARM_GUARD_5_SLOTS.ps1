@@ -1,9 +1,9 @@
 param(
     [int]$WarmChartMaxBars = 500,
-    [double]$PollSec = 10,
-    [double]$RepairCooldownSec = 20,
+    [double]$PollSec = 2,
+    [double]$RepairCooldownSec = 5,
     [int]$RepairBatch = 2,
-    [double]$StableSec = 10,
+    [double]$StableSec = 5,
     [double]$VerificationWakePollSec = 0.5,
     [string]$ShardName = "",
     [string]$ReportSuffix = "",

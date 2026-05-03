@@ -523,10 +523,6 @@ def _experts_enabled_for_mode(*, warm_mode: bool = False) -> bool:
     return enabled
 
 
-def _warm_minimal_ui_enabled() -> bool:
-    return _env_flag("MT5_WARM_MINIMAL_UI_ENABLED", False)
-
-
 def _build_minimal_startup_profile(
     *,
     environment: str,
@@ -989,27 +985,6 @@ def _clear_slot_terminal_ini_readonly(slot_dir: Path) -> None:
         for name in dirs:
             _clear_readonly_path(Path(root) / name)
     _clear_readonly_path(sp)
-
-
-def _clear_slot_template_runtime(slot_dir: Path) -> list[str]:
-    root = Path(slot_dir).resolve()
-    if not root.is_dir():
-        return []
-
-    removed: list[str] = []
-    for name in _TEMPLATE_RUNTIME_RESET_DIRS:
-        target = root / name
-        if not target.exists():
-            continue
-        try:
-            _clear_readonly_path(target)
-            shutil.rmtree(target, ignore_errors=True)
-            removed.append(str(target))
-        except OSError as exc:
-            log.debug("Could not remove slot runtime tree %s: %s", target, exc)
-        except Exception:
-            continue
-    return removed
 
 
 def _copy_template_tree(templates_root: Path, slot_dir: Path) -> None:

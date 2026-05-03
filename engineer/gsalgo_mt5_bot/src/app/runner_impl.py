@@ -9,6 +9,13 @@ from pathlib import Path
 from typing import Any
 
 
+# This file intentionally contains no trading strategy logic.
+# Python worker/runtime remains the owner of lifecycle and risk handoff; the
+# actual GsAlgo package is launched from bot-trading through external_bot_runtime.
+# Keep this wrapper in engineer/ so START_BOT can resolve strategy_id
+# "gsalgo_mt5_bot" without depending on ad hoc paths or old cleanup artifacts.
+
+
 def _runtime_payload(ctx: Any) -> dict[str, Any]:
     job = getattr(ctx, "job", {}) or {}
     external = job.get("external_bot_runtime") if isinstance(job, dict) else None

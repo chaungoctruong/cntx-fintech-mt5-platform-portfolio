@@ -69,6 +69,38 @@ class MT5CredentialStateTests(unittest.TestCase):
         self.assertTrue(state.password_present)
         self.assertNotEqual(state.login_masked, "5205028")
 
+    def test_verification_context_allows_hydrated_password_config(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            template_dir = Path(tmpdir) / "verify-dbgmarkets-01"
+            config_dir = template_dir / "config"
+            config_dir.mkdir(parents=True)
+            config_path = config_dir / "config.ini"
+            config_path.write_text(
+                "[Common]\r\nLogin=5205028\r\nPassword=secret-value\r\nServer=DBGMarkets-Live\r\nAutoConnect=1\r\n",
+                encoding="utf-16le",
+            )
+
+            state = detect_dirty_mt5_credential_state(config_path, runtime_slot=False)
+
+        self.assertEqual(state.status, MT5_CREDENTIAL_CLEAN)
+        self.assertFalse(state.is_dirty)
+
+    def test_verification_context_still_blocks_password_empty_autologin(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            template_dir = Path(tmpdir) / "verify-dbgmarkets-01"
+            config_dir = template_dir / "config"
+            config_dir.mkdir(parents=True)
+            config_path = config_dir / "config.ini"
+            config_path.write_text(
+                "[Common]\r\nLogin=5205028\r\nPassword=\r\nServer=DBGMarkets-Live\r\nAutoConnect=1\r\n",
+                encoding="utf-16le",
+            )
+
+            state = detect_dirty_mt5_credential_state(config_path, runtime_slot=False)
+
+        self.assertEqual(state.status, MT5_CREDENTIAL_DIRTY_LOGIN_WITHOUT_PASSWORD)
+        self.assertTrue(state.is_dirty)
+
     def test_accounts_dat_in_clean_template_needs_review_not_secret_dump(self) -> None:
         with TemporaryDirectory() as tmpdir:
             template_dir = Path(tmpdir) / "template"

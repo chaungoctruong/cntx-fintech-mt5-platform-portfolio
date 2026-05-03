@@ -6,22 +6,22 @@ This document lists experimental paths that may still exist in code, reports, sc
 
 None of these paths may be used as a product readiness gate.
 
-## Bridge Track Is Not Deprecated
+## Bridge Track Removed From Active Tree
 
-The MT5 Bridge Adapter is not deprecated. It is intentionally locked as a fallback
-track until a later approved bridge-resume phase.
+The MT5 Bridge Adapter EA track is no longer retained as an active fallback in
+the repository tree. It was experimental and has been moved to cleanup
+quarantine, along with its source, tools, tests, docs, and generated demo
+templates, so it cannot be deployed accidentally by future agents.
 
 ```text
-BRIDGE_STATUS = LOCKED_FALLBACK
+BRIDGE_STATUS = REMOVED_FROM_ACTIVE_TREE
 PRIMARY_RUNTIME_PATH = PYTHON_WORKER
-BRIDGE_DEPRECATED = NO
+BRIDGE_DEPRECATED = YES_AS_ACTIVE_RUNTIME_PATH
 BRIDGE_PRODUCTION_READY = NO
 ```
 
-Do not classify Bridge files as delete/quarantine candidates just because they are
-not the active runtime path. They are strategic fallback artifacts.
-
-Bridge work must not resume unless explicitly approved, and promotion still requires:
+Bridge work must not resume unless the user explicitly approves restoring it from
+quarantine and promotion still requires:
 
 ```text
 HEARTBEAT = PASS
@@ -59,6 +59,7 @@ SECRET_SCAN = PASS
 |---|---|---|---|
 | `runner/tools/provision_ipc_ready_slots.py` | 2026-05-03 old-logic cleanup | Leaf CLI for clean/cold IPC_READY provisioning could be confused with a product gate. The core worker module remains for controlled reference. | `runner/app/worker/runtime_provisioning_worker.py` for reviewed maintenance experiments only; runtime START still requires worker-owned evidence. |
 | `runner/tools/probe_copy_rates_from.py` | 2026-05-03 old-logic cleanup | Standalone raw MT5 attach/rates probe hardcoded `slot_01` and lived outside the runtime START path. | `runner/tools/mt5_runtime_health.py` and `runner/tools/mt5_attach_probe.py` for bounded diagnostics, never product readiness gates. |
+| MT5 Bridge Adapter EA track | 2026-05-03 bridge cleanup | Experimental bridge code/docs/tools/templates could be mistaken for a go-live path even though heartbeat/get-account/dry-run never passed. | Primary runtime remains Python worker with worker-owned MT5 IPC until a separately approved replacement is proven. |
 
 ## Quarantine Candidates After User Approval
 

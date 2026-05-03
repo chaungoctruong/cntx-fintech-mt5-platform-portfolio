@@ -260,22 +260,37 @@ class ResidentSlotWorker:
             stale_sec=float(getattr(self.env, "slot_terminal_lock_stale_sec", 300.0) or 300.0),
         ):
             record = self._load_record()
+            had_ready_ipc = (
+                record.state in {SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.READY, SlotState.STOPPED}
+                and bool(record.metadata.get("ipc_ready", False))
+            )
             record.terminal_path = self.terminal_path
             record.metadata["broker"] = self.broker
             record.metadata["server"] = self.server
-            _transition_or_set(record, SlotState.RESIDENT_STARTING, store=self.store, reason="resident_worker_starting")
-            record.mark_resident_owner(worker_pid=os.getpid(), status="resident_starting")
+            if had_ready_ipc:
+                # Periodic resident health refresh must not briefly remove an
+                # already-certified slot from the START pool. A failed refresh
+                # still marks the slot degraded through _fail() below.
+                record.mark_resident_owner(worker_pid=os.getpid(), status="resident_healthcheck_refresh")
+            else:
+                _transition_or_set(record, SlotState.RESIDENT_STARTING, store=self.store, reason="resident_worker_starting")
+                record.mark_resident_owner(worker_pid=os.getpid(), status="resident_starting")
             self.store.save(record)
 
             try:
                 ok, prelaunch_reason = self._run_prelauncher()
                 if not ok:
                     return self._fail(record, attempts=0, status=str(prelaunch_reason or "PRELAUNCH_FAILED").upper(), reason=str(prelaunch_reason or "prelaunch_failed"))
-                _transition_or_set(record, SlotState.TERMINAL_LAUNCHED, store=self.store, reason="resident_terminal_launched")
+                if not had_ready_ipc:
+                    _transition_or_set(record, SlotState.TERMINAL_LAUNCHED, store=self.store, reason="resident_terminal_launched")
 
                 for attempt in range(1, self.max_attempts + 1):
                     attempts = attempt
-                    _transition_or_set(record, SlotState.IPC_CHECKING, store=self.store, reason="resident_ipc_checking")
+                    if had_ready_ipc:
+                        record.mark_resident_owner(worker_pid=os.getpid(), status="resident_healthcheck_refresh")
+                        self.store.save(record)
+                    else:
+                        _transition_or_set(record, SlotState.IPC_CHECKING, store=self.store, reason="resident_ipc_checking")
                     self.log.info(
                         "[RESIDENT_SLOT] ipc_health_start slot_id=%s attempt=%s/%s login=%s server=%s",
                         self.slot_id,

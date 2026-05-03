@@ -22,6 +22,7 @@ from runner.app.interactive_verification_handoff import (
 )
 from runner.app.runner_live_status import policy_target_session_id
 from runner.app.shared.config import RunnerEnv
+from runner.alerts.telegram import TelegramErrorNotifier
 from runner.control_plane.client import LinuxBackendClient, hydrate_start_command, resolve_runner_command
 from runner.control_plane.idempotency import FileBackedIdempotencyStore
 from runner.control_plane.verification import AccountVerifier
@@ -53,11 +54,13 @@ class BackendIntegratedEventPublisher:
         *,
         stream_publisher=None,
         event_store: FileBackedIdempotencyStore | None = None,
+        alert_notifier: TelegramErrorNotifier | None = None,
     ) -> None:
         self._env = env
         self._backend_client = backend_client
         self._stream_publisher = stream_publisher
         self._event_store = event_store or FileBackedIdempotencyStore(env.storage_dir / "control_plane", "events")
+        self._alert_notifier = alert_notifier or TelegramErrorNotifier(env)
         self._retry_interval_sec = max(1.0, float(getattr(env, "runner_event_retry_sec", 5.0) or 5.0))
         self._stop = threading.Event()
         self._retry_wake = threading.Event()
@@ -121,7 +124,10 @@ class BackendIntegratedEventPublisher:
                 backend_published = True
             except Exception as exc:
                 last_error = str(exc)
+                self._alert_notifier.notify_backend_delivery_failure(event, exc)
                 log.warning("backend event post failed event_id=%s type=%s err=%s", event.event_id, event.event_type, exc)
+
+        self._alert_notifier.notify_event(event)
 
         attempts = int(record.get("attempts") or 0) + 1
         published = backend_published if self._backend_client.enabled else bool(stream_published)

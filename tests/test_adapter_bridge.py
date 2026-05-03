@@ -14,6 +14,18 @@ from runner.mt5_adapter.worker_managed import WorkerManagedMT5Adapter
 from tests.test_support import runner_test_env
 
 
+def _wait_for_path_unlocked(path: Path, timeout_sec: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while path.exists() and time.monotonic() < deadline:
+        probe = path.with_name(f"{path.name}.unlock_probe")
+        try:
+            path.rename(probe)
+            probe.rename(path)
+            return
+        except OSError:
+            time.sleep(0.05)
+
+
 class AdapterBridgeTests(unittest.TestCase):
     def test_mock_slot_adapter_worker_handles_order_lifecycle(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
@@ -83,6 +95,8 @@ class AdapterBridgeTests(unittest.TestCase):
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait(timeout=5)
+                _wait_for_path_unlocked(env.logs_dir / "slots" / "slot_01.log")
 
     def test_sync_state_fails_closed_when_bridge_unavailable(self) -> None:
         with runner_test_env() as (env, _root):

@@ -29,7 +29,7 @@ from runner.models.slot_contract import slot_storage_id
 from runner.models.slot_runtime import SlotRuntimeRecord, SlotState
 from runner.schemas.commands import CommandType
 from runner.schemas.events import EventType, RunnerEvent
-from tests.test_support import build_command, runner_test_env
+from tests.test_support import runner_test_env
 
 
 class FakeBackendClient:
@@ -630,6 +630,17 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertEqual(hydrated.bot.config_path, "config/default.json")
         self.assertEqual(hydrated.broker_metadata["binding_state"], "active")
 
+    def test_hydrate_start_command_canonicalizes_broker_from_server_value(self) -> None:
+        base = resolve_runner_command(linux_command_row())
+        package_payload = linux_package_response()
+        package_payload["account"]["broker"] = "DBGMarkets-Live"
+        package_payload["account"]["server"] = "DBGMarkets-Live"
+
+        hydrated = hydrate_start_command(base, package_payload)
+
+        self.assertEqual(hydrated.account.broker, "DBGMarkets")
+        self.assertEqual(hydrated.broker_metadata["broker"], "DBGMarkets")
+
     def test_hydrate_start_command_strict_mode_rejects_missing_package_credentials(self) -> None:
         for missing_field in ("login", "password", "server"):
             with self.subTest(missing_field=missing_field):
@@ -935,6 +946,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
                 "RUNNER_VERIFICATION_BUNDLE_FETCH_TIMEOUT_SEC": "0.5",
             }
         ) as (env, root):
+            env.verification_hard_cap_sec = 1.0
             backend = SlowBundleBackendClient(
                 delay_sec=1.1,
                 account_bundle={

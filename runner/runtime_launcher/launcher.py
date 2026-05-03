@@ -17,6 +17,7 @@ from runner.app.runner_live_status import _current_process_session_id, _policy_t
 from runner.app.orchestrator.process_manager import ProcessManager
 from runner.app.shared.config import RunnerEnv
 from runner.app.shared.execution_artifacts import clear_slot_execution_artifacts
+from runner.app.shared.runner_paths import canonical_broker_name
 from runner.app.shared.runtime_secrets import (
     cleanup_runtime_secret_ref,
     scrub_plaintext_password_fields,
@@ -134,7 +135,25 @@ class RuntimeLauncher:
     @staticmethod
     def _requested_broker(command: RunnerCommand) -> str:
         broker_metadata = dict(command.broker_metadata or {})
-        return str(command.account.broker or broker_metadata.get("broker") or "").strip()
+        raw_broker = str(
+            command.account.broker
+            or broker_metadata.get("broker")
+            or broker_metadata.get("broker_name")
+            or ""
+        ).strip()
+        raw_server = str(
+            command.server
+            or broker_metadata.get("server")
+            or broker_metadata.get("mt5_server")
+            or ""
+        ).strip()
+        return canonical_broker_name(broker=raw_broker, server=raw_server)
+
+    @staticmethod
+    def _slot_broker(record: SlotRuntimeRecord) -> str:
+        raw_broker = str(record.metadata.get("broker") or "").strip()
+        raw_server = str(record.metadata.get("server") or "").strip()
+        return canonical_broker_name(broker=raw_broker, server=raw_server)
 
     def _strict_db_credential_source_enabled(self) -> bool:
         return bool(getattr(self._env, "strict_db_credential_source", True))
@@ -180,7 +199,7 @@ class RuntimeLauncher:
                 if heartbeat_at <= 0.0 or (time.time() - heartbeat_at) > freshness_sec:
                     raise RuntimeError("slot_resident_worker_stale")
         requested_broker = self._requested_broker(command).lower()
-        slot_broker = str(record.metadata.get("broker") or "").strip().lower()
+        slot_broker = self._slot_broker(record).strip().lower()
         if requested_broker and slot_broker and requested_broker != slot_broker:
             raise RuntimeError("slot_broker_mismatch")
         requested_server = str(command.server or "").strip().lower()
@@ -337,6 +356,176 @@ class RuntimeLauncher:
         if schema[0].isdigit():
             schema = f"gs_{schema}"
         return schema[:63]
+
+    @staticmethod
+    def _nested_config_value(source: dict[str, Any], *path: str) -> Any:
+        current: Any = source
+        for key in path:
+            if not isinstance(current, dict):
+                return None
+            current = current.get(key)
+        return current if current not in (None, "") else None
+
+    @staticmethod
+    def _env_bool(name: str, default: bool = False) -> bool:
+        raw = str(os.getenv(name, "true" if default else "false") or "").strip().lower()
+        return raw in {"1", "true", "yes", "on"}
+
+    @staticmethod
+    def _validate_gsalgo_postgres_dsn(dsn: str) -> None:
+        text = str(dsn or "").strip()
+        if not text:
+            raise RuntimeError("missing_gsalgo_postgres_dsn")
+
+        parsed = urlparse(text)
+        if parsed.scheme not in {"postgres", "postgresql"}:
+            raise RuntimeError("invalid_gsalgo_postgres_dsn")
+
+        host = str(parsed.hostname or "").strip().lower()
+        if not host:
+            raise RuntimeError("invalid_gsalgo_postgres_dsn")
+
+        local_hosts = {"localhost", "127.0.0.1", "::1", "[::1]"}
+        if host in local_hosts and not RuntimeLauncher._env_bool("RUNNER_GSALGO_ALLOW_LOCAL_POSTGRES_DSN", False):
+            raise RuntimeError("unsafe_gsalgo_postgres_dsn_localhost")
+
+    def _resolve_gsalgo_postgres_dsn(
+        self,
+        command_payload: dict[str, Any],
+        strategy_params: dict[str, Any],
+        broker_metadata: dict[str, Any],
+    ) -> str:
+        # Product contract: GsAlgo state storage must come from the hydrated
+        # backend package or runner environment.  Bot-source template defaults
+        # are intentionally ignored so a VPS cannot silently fall back to
+        # localhost PostgreSQL and crash after BOT_STARTED.
+        for source in (command_payload, strategy_params, broker_metadata):
+            value = self._first_value(
+                source,
+                keys=("state_dsn", "postgres_dsn", "gsalgo_postgres_dsn"),
+            )
+            if value not in (None, ""):
+                dsn = str(value).strip()
+                self._validate_gsalgo_postgres_dsn(dsn)
+                return dsn
+            for path in (("state", "dsn"), ("config", "state", "dsn")):
+                nested = self._nested_config_value(source, *path)
+                if nested not in (None, ""):
+                    dsn = str(nested).strip()
+                    self._validate_gsalgo_postgres_dsn(dsn)
+                    return dsn
+
+        dsn = str(os.getenv("RUNNER_GSALGO_POSTGRES_DSN") or os.getenv("GSALGO_POSTGRES_DSN") or "").strip()
+        self._validate_gsalgo_postgres_dsn(dsn)
+        return dsn
+
+    def _resolve_gsalgo_state_mode(
+        self,
+        command_payload: dict[str, Any],
+        strategy_params: dict[str, Any],
+        broker_metadata: dict[str, Any],
+    ) -> str:
+        for source in (command_payload, strategy_params, broker_metadata):
+            value = self._first_value(source, keys=("state_mode", "gsalgo_state_mode", "gsalgo_state_backend"))
+            if value not in (None, ""):
+                return str(value).strip().lower()
+            for path in (("state", "mode"), ("config", "state", "mode")):
+                nested = self._nested_config_value(source, *path)
+                if nested not in (None, ""):
+                    return str(nested).strip().lower()
+        return str(os.getenv("RUNNER_GSALGO_STATE_MODE") or "backend_api").strip().lower()
+
+    def _resolve_gsalgo_state_backend_url(
+        self,
+        command_payload: dict[str, Any],
+        strategy_params: dict[str, Any],
+        broker_metadata: dict[str, Any],
+    ) -> str:
+        for source in (command_payload, strategy_params, broker_metadata):
+            value = self._first_value(
+                source,
+                keys=("state_backend_url", "gsalgo_state_backend_url", "backend_url"),
+            )
+            if value not in (None, ""):
+                return str(value).strip().rstrip("/")
+            for path in (("state", "backend_url"), ("config", "state", "backend_url")):
+                nested = self._nested_config_value(source, *path)
+                if nested not in (None, ""):
+                    return str(nested).strip().rstrip("/")
+
+        url = str(
+            os.getenv("RUNNER_GSALGO_STATE_BACKEND_URL")
+            or self._env.backend_url
+            or os.getenv("RUNNER_CONTROL_PLANE_URL")
+            or os.getenv("BACKEND_URL")
+            or ""
+        ).strip().rstrip("/")
+        if not url:
+            raise RuntimeError("missing_gsalgo_state_backend_url")
+        return url
+
+    def _resolve_gsalgo_state_api_prefix(
+        self,
+        command_payload: dict[str, Any],
+        strategy_params: dict[str, Any],
+        broker_metadata: dict[str, Any],
+    ) -> str:
+        for source in (command_payload, strategy_params, broker_metadata):
+            value = self._first_value(source, keys=("state_api_prefix", "gsalgo_state_api_prefix"))
+            if value not in (None, ""):
+                return str(value).strip() or "/api/v2/runner/bot-state/gsalgo"
+            for path in (("state", "api_prefix"), ("config", "state", "api_prefix")):
+                nested = self._nested_config_value(source, *path)
+                if nested not in (None, ""):
+                    return str(nested).strip() or "/api/v2/runner/bot-state/gsalgo"
+        return str(os.getenv("RUNNER_GSALGO_STATE_API_PREFIX") or f"{self._env.backend_runner_api_prefix}/bot-state/gsalgo").strip()
+
+    def _build_gsalgo_state_config(
+        self,
+        command: RunnerCommand,
+        record: SlotRuntimeRecord,
+        command_payload: dict[str, Any],
+        strategy_params: dict[str, Any],
+        broker_metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        schema = str(
+            self._first_value(
+                command_payload,
+                strategy_params,
+                broker_metadata,
+                keys=("state_schema", "postgres_schema", "gsalgo_schema"),
+            )
+            or self._safe_postgres_schema(command.account_id, command.login, command.server, command.deployment_id)
+        )
+        mode = self._resolve_gsalgo_state_mode(command_payload, strategy_params, broker_metadata)
+        if mode in {"backend", "backend_api", "control_plane", "api"}:
+            # Product default: Windows never gets a PostgreSQL DSN.  The Linux
+            # control plane owns PostgreSQL and exposes a runner-authenticated
+            # bot-state API for candles, order intents, executions, and health.
+            return {
+                "mode": "backend_api",
+                "schema": schema,
+                "backend_url": self._resolve_gsalgo_state_backend_url(command_payload, strategy_params, broker_metadata),
+                "api_prefix": self._resolve_gsalgo_state_api_prefix(command_payload, strategy_params, broker_metadata),
+                "api_key_env": "BACKEND_API_KEY",
+                "api_key_header": self._env.backend_api_header_name,
+                "auth_bearer_enabled": bool(self._env.backend_auth_bearer_enabled),
+                "timeout_sec": float(getattr(self._env, "backend_http_timeout_sec", 10.0) or 10.0),
+                "runner_id": command.runner_id or self._env.node_id,
+                "slot_id": record.slot_id,
+                "account_id": command.account_id,
+                "deployment_id": command.deployment_id,
+                "bot_id": "gsalgo_mt5_bot",
+            }
+        if mode in {"postgres", "postgresql", "direct_postgres"}:
+            if not self._env_bool("RUNNER_GSALGO_ALLOW_DIRECT_POSTGRES_STATE", False):
+                raise RuntimeError("direct_gsalgo_postgres_state_disabled")
+            return {
+                "mode": "postgres",
+                "dsn": self._resolve_gsalgo_postgres_dsn(command_payload, strategy_params, broker_metadata),
+                "schema": schema,
+            }
+        raise RuntimeError(f"unsupported_gsalgo_state_mode:{mode}")
 
     @staticmethod
     def _stable_magic(*parts: Any) -> int:
@@ -587,27 +776,12 @@ class RuntimeLauncher:
         for folder in (logs_dir, runtime_dir, config_dir):
             folder.mkdir(parents=True, exist_ok=True)
 
-        state = dict(config.get("state") or {})
-        state["dsn"] = str(
-            self._first_value(
-                command_payload,
-                strategy_params,
-                broker_metadata,
-                keys=("state_dsn", "postgres_dsn", "gsalgo_postgres_dsn"),
-            )
-            or os.getenv("RUNNER_GSALGO_POSTGRES_DSN")
-            or os.getenv("GSALGO_POSTGRES_DSN")
-            or state.get("dsn")
-            or "postgresql://postgres:postgres@localhost:5432/gsalgo"
-        )
-        state["schema"] = str(
-            self._first_value(
-                command_payload,
-                strategy_params,
-                broker_metadata,
-                keys=("state_schema", "postgres_schema", "gsalgo_schema"),
-            )
-            or self._safe_postgres_schema(command.account_id, command.login, command.server, command.deployment_id)
+        state = self._build_gsalgo_state_config(
+            command,
+            record,
+            command_payload,
+            strategy_params,
+            broker_metadata,
         )
         config["state"] = state
 
@@ -951,13 +1125,6 @@ class RuntimeLauncher:
         symbols = self._resolve_job_symbols(command)
         bot_name = str(bot.bot_name or "").strip()
         is_gsalgo_runtime = self._is_gsalgo_external_runtime(command)
-        credential_ref = write_runtime_password_secret(
-            self._env,
-            profile_id=command.profile_id,
-            password=command.account.password,
-            command_id=command.command_id,
-            trace_id=command.trace_id,
-        )
         if not symbols and is_gsalgo_runtime:
             symbols = self._resolve_gsalgo_default_symbols(command)
         if not symbols and bot_name in {"mt5_runner_canary", "mt5_canary_noop_bot"}:
@@ -979,7 +1146,6 @@ class RuntimeLauncher:
             "account_server": command.server,
             "login": command.login,
             "server": command.server,
-            "credential_ref": credential_ref,
             "password_present": True,
             "account_password_present": True,
             "symbol": symbols[0] if symbols else "",
@@ -1016,6 +1182,21 @@ class RuntimeLauncher:
             payload["external_bot_runtime"] = external_runtime
             payload["external_runtime_owns_mt5"] = True
             payload["config_path"] = external_runtime["config_path"]
+        try:
+            payload["credential_ref"] = write_runtime_password_secret(
+                self._env,
+                profile_id=command.profile_id,
+                password=command.account.password,
+                command_id=command.command_id,
+                trace_id=command.trace_id,
+            )
+        except Exception:
+            # GsAlgo currently receives a temporary external config that still
+            # contains the MT5 password by contract. If secret handoff fails
+            # after that config is written, remove the config before bubbling
+            # the launch failure up to Linux.
+            self._cleanup_external_runtime_secrets(payload)
+            raise
         if attach_existing_terminal:
             payload["attach_existing_terminal"] = True
             payload["already_initialized"] = True

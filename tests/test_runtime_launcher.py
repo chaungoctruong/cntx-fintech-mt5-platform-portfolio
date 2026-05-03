@@ -269,8 +269,9 @@ class RuntimeLauncherTests(unittest.TestCase):
                 "RUNNER_ALWAYS_ON_SLOT_IDS": "slot_01,2,slot-03,9",
             },
         ) as (env, _root):
-            self.assertEqual(env.always_on_slot_ids, ("slot_01", "slot_02", "slot_03"))
+            self.assertEqual(env.always_on_slot_ids, ("slot_01", "slot_02", "slot_03", "slot_09"))
             self.assertTrue(env.slot_is_always_on("slot-02"))
+            self.assertTrue(env.slot_is_always_on("slot_09"))
             self.assertFalse(env.slot_is_always_on("slot_04"))
 
     def test_stop_preserves_always_on_slot_terminal_even_when_global_kill_enabled(self) -> None:
@@ -415,7 +416,13 @@ class RuntimeLauncherTests(unittest.TestCase):
             self.assertEqual(payload["symbols"], ["XAUUSD"])
 
     def test_gsalgo_runtime_config_uses_wider_default_spread_guard(self) -> None:
-        with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "0"}) as (env, root):
+        with runner_test_env(
+            extra_env={
+                "INTERACTIVE_MT5_HANDOFF_ENABLED": "0",
+                "BACKEND_URL": "https://backend.example",
+                "BACKEND_API_KEY": "unit-backend-key",
+            }
+        ) as (env, root):
             source_root = root / "bot-trading" / "GsAlgo"
             (source_root / "deploy").mkdir(parents=True, exist_ok=True)
             (source_root / "bot.py").write_text("print('bot')\n", encoding="utf-8")
@@ -452,7 +459,13 @@ class RuntimeLauncherTests(unittest.TestCase):
             self.assertEqual(runtime_config["risk"]["max_spread_points"], 500.0)
 
     def test_gsalgo_runtime_config_allows_explicit_spread_override(self) -> None:
-        with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "0"}) as (env, root):
+        with runner_test_env(
+            extra_env={
+                "INTERACTIVE_MT5_HANDOFF_ENABLED": "0",
+                "BACKEND_URL": "https://backend.example",
+                "BACKEND_API_KEY": "unit-backend-key",
+            }
+        ) as (env, root):
             source_root = root / "bot-trading" / "GsAlgo"
             (source_root / "deploy").mkdir(parents=True, exist_ok=True)
             (source_root / "bot.py").write_text("print('bot')\n", encoding="utf-8")

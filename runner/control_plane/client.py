@@ -8,6 +8,7 @@ from urllib import error, parse, request
 
 from runner.app.shared.config import RunnerEnv
 from runner.models.slot_contract import slot_contract_id
+from runner.app.shared.runner_paths import canonical_broker_name
 from runner.schemas.commands import (
     AccountCredentials,
     BotPackageSpec,
@@ -375,12 +376,16 @@ def hydrate_start_command(command: RunnerCommand, package_payload: dict[str, Any
     if strict_credentials and not (_valid_mt5_login(package_login) and package_password and package_server):
         raise RuntimeError("missing_runtime_credentials")
 
+    account_broker = canonical_broker_name(
+        broker=_string(account.get("broker") or command.account.broker),
+        server=package_server,
+    )
     merged["account"] = {
         "account_id": _string(account.get("account_id") or package_payload.get("account_id") or command.account_id),
         "login": package_login if strict_credentials else _string(package_login or command.account.login),
         "password": package_password if strict_credentials else _string(package_password or command.account.password),
         "server": package_server if strict_credentials else _string(package_server or command.account.server),
-        "broker": _string(account.get("broker") or command.account.broker),
+        "broker": account_broker,
     }
     merged["deployment_id"] = _string(deployment.get("deployment_id") or package_payload.get("deployment_id") or command.deployment_id)
     merged["runner_id"] = _string(binding.get("runner_id") or deployment.get("runner_id") or command.runner_id)
@@ -394,7 +399,7 @@ def hydrate_start_command(command: RunnerCommand, package_payload: dict[str, Any
     merged["strategy_params"] = dict(deployment.get("config") or command.strategy_params or {})
     merged["broker_metadata"] = {
         **dict(command.broker_metadata or {}),
-        "broker": _string(account.get("broker") or command.account.broker),
+        "broker": account_broker,
         "binding_state": _string(binding.get("binding_state")),
         "bot_id": _string(bot_info.get("bot_id")),
         "source_path": _string(bot_info.get("source_path")),

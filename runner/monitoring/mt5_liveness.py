@@ -199,6 +199,7 @@ class MT5TerminalLivenessWatchdog:
             self._boot_grace_sec,
             float(getattr(env, "mt5_recovery_boot_timeout_sec", self._boot_grace_sec) or self._boot_grace_sec),
         )
+        self._recover_fatal_runtime_state = bool(getattr(env, "mt5_recover_fatal_runtime_state", False))
 
     def inspect_record(self, record: SlotRuntimeRecord) -> MT5LivenessReport:
         account_id = record.binding.account_id if record.binding else ""
@@ -291,7 +292,9 @@ class MT5TerminalLivenessWatchdog:
 
         if runtime_state.startswith("fatal_"):
             reasons.append("runtime_state_fatal")
-            recycle = self._full_recycle("runtime_state_fatal")
+            details["fatal_runtime_auto_recovery_enabled"] = self._recover_fatal_runtime_state
+            if self._recover_fatal_runtime_state:
+                recycle = self._full_recycle("runtime_state_fatal")
 
         boot_in_progress = runtime_state in self._BOOTSTRAP_STATES
         within_boot_grace = active_job_age_sec is not None and active_job_age_sec <= effective_boot_grace_sec

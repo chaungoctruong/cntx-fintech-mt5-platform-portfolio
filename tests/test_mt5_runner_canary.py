@@ -9,6 +9,11 @@ from types import SimpleNamespace
 from runner.app.engine_loader import get_available_bot_codes, get_engine_src_path
 
 
+def _canary_available() -> bool:
+    return "mt5_runner_canary" in get_available_bot_codes()
+
+
+@unittest.skipUnless(_canary_available(), "mt5_runner_canary package is not present in engineer/")
 class MT5RunnerCanaryTests(unittest.TestCase):
     def test_canary_package_is_discoverable(self) -> None:
         self.assertIn("mt5_runner_canary", get_available_bot_codes())

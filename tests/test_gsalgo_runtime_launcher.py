@@ -42,7 +42,7 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
                 {
                     "BOT_TRADING_ROOT": str(root),
                     "RUNNER_GSALGO_SOURCE_ROOT": "runner://test-node/GsAlgo",
-                    "RUNNER_GSALGO_POSTGRES_DSN": "postgresql://runner/gsalgo",
+                    "BACKEND_URL": "https://backend.example",
                     "RUNNER_GSALGO_DEFAULT_WARMUP_BARS": "500",
                 },
                 clear=False,
@@ -84,7 +84,10 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
             self.assertEqual(config["symbol"], "XAUUSD.G")
             self.assertEqual(config["warmup_bars"], 500)
             self.assertEqual(config["trade_qty"], 0.01)
-            self.assertEqual(config["state"]["dsn"], "postgresql://runner/gsalgo")
+            self.assertEqual(config["state"]["mode"], "backend_api")
+            self.assertEqual(config["state"]["backend_url"], "https://backend.example")
+            self.assertEqual(config["state"]["api_prefix"], "/api/v2/runner/bot-state/gsalgo")
+            self.assertNotIn("dsn", config["state"])
             self.assertEqual(config["mt5"]["terminal_path"], record.terminal_path)
             self.assertEqual(config["mt5"]["login"], int(command.login))
             self.assertEqual(config["mt5"]["password"], command.account.password)
@@ -125,6 +128,7 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
                     "BOT_TRADING_ROOT": str(root),
                     "RUNNER_GSALGO_SOURCE_ROOT": "runner://test-node/GsAlgo",
                     "RUNNER_GSALGO_DEFAULT_SYMBOL": "",
+                    "BACKEND_URL": "https://backend.example",
                 },
                 clear=False,
             ):
@@ -187,6 +191,7 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
                     "BOT_TRADING_ROOT": str(root),
                     "RUNNER_GSALGO_SOURCE_ROOT": "runner://test-node/GsAlgo",
                     "RUNNER_GSALGO_DEFAULT_WARMUP_BARS": "",
+                    "BACKEND_URL": "https://backend.example",
                 },
                 clear=False,
             ):
@@ -257,6 +262,7 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
                 {
                     "BOT_TRADING_ROOT": str(root),
                     "RUNNER_GSALGO_SOURCE_ROOT": "runner://test-node/GsAlgo",
+                    "BACKEND_URL": "https://backend.example",
                 },
                 clear=False,
             ):
@@ -329,6 +335,7 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
                 {
                     "BOT_TRADING_ROOT": str(root),
                     "RUNNER_GSALGO_SOURCE_ROOT": "runner://test-node/GsAlgo",
+                    "BACKEND_URL": "https://backend.example",
                 },
                 clear=False,
             ):
@@ -393,6 +400,138 @@ class GsAlgoRuntimeLauncherTests(unittest.TestCase):
             self.assertEqual(config["sl_points"], 6.5)
             self.assertEqual(config["tp_points"], 12.5)
             self.assertFalse(config["dca"]["enabled"])
+
+    def test_gsalgo_runtime_requires_backend_state_url(self) -> None:
+        with runner_test_env(max_slots=2, extra_env={"BOT_TRADING_ROOT": ""}) as (env, root):
+            source_root = root / "GsAlgo"
+            (source_root / "deploy").mkdir(parents=True, exist_ok=True)
+            (source_root / "bot.py").write_text("print('bot')\n", encoding="utf-8")
+            (source_root / "deploy" / "worker.config.template.json").write_text(
+                json.dumps({"state": {"dsn": "postgresql://postgres@localhost:5432/gsalgo"}, "mt5": {}}),
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "BOT_TRADING_ROOT": str(root),
+                    "RUNNER_GSALGO_SOURCE_ROOT": "runner://test-node/GsAlgo",
+                    "BACKEND_URL": "",
+                    "RUNNER_CONTROL_PLANE_URL": "",
+                    "RUNNER_GSALGO_STATE_BACKEND_URL": "",
+                    "RUNNER_GSALGO_POSTGRES_DSN": "",
+                    "GSALGO_POSTGRES_DSN": "",
+                },
+                clear=False,
+            ):
+                env.bot_trading_root = str(root)
+                process_manager = ProcessManager(env, logging.getLogger("gsalgo-test"))
+                launcher = RuntimeLauncher(env, process_manager, logging.getLogger("gsalgo-test"))
+                command = build_command(payload={"symbol": "XAUUSD.G"})
+                command.bot = BotPackageSpec(
+                    bot_name="gsalgo_mt5_bot",
+                    bot_version="v0.1.2",
+                    runtime_language=RuntimeLanguage.PYTHON,
+                    entrypoint="bot.py",
+                    config_path="",
+                    resource_hints={"runtime_adapter": "gsalgo"},
+                )
+                record = SlotRuntimeRecord(
+                    slot_id="slot_01",
+                    runner_id=env.node_id,
+                    runner_profile="normal",
+                    sticky_account_id=command.account_id,
+                    terminal_path=str((root / "slots" / "slot_01" / "terminal64.exe").resolve()),
+                )
+
+                with self.assertRaisesRegex(RuntimeError, "missing_gsalgo_state_backend_url"):
+                    launcher.build_job_payload(command, record)
+
+    def test_gsalgo_runtime_disables_direct_postgres_state_by_default(self) -> None:
+        with runner_test_env(max_slots=2, extra_env={"BOT_TRADING_ROOT": ""}) as (env, root):
+            source_root = root / "GsAlgo"
+            (source_root / "deploy").mkdir(parents=True, exist_ok=True)
+            (source_root / "bot.py").write_text("print('bot')\n", encoding="utf-8")
+            (source_root / "deploy" / "worker.config.template.json").write_text(
+                json.dumps({"mt5": {}}),
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "BOT_TRADING_ROOT": str(root),
+                    "RUNNER_GSALGO_SOURCE_ROOT": "runner://test-node/GsAlgo",
+                    "RUNNER_GSALGO_STATE_MODE": "postgres",
+                    "RUNNER_GSALGO_POSTGRES_DSN": "postgresql://postgres@localhost:5432/gsalgo",
+                    "RUNNER_GSALGO_ALLOW_LOCAL_POSTGRES_DSN": "false",
+                },
+                clear=False,
+            ):
+                env.bot_trading_root = str(root)
+                process_manager = ProcessManager(env, logging.getLogger("gsalgo-test"))
+                launcher = RuntimeLauncher(env, process_manager, logging.getLogger("gsalgo-test"))
+                command = build_command(payload={"symbol": "XAUUSD.G"})
+                command.bot = BotPackageSpec(
+                    bot_name="gsalgo_mt5_bot",
+                    bot_version="v0.1.2",
+                    runtime_language=RuntimeLanguage.PYTHON,
+                    entrypoint="bot.py",
+                    config_path="",
+                    resource_hints={"runtime_adapter": "gsalgo"},
+                )
+                record = SlotRuntimeRecord(
+                    slot_id="slot_01",
+                    runner_id=env.node_id,
+                    runner_profile="normal",
+                    sticky_account_id=command.account_id,
+                    terminal_path=str((root / "slots" / "slot_01" / "terminal64.exe").resolve()),
+                )
+
+                with self.assertRaisesRegex(RuntimeError, "direct_gsalgo_postgres_state_disabled"):
+                    launcher.build_job_payload(command, record)
+
+    def test_gsalgo_runtime_legacy_direct_postgres_still_validates_dsn_when_enabled(self) -> None:
+        with runner_test_env(max_slots=2, extra_env={"BOT_TRADING_ROOT": ""}) as (env, root):
+            source_root = root / "GsAlgo"
+            (source_root / "deploy").mkdir(parents=True, exist_ok=True)
+            (source_root / "bot.py").write_text("print('bot')\n", encoding="utf-8")
+            (source_root / "deploy" / "worker.config.template.json").write_text(
+                json.dumps({"mt5": {}}),
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "BOT_TRADING_ROOT": str(root),
+                    "RUNNER_GSALGO_SOURCE_ROOT": "runner://test-node/GsAlgo",
+                    "RUNNER_GSALGO_STATE_MODE": "postgres",
+                    "RUNNER_GSALGO_ALLOW_DIRECT_POSTGRES_STATE": "true",
+                    "RUNNER_GSALGO_POSTGRES_DSN": "postgresql://postgres@localhost:5432/gsalgo",
+                    "RUNNER_GSALGO_ALLOW_LOCAL_POSTGRES_DSN": "false",
+                },
+                clear=False,
+            ):
+                env.bot_trading_root = str(root)
+                process_manager = ProcessManager(env, logging.getLogger("gsalgo-test"))
+                launcher = RuntimeLauncher(env, process_manager, logging.getLogger("gsalgo-test"))
+                command = build_command(payload={"symbol": "XAUUSD.G"})
+                command.bot = BotPackageSpec(
+                    bot_name="gsalgo_mt5_bot",
+                    bot_version="v0.1.2",
+                    runtime_language=RuntimeLanguage.PYTHON,
+                    entrypoint="bot.py",
+                    config_path="",
+                    resource_hints={"runtime_adapter": "gsalgo"},
+                )
+                record = SlotRuntimeRecord(
+                    slot_id="slot_01",
+                    runner_id=env.node_id,
+                    runner_profile="normal",
+                    sticky_account_id=command.account_id,
+                    terminal_path=str((root / "slots" / "slot_01" / "terminal64.exe").resolve()),
+                )
+
+                with self.assertRaisesRegex(RuntimeError, "unsafe_gsalgo_postgres_dsn_localhost"):
+                    launcher.build_job_payload(command, record)
 
 
 if __name__ == "__main__":

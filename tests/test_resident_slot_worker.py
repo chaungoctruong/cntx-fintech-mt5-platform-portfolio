@@ -221,6 +221,61 @@ class ResidentSlotWorkerTests(unittest.TestCase):
             self.assertEqual(record.state, SlotState.IPC_READY)
             self.assertTrue(record.metadata["resident_worker_owner"])
 
+    def test_resident_worker_refresh_keeps_ready_slot_start_eligible(self) -> None:
+        with runner_test_env() as (env, root):
+            slot_dir = root / "slots" / "slot_01"
+            slot_dir.mkdir(parents=True)
+            terminal = slot_dir / "terminal64.exe"
+            terminal.write_text("terminal", encoding="utf-8")
+            store = SlotStateStore(env.storage_dir / "slot_registry", env.node_id, "normal")
+            seed = SlotRuntimeRecord(
+                slot_id="slot_01",
+                runner_id=env.node_id,
+                runner_profile="normal",
+                state=SlotState.IPC_READY,
+                terminal_path=str(terminal),
+            )
+            seed.mark_ipc_ready(broker="DBGMarkets", server="DBGMarkets-Live", reason="seed_ready")
+            seed.mark_resident_owner(worker_pid=1111, status="resident_ipc_ready")
+            store.save(seed)
+            observed_states: list[SlotState] = []
+
+            def prelauncher(**_kwargs):
+                return True, "prelaunch_skipped"
+
+            def healthcheck(**_kwargs):
+                current = store.load("slot_01")
+                self.assertIsNotNone(current)
+                observed_states.append(current.state)
+                return MT5IPCHealthResult(
+                    status="PASS",
+                    ok=True,
+                    terminal_info_present=True,
+                    account_info_present=True,
+                    account_login=123456,
+                    expected_login=123456,
+                )
+
+            worker = ResidentSlotWorker(
+                env=env,
+                slot_id="slot_01",
+                terminal_path=str(terminal),
+                broker="DBGMarkets",
+                server="DBGMarkets-Live",
+                login="123456",
+                password="super-secret-demo-password",
+                prelauncher=prelauncher,
+                healthcheck=healthcheck,
+            )
+
+            result = worker.run_once()
+
+            self.assertTrue(result.ipc_ready)
+            self.assertEqual(observed_states, [SlotState.IPC_READY])
+            record = store.load("slot_01")
+            self.assertIsNotNone(record)
+            self.assertEqual(record.state, SlotState.IPC_READY)
+
 
 if __name__ == "__main__":
     unittest.main()

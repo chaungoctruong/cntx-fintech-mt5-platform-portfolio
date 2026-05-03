@@ -1032,6 +1032,32 @@ class SlotManagerTests(unittest.TestCase):
         self.assertEqual(refreshed.last_reason, "attach_probe_passed_after_job31")
         self.assertEqual(refreshed.last_error, "")
 
+    def test_metrics_snapshot_refreshes_newer_ipc_ready_registry_state(self) -> None:
+        manager, _publisher, _proc = self._build_manager()
+        record = next(item for item in manager._candidate_slots() if item.slot_id == "slot_01")
+        record.state = SlotState.WARM_IDLE
+        record.last_reason = "stale_warm_idle"
+        record.metadata["ipc_ready"] = False
+        record.updated_at = time.time()
+        record.state_version = 1
+
+        persisted = record.clone()
+        persisted.state = SlotState.IPC_READY
+        persisted.last_reason = "resident_ipc_ready"
+        persisted.metadata["ipc_ready"] = True
+        persisted.metadata["last_ipc_healthcheck_result"] = "PASS"
+        persisted.updated_at = record.updated_at + 30.0
+        persisted.state_version = 2
+        manager._state_store.save(persisted)
+
+        snapshot = manager.metrics_snapshot()
+
+        self.assertEqual(snapshot["slots_ipc_ready"], 1)
+        self.assertEqual(snapshot["slots_start_eligible"], 1)
+        refreshed = next(item for item in manager.list_records() if item.slot_id == "slot_01")
+        self.assertEqual(refreshed.state, SlotState.IPC_READY)
+        self.assertTrue(refreshed.metadata["ipc_ready"])
+
     def test_start_selection_skips_slot_in_verification_cooldown(self) -> None:
         manager, _publisher, _proc = self._build_manager()
         record = next(item for item in manager._candidate_slots() if item.slot_id == "slot_01")

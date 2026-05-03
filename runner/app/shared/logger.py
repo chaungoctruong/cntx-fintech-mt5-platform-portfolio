@@ -154,7 +154,7 @@ def attach_central_error_handler(
         str(cmd_type or "").strip(),
         str(strategy_id or "").strip(),
     )
-    return attach_file_handler(
+    handler = attach_file_handler(
         log,
         logs_dir / "errors" / "central_errors.log",
         level=logging.ERROR,
@@ -174,6 +174,23 @@ def attach_central_error_handler(
         managed=managed,
         handler_key=key,
     )
+    _attach_telegram_error_handler(log, handler_key="telegram_error::%s" % key)
+    return handler
+
+
+def _attach_telegram_error_handler(log: logging.Logger, *, handler_key: str) -> None:
+    for existing in log.handlers:
+        if getattr(existing, "_runner_handler_key", None) == handler_key:
+            return
+    try:
+        from runner.alerts.telegram import TelegramLogHandler
+        from runner.app.shared.config import RunnerEnv
+
+        handler = TelegramLogHandler(RunnerEnv())
+        setattr(handler, "_runner_handler_key", handler_key)
+        log.addHandler(handler)
+    except Exception:
+        return
 
 
 def setup_isolated_logger(

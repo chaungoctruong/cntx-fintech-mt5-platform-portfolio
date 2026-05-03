@@ -122,7 +122,13 @@ class MT5RecoveryCoordinatorTests(unittest.TestCase):
             self.assertIn("sync_state", [step.action for step in plan.steps])
 
     def test_recover_record_restarts_worker_and_adapter(self) -> None:
-        with runner_test_env(extra_env={"INTERACTIVE_MT5_HANDOFF_ENABLED": "0"}) as (env, _root):
+        with runner_test_env(
+            extra_env={
+                "INTERACTIVE_MT5_HANDOFF_ENABLED": "0",
+                "RUNNER_SLOT_WORKER_OWNS_MT5": "0",
+                "RUNNER_SLOT_ADAPTER_SIDECAR_ENABLED": "1",
+            }
+        ) as (env, _root):
             profile_path = env.active_jobs_dir() / "acc-01.json"
             profile_path.write_text(
                 json.dumps(
@@ -257,6 +263,39 @@ class MT5RecoveryCoordinatorTests(unittest.TestCase):
 
             self.assertFalse(result.recovered)
             self.assertEqual(result.reason, "identity_mismatch")
+
+    def test_recover_record_blocks_consumed_runtime_credentials(self) -> None:
+        with runner_test_env() as (env, _root):
+            (env.active_jobs_dir() / "acc-01.json").write_text(
+                json.dumps(
+                    {
+                        "profile_id": "acc-01",
+                        "account_id": "acc-01",
+                        "deployment_id": "dep-01",
+                        "slot_id": "slot_01",
+                        "runtime_state": "fatal_login_error",
+                        "last_failure_reason": "missing_runtime_credentials",
+                        "credential_ref_consumed": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            publisher = InMemoryEventPublisher()
+            process_manager = FakeProcessManager()
+            coordinator = MT5RecoveryCoordinator(
+                env,
+                process_manager=process_manager,
+                runtime_launcher=None,
+                execution_adapter=FakeExecutionAdapter(),
+                publisher=publisher,
+            )
+
+            result = coordinator.recover_record(self._record(), self._liveness())
+
+            self.assertFalse(result.recovered)
+            self.assertEqual(result.reason, "runtime_credentials_consumed")
+            self.assertEqual(process_manager.stopped_profiles, [])
+            self.assertTrue(any(event.status == "recovery_blocked" for event in publisher.events))
 
     def test_clear_execution_bridge_removes_processing_and_tmp_artifacts(self) -> None:
         with runner_test_env() as (env, _root):

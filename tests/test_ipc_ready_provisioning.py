@@ -175,6 +175,22 @@ class IPCReadyProvisioningTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "slot_broker_mismatch"):
             manager.start_bot(build_command(account_id="acc-04", deployment_id="dep-04"))
 
+    def test_start_accepts_broker_field_containing_server_name(self) -> None:
+        ctx, _env, _root, manager, runtime_launcher = _build_manager(max_slots=1)
+        self.addCleanup(ctx.__exit__, None, None, None)
+        record = manager._records["slot_01"]
+        _mark_ipc_ready(record, broker="DBGMarkets", server="DBGMarkets-Live")
+        manager._state_store.save(record)
+        command = build_command(account_id="acc-04a", deployment_id="dep-04a")
+        command.account.server = "DBGMarkets-Live"
+        command.account.broker = "DBGMarkets-Live"
+        command.broker_metadata["broker"] = "DBGMarkets-Live"
+
+        started = manager.start_bot(command)
+
+        self.assertEqual(started.record.slot_id, "slot_01")
+        self.assertEqual(runtime_launcher.started, ["slot_01"])
+
     def test_start_rejects_stale_ipc_ready_healthcheck(self) -> None:
         ctx, _env, _root, manager, _runtime_launcher = _build_manager(max_slots=1, freshness_sec="3600")
         self.addCleanup(ctx.__exit__, None, None, None)
@@ -221,6 +237,28 @@ class IPCReadyProvisioningTests(unittest.TestCase):
 
             self.assertEqual(result.worker_pid, 3102)
             self.assertEqual(process_manager.spawn_calls[0][0:2], ("slot_01", "acc-07"))
+
+    def test_runtime_launcher_accepts_canonical_broker_from_server_value(self) -> None:
+        with runner_test_env(
+            extra_env={
+                "RUNNER_REQUIRE_IPC_READY_FOR_START": "1",
+                "RUNNER_IPC_READY_FRESHNESS_SEC": "0",
+                "INTERACTIVE_MT5_HANDOFF_ENABLED": "0",
+            }
+        ) as (env, _root):
+            process_manager = FakeProcessManager()
+            launcher = RuntimeLauncher(env, process_manager, logging.getLogger("ipc-ready-launcher-test"))
+            command = build_command(account_id="acc-07a", deployment_id="dep-07a")
+            command.account.login = "1007"
+            command.account.server = "DBGMarkets-Live"
+            command.account.broker = "DBGMarkets-Live"
+            command.broker_metadata["broker"] = "DBGMarkets-Live"
+            record = _bound_record(command)
+            _mark_ipc_ready(record, broker="DBGMarkets", server="DBGMarkets-Live")
+
+            result = launcher.launch_start(command, record)
+
+            self.assertEqual(result.worker_pid, 3102)
 
     def test_provisioning_success_sets_ipc_ready_manifest_and_registry(self) -> None:
         with runner_test_env(

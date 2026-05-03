@@ -73,6 +73,28 @@ class RunnerMetricsTests(unittest.TestCase):
             self.assertEqual(payload["ready_slots"], 10)
             self.assertEqual(payload["registry_ready_slots_total"], 15)
 
+    def test_metrics_exposes_slot_manager_ipc_readiness_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = {
+                "slots_registered": 15,
+                "slots_ipc_ready": 1,
+                "slots_start_eligible": 1,
+                "accepting_new_accounts": True,
+                "scale_vps": {
+                    "allow_start_on_this_runner": True,
+                    "reason": "scale_vps_capacity_available",
+                },
+            }
+
+            payload = collect_runner_metrics(root, slot_summary=summary, timestamp=1000.0)
+
+            self.assertEqual(payload["slots_registered"], 15)
+            self.assertEqual(payload["slots_ipc_ready"], 1)
+            self.assertEqual(payload["slots_start_eligible"], 1)
+            self.assertTrue(payload["accepting_new_accounts"])
+            self.assertTrue(payload["scale_vps"]["allow_start_on_this_runner"])
+
     def test_metrics_report_redacts_by_omission_and_writes_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -67,6 +67,56 @@ Login nonzero + Server present + Password empty + AutoConnect=1
 
 That state means MT5 may show a password-empty login layer and Python IPC may block.
 
+## Bot Package And Wrapper Contract
+
+Bot packages and worker wrappers are separate runtime surfaces.
+
+```text
+real bot source:  C:\hatang\bot-trading\<BotName>
+worker wrapper:   C:\hatang\engineer\<bot_code>
+loader contract:  engineer\<bot_code>\src\app\runner_impl.py exposes run(ctx)
+```
+
+The `engineer\<bot_code>` wrapper is not cleanup residue. It is how START_BOT
+resolves the strategy id before launching the real bot package.
+
+For the detailed technician runbook, read:
+
+```text
+C:\hatang\docs\BOT_PACKAGE_RUNTIME_WRAPPER_CONTRACT.md
+C:\hatang\engineer\README.md
+```
+
+Current active example:
+
+```text
+bot package:      C:\hatang\bot-trading\GsAlgo
+worker wrapper:   C:\hatang\engineer\gsalgo_mt5_bot
+strategy_id:      gsalgo_mt5_bot
+```
+
+GsAlgo product state now goes through the Linux backend API. PostgreSQL remains
+the durable system of record on Linux, but Windows runners must not be given a
+direct PostgreSQL DSN or SSH tunnel for product runtime state.
+
+```text
+RUNNER_GSALGO_STATE_MODE=backend_api
+RUNNER_CONTROL_PLANE_URL=<Linux backend URL>
+BACKEND_API_KEY=<runner API key from secure env>
+RUNNER_MT5_RECOVER_FATAL_RUNTIME_STATE=false
+```
+
+Do not rely on `deploy/worker.config.template.json` for production state.
+The runtime launcher injects account/deployment/slot context and backend API
+settings at START time. Direct PostgreSQL mode is legacy/dev only and requires
+an explicit opt-in flag.
+
+Backend state API contract:
+
+```text
+C:\hatang\docs\GSALGO_BACKEND_STATE_API_CONTRACT.md
+```
+
 ## Current DBGMarkets State
 
 Clean/cold DBGMarkets runtime slot auto-provisioning has not passed Python MT5 IPC.
@@ -84,23 +134,26 @@ SAFE_TO_HANDOFF_LINUX = NO
 SAFE_TO_SCALE_PRODUCTION = NO
 ```
 
-## Bridge Track Lock
+## Bridge Track Removed From Active Tree
 
 The current primary runtime path is still the Python worker runtime. The MT5 Bridge
-Adapter track exists as a fallback/strategic path only.
+Adapter EA track was experimental and has been removed from the active tree by
+moving its source, tools, tests, and generated demo templates into cleanup
+quarantine. This keeps future agents from deploying or promoting the bridge path
+by mistake while preserving rollback evidence.
 
 ```text
 PRIMARY_RUNTIME_PATH = PYTHON_WORKER
-BRIDGE_STATUS = LOCKED_FALLBACK
+BRIDGE_STATUS = REMOVED_FROM_ACTIVE_TREE
 BRIDGE_PRODUCTION_READY = NO
 BRIDGE_GO_LIVE_READY = NO
 ```
 
-Bridge artifacts may remain in the repository for future work, but they must not be
-deployed to more slots, attached to live/user terminals, used as go-live evidence,
-or promoted as the primary runtime path without explicit user approval.
+Bridge artifacts must not be recreated, deployed to slots, attached to live/user
+terminals, used as go-live evidence, or promoted as the primary runtime path
+without explicit user approval and a new design review.
 
-Bridge promotion requires:
+Any future bridge revival would require restoring from quarantine and proving:
 
 ```text
 HEARTBEAT = PASS

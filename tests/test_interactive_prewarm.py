@@ -103,16 +103,21 @@ class InteractivePrewarmTests(unittest.TestCase):
         self.assertIsNone(sanitize_calls[0].get("templates_root"))
         self.assertEqual(sanitize_calls[1].get("templates_root"), str(templates_root))
 
-    def test_prepare_and_launch_refuses_empty_warm_credentials(self) -> None:
+    def test_prepare_and_launch_uses_path_only_idle_warm_when_parking_disabled(self) -> None:
         with TemporaryDirectory() as tmpdir:
             slot_dir = Path(tmpdir) / "slot_01"
             slot_dir.mkdir(parents=True, exist_ok=True)
+            (slot_dir / "config").mkdir(parents=True, exist_ok=True)
             (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+            (slot_dir / "config" / "servers.dat").write_text("server-cache", encoding="utf-8")
 
             with (
                 patch.object(interactive_prewarm, "kill_existing_terminal") as kill_mock,
+                patch.object(interactive_prewarm, "sanitize_slot_for_warm_prewarm") as sanitize_mock,
                 patch.object(interactive_prewarm, "prepare_files") as prepare_mock,
                 patch.object(interactive_prewarm, "_launch_terminal") as launch_mock,
+                patch.object(interactive_prewarm, "_find_running_pid", return_value=1234),
+                patch.object(interactive_prewarm.time, "sleep"),
             ):
                 result = interactive_prewarm._prepare_and_launch_slot(
                     slot_dir,
@@ -124,12 +129,14 @@ class InteractivePrewarmTests(unittest.TestCase):
                     max_attempts=1,
                 )
 
-        self.assertEqual(result.error, "warm_credentials_disabled")
-        self.assertEqual(result.parking_state, "blocked_missing_credentials")
-        self.assertEqual(result.attempt_count, 0)
-        kill_mock.assert_not_called()
+        self.assertTrue(result.running)
+        self.assertEqual(result.pid, 1234)
+        self.assertEqual(result.parking_state, "path_only_idle_warm")
+        self.assertEqual(result.attempt_count, 1)
+        kill_mock.assert_called_once()
+        sanitize_mock.assert_not_called()
         prepare_mock.assert_not_called()
-        launch_mock.assert_not_called()
+        launch_mock.assert_called_once_with(slot_dir, use_start_config=False)
 
     def test_launch_terminal_blocks_dirty_credential_state(self) -> None:
         with TemporaryDirectory() as tmpdir:
@@ -147,6 +154,22 @@ class InteractivePrewarmTests(unittest.TestCase):
                     interactive_prewarm._launch_terminal(slot_dir)
 
         popen_mock.assert_not_called()
+
+    def test_launch_terminal_can_skip_start_config_for_manual_warm_slots(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "slot_01"
+            config_dir = slot_dir / "config"
+            config_dir.mkdir(parents=True)
+            (slot_dir / "terminal64.exe").write_text("binary", encoding="utf-8")
+            (config_dir / "common.ini").write_text("[Common]\r\n", encoding="utf-16le")
+
+            with patch.object(interactive_prewarm.subprocess, "Popen") as popen_mock:
+                interactive_prewarm._launch_terminal(slot_dir, use_start_config=False)
+
+        cmd = popen_mock.call_args.args[0]
+        self.assertIn("/portable", cmd)
+        self.assertIn("/nobanner", cmd)
+        self.assertNotIn(r"/config:config\config.ini", cmd)
 
     def test_launch_terminal_blocks_stale_runtime_autologin_credentials(self) -> None:
         with TemporaryDirectory() as tmpdir:
@@ -191,7 +214,8 @@ class InteractivePrewarmTests(unittest.TestCase):
                     max_attempts=1,
                 )
 
-        self.assertEqual(result.error, "warm_credentials_disabled")
+        self.assertEqual(result.error, "preserved_slot_credentials_disabled")
+        self.assertEqual(result.parking_state, "blocked_preserved_slot_credentials")
         kill_mock.assert_not_called()
         prepare_mock.assert_not_called()
         launch_mock.assert_not_called()

@@ -682,7 +682,12 @@ def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], 
             terminal_log_mtime_before=log_stat_before.get("mtime"),
             terminal_log_timeout_sec=log_timeout_sec,
         )
-        credential_state = detect_dirty_mt5_credential_state(config_path)
+        # Verification lanes intentionally write a short-lived credential
+        # config for the exact account being checked. The runtime-slot dirty
+        # autologin guard must stay enforced for START_BOT, but applying that
+        # guard here would make the verification worker reject its own hydrated
+        # backend credential before MT5 can read it.
+        credential_state = detect_dirty_mt5_credential_state(config_path, runtime_slot=False)
         if credential_state.is_dirty:
             result.update(
                 reason="mt5_dirty_credential_state",
