@@ -158,55 +158,132 @@ def _interactive_ready_slots() -> list[str]:
 
 
 def _maybe_kill_slot_terminal(terminal_path: str, reason: str) -> None:
-    """Best-effort MT5 kill for slot after worker tree stop (orchestrator)."""
+    """Product policy: never kill slot MT5 from orchestrator cleanup paths."""
     tp = (terminal_path or "").strip()
     if not tp:
         return
-    p = Path(tp)
-    if p.name.lower() != "terminal64.exe":
-        return
-    slot_dir = str(p.parent.resolve())
-    slot_id = p.parent.name
-    slot_is_always_on = getattr(_env, "slot_is_always_on", None)
-    if callable(slot_is_always_on):
-        try:
-            if slot_is_always_on(slot_id):
-                log.info(
-                    "[TERMINAL_KILL_CLEANUP] preserve always-on slot terminal reason=%s slot_id=%s slot_dir=%s",
-                    reason,
-                    slot_id,
-                    slot_dir,
-                )
-                return
-        except Exception:
-            pass
     try:
-        slot_root = p.parent.resolve()
-        instances_root = Path(str(getattr(_env, "mt5_instances_dir", "") or "")).resolve()
-        slot_root_text = str(slot_root).casefold()
-        instances_text = str(instances_root).casefold()
-        if not (slot_root_text == instances_text or slot_root_text.startswith(instances_text.rstrip("\\/") + "\\")):
-            log.warning(
-                "[TERMINAL_KILL_CLEANUP] skip terminal outside MT5_INSTANCES_DIR reason=%s terminal_path=%s",
-                reason,
-                terminal_path,
-            )
-            return
+        p = Path(tp)
+        slot_dir = str(p.parent.resolve()) if p.name.lower() == "terminal64.exe" else ""
     except Exception:
-        return
+        slot_dir = ""
+    log.info(
+        "[TERMINAL_PRESERVE_CLEANUP] orchestrator terminal kill skipped reason=%s terminal_path=%s slot_dir=%s",
+        reason,
+        terminal_path,
+        slot_dir,
+    )
+
+
+def _csv_slot_set(value: Any) -> set[str]:
+    if value is None:
+        return set()
+    if isinstance(value, (list, tuple, set)):
+        raw_items = value
+    else:
+        raw_items = str(value or "").replace(";", ",").split(",")
+    return {_normalize_slot_id(str(item).strip()) for item in raw_items if _normalize_slot_id(str(item).strip())}
+
+
+def _disabled_user_slots() -> set[str]:
+    disabled: set[str] = set()
+    for attr in ("disabled_slot_ids", "manual_disabled_slot_ids", "excluded_slot_ids"):
+        disabled.update(_csv_slot_set(getattr(_env, attr, "")))
+    for env_name in (
+        "RUNNER_DISABLED_SLOT_IDS",
+        "DISABLED_SLOT_IDS",
+        "SESSION_DISABLED_SLOT_IDS",
+        "EXCLUDED_SLOT_IDS",
+    ):
+        disabled.update(_csv_slot_set(os.getenv(env_name, "")))
+    # Current go-live policy: slot_03 is manually disabled and must not receive users.
+    if os.getenv("RUNNER_ALLOW_SLOT_03", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+        disabled.add("slot_03")
+    return disabled
+
+
+def _capacity_slot_set() -> set[str]:
+    configured = _csv_slot_set(getattr(_env, "session_shard_slot_ids", ""))
+    if configured:
+        return configured - _disabled_user_slots()
     try:
-        from worker.mt5_surgeon import kill_existing_terminal
+        max_slots = int(getattr(_env, "max_slots", 0) or 0)
     except Exception:
-        try:
-            from runner.app.worker.mt5_surgeon import kill_existing_terminal
-        except Exception:
-            log.debug("[TERMINAL_KILL_CLEANUP] kill_existing_terminal import failed reason=%s", reason)
-            return
+        max_slots = 0
+    return {f"slot_{idx:02d}" for idx in range(1, max_slots + 1)} - _disabled_user_slots()
+
+
+def _slot_worker_clean_for_new_user(slot_id: str, *, exclude_profile_id: str = "") -> tuple[bool, str]:
+    target = _normalize_slot_id(slot_id)
+    exclude = str(exclude_profile_id or "").strip()
     try:
-        kill_existing_terminal(slot_dir)
-        log.info("[TERMINAL_KILL_CLEANUP] orchestrator kill_existing_terminal reason=%s slot_dir=%s", reason, slot_dir)
-    except Exception as e:
-        log.debug("[TERMINAL_KILL_CLEANUP] kill_existing_terminal err reason=%s err=%s", reason, e)
+        active_files = list(_env.active_jobs_dir().resolve().glob("*.json"))
+    except Exception:
+        active_files = []
+    for active_path in active_files:
+        profile_id = active_path.stem
+        if exclude and profile_id == exclude:
+            continue
+        try:
+            active_job = _read_json_file(active_path)
+        except Exception:
+            continue
+        if _normalize_slot_id(active_job.get("slot_id")) != target:
+            continue
+        try:
+            pid_int = int(active_job.get("pid") or 0)
+        except Exception:
+            pid_int = 0
+        if pid_int > 0 and mgr.is_process_running(pid_int):
+            return False, f"slot_has_live_worker:{profile_id}:{pid_int}"
+        if _active_job_in_spawn_grace(active_job, active_path):
+            return False, f"slot_has_spawn_pending:{profile_id}"
+    return True, ""
+
+
+def _slot_terminal_process_count(slot_id: str) -> int:
+    try:
+        import psutil
+    except Exception:
+        return 0
+    try:
+        target = str(Path(_terminal_path(slot_id)).resolve()).casefold()
+    except Exception:
+        target = str(_terminal_path(slot_id) or "").strip().casefold()
+    if not target:
+        return 0
+    count = 0
+    for proc in psutil.process_iter(attrs=["name", "exe"]):
+        try:
+            if str(proc.info.get("name") or "").casefold() != "terminal64.exe":
+                continue
+            exe = str(proc.info.get("exe") or "").strip()
+            if exe and exe.casefold() == target:
+                count += 1
+        except Exception:
+            continue
+    return count
+
+
+def _slot_accepts_user_job(slot_id: str, *, exclude_profile_id: str = "") -> tuple[bool, str]:
+    norm = _normalize_slot_id(slot_id)
+    if not norm:
+        return False, "slot_id_missing"
+    allowed = _capacity_slot_set()
+    if norm not in allowed:
+        return False, "slot_not_in_user_capacity"
+    if mgr.is_slot_unhealthy(norm):
+        return False, "slot_unhealthy"
+    clean, reason = _slot_worker_clean_for_new_user(norm, exclude_profile_id=exclude_profile_id)
+    if not clean:
+        return False, reason
+    if os.getenv("RUNNER_REQUIRE_READY_SLOT_TERMINAL", "1").strip().lower() in {"1", "true", "yes", "on"}:
+        terminal_count = _slot_terminal_process_count(norm)
+        if terminal_count <= 0:
+            return False, "slot_terminal_not_ready"
+        if terminal_count > 1:
+            return False, f"slot_terminal_duplicate_processes:{terminal_count}"
+    return True, ""
 
 
 def _push_event(evt: dict) -> None:
@@ -975,11 +1052,18 @@ def _eligible_free_slots(*, exclude_profile_id: str = "") -> list[str]:
     reserved = _reserved_pending_slots(exclude_profile_id=exclude_profile_id)
     now = time.monotonic()
     with _cooldown_lock:
-        return [s for s in free if s not in reserved and now > _warm_fail_cooldown.get(s, 0)]
+        return [
+            s
+            for s in free
+            if s not in reserved
+            and now > _warm_fail_cooldown.get(s, 0)
+            and _slot_accepts_user_job(s, exclude_profile_id=exclude_profile_id)[0]
+        ]
 
 
 def _eligible_warm_slots() -> list[str]:
     warm = list(dict.fromkeys(mgr.warm_slots_available() + _interactive_ready_slots()))
+    warm = [s for s in warm if _slot_accepts_user_job(s)[0]]
     now = time.monotonic()
     with _cooldown_lock:
         return [s for s in warm if now > _warm_fail_cooldown.get(s, 0)]
@@ -1210,7 +1294,7 @@ def _process_profile_purge_job(job_file: Path, profile_id: str) -> None:
         tp_purge = str(active_job.get("terminal_path") or "").strip()
     if getattr(_env, "kill_terminal_on_profile_purge", True):
         _maybe_kill_slot_terminal(tp_purge, reason="profile_purge")
-        log.info("[PROFILE_PURGE] terminal cleanup attempted profile_id=%s", profile_id)
+        log.info("[PROFILE_PURGE] terminal preserved by product policy profile_id=%s", profile_id)
 
     slot_id = _normalize_slot_id(meta.get("slot_id"))
     if not slot_id and active_job:
@@ -1429,6 +1513,15 @@ def _interactive_mt5_slot_ready(slot_id: str) -> bool:
 
 def _assign_to_attached_terminal_slot(job: dict[str, Any], profile_id: str, slot_id: str, job_file: Path) -> bool:
     slot_id = _normalize_slot_id(slot_id)
+    admit_ok, admit_reason = _slot_accepts_user_job(slot_id, exclude_profile_id=profile_id)
+    if not admit_ok:
+        log.warning(
+            "[ADMISSION_GUARD] attached slot rejected profile_id=%s slot_id=%s reason=%s",
+            profile_id,
+            slot_id,
+            admit_reason,
+        )
+        return False
     active_path = _env.active_jobs_dir().resolve() / f"{profile_id}.json"
 
     now_ts = time.time()
@@ -1495,6 +1588,15 @@ def _assign_to_attached_terminal_slot(job: dict[str, Any], profile_id: str, slot
 
 def _assign_to_warm_slot(job: dict[str, Any], profile_id: str, slot_id: str, job_file: Path) -> bool:
     slot_id = _normalize_slot_id(slot_id)
+    admit_ok, admit_reason = _slot_accepts_user_job(slot_id, exclude_profile_id=profile_id)
+    if not admit_ok:
+        log.warning(
+            "[ADMISSION_GUARD] warm slot rejected profile_id=%s slot_id=%s reason=%s",
+            profile_id,
+            slot_id,
+            admit_reason,
+        )
+        return False
     active_path = _env.active_jobs_dir().resolve() / f"{profile_id}.json"
     inbox_path = _env.warm_inbox_dir().resolve() / f"{slot_id}.json"
 
@@ -1546,6 +1648,15 @@ def _assign_to_warm_slot(job: dict[str, Any], profile_id: str, slot_id: str, job
 
 def _assign_to_cold_slot(job: dict[str, Any], profile_id: str, slot_id: str, job_file: Path) -> bool:
     slot_id = _normalize_slot_id(slot_id)
+    admit_ok, admit_reason = _slot_accepts_user_job(slot_id, exclude_profile_id=profile_id)
+    if not admit_ok:
+        log.warning(
+            "[ADMISSION_GUARD] cold slot rejected profile_id=%s slot_id=%s reason=%s",
+            profile_id,
+            slot_id,
+            admit_reason,
+        )
+        return False
     active_path = _env.active_jobs_dir().resolve() / f"{profile_id}.json"
 
     now_ts = time.time()
@@ -1696,6 +1807,34 @@ def _process_start_job(job_file: Path, profile_id: str) -> None:
     if not isinstance(force_cold, bool):
         force_cold = str(os.getenv("FORCE_COLD_START", "true" if warm_size == 0 else "false")).strip().lower() in {"1", "true", "yes", "on"}
     reserved_slot = _normalize_slot_id(job.get("slot_id"))
+    if reserved_slot:
+        reserved_ok, reserved_reason = _slot_accepts_user_job(reserved_slot, exclude_profile_id=profile_id)
+        if not reserved_ok:
+            log.error(
+                "[ADMISSION_GUARD] reserved slot rejected profile_id=%s cmd_type=%s slot_id=%s reason=%s",
+                profile_id,
+                cmd_type,
+                reserved_slot,
+                reserved_reason,
+            )
+            _push_event(
+                {
+                    **job,
+                    "event": "error",
+                    "event_type": "error",
+                    "cmd_type": cmd_type,
+                    "requested_cmd_type": job.get("requested_cmd_type") or job.get("_incoming_cmd_type") or cmd_type,
+                    "profile_id": profile_id,
+                    "slot_id": reserved_slot,
+                    "reason": reserved_reason,
+                    "error": reserved_reason,
+                }
+            )
+            try:
+                job_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return
 
     _warm_idle_blocked = getattr(_env, "disable_warm_standby", False) or getattr(_env, "idle_template_mode", False)
     if not force_cold and not _warm_idle_blocked:
@@ -1730,7 +1869,12 @@ def _process_start_job(job_file: Path, profile_id: str) -> None:
 
     sticky_slot = _normalize_slot_id(mgr.get_slot_for_account(profile_id))
     free_slots = _eligible_free_slots(exclude_profile_id=profile_id)
-    if reserved_slot and mgr.is_slot_free(reserved_slot) and reserved_slot not in free_slots:
+    if (
+        reserved_slot
+        and mgr.is_slot_free(reserved_slot)
+        and reserved_slot not in free_slots
+        and _slot_accepts_user_job(reserved_slot, exclude_profile_id=profile_id)[0]
+    ):
         free_slots.insert(0, reserved_slot)
     if not force_cold:
         log.info("[START_JOB] profile_id=%s cmd_type=%s no warm / using cold", profile_id, cmd_type)

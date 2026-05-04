@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ._deps import kill_existing_terminal, mt5, prepare_files
+from ._deps import mt5, prepare_files
 from .env_helpers import _runner_env_storage
 from .events import _push_event
 from .lifecycle import _clear_warm_registry_file, _write_warm_registry_file
@@ -18,24 +18,34 @@ try:
 except Exception:
     from runner.app.worker.mt5_surgeon import sanitize_slot_for_warm_prewarm
 
+try:
+    import psutil
+except Exception:  # pragma: no cover - production dependency, optional in tests
+    psutil = None
+
 def _warm_inbox_wants_cold_start(job: dict[str, Any], *, first_inbox_job: bool) -> bool:
-    """Return whether a legacy warm-inbox job may use destructive cold start."""
-    cmd = str(job.get("cmd_type") or "").strip().lower()
-    if cmd == "start_bot":
-        # Product START_BOT must attach a new bot worker to the existing slot MT5.
-        # Never honor cold_start/WARM_FORCE_COLD_FIRST_USER_ATTACH here because that kills/reopens terminal64.exe.
+    """Product warm inbox never cold-starts user work because that kills MT5."""
+    return False
+
+
+def _slot_terminal_running(terminal_path: str) -> bool:
+    if psutil is None:
         return False
-    if str(job.get("cold_start") or "").strip().lower() in ("1", "true", "yes", "on"):
-        return True
-    if cmd == "prepare_account":
-        return os.getenv("WARM_PREPARE_ACCOUNT_COLD_START", "1").strip().lower() in ("1", "true", "yes", "on")
-    if first_inbox_job and os.getenv("WARM_FORCE_COLD_FIRST_USER_ATTACH", "1").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    ):
-        return True
+    try:
+        target = str(Path(terminal_path).resolve()).casefold()
+    except Exception:
+        target = str(terminal_path or "").strip().casefold()
+    if not target:
+        return False
+    for proc in psutil.process_iter(attrs=["name", "exe"]):
+        try:
+            if str(proc.info.get("name") or "").casefold() != "terminal64.exe":
+                continue
+            exe = str(proc.info.get("exe") or "").strip()
+            if exe and exe.casefold() == target:
+                return True
+        except Exception:
+            continue
     return False
 
 
@@ -142,8 +152,11 @@ def _post_job_warm_transition(
             }
         )
 
-    log.info("[WARM_POOL] rebuild warm terminal slot=%s reason=idle_template_cleanup", slot_id)
-    return _rebuild_idle_warm_terminal(slot_id, slot_key, slot_dir, env, log)
+    log.info(
+        "[WARM_POOL] customer terminal preserved as warm slot=%s reason=post_job_zero_seed_policy",
+        slot_id,
+    )
+    return True
 
 
 def run_slot_inbox_loop(
@@ -153,7 +166,7 @@ def run_slot_inbox_loop(
     env,
     log,
 ) -> None:
-    """Poll warm_inbox. After each user job, return the slot to a stable warm state."""
+    """Poll warm_inbox. After each user job, preserve the customer terminal as warm state."""
     from . import run_main
 
     inbox_dir = env.warm_inbox_dir().resolve()
@@ -170,20 +183,8 @@ def run_slot_inbox_loop(
                 except Exception as ex:
                     log.warning("[WARM_POOL] inbox unlink failed path=%s err=%s", inbox_path, ex)
                 if _warm_inbox_wants_cold_start(job, first_inbox_job=first_inbox_job):
-                    log.info(
-                        "[WARM_POOL] cold_start slot=%s profile_id=%s cmd=%s",
-                        slot_id,
-                        job.get("profile_id"),
-                        str(job.get("cmd_type") or ""),
-                    )
-                    try:
-                        kill_existing_terminal(slot_dir)
-                    except Exception as ex:
-                        log.warning("[WARM_POOL] cold_start kill_existing_terminal failed slot=%s err=%s", slot_id, ex)
-                    time.sleep(1.0)
-                    ret = run_main.run_bot(job, log, already_initialized=False)
-                else:
-                    ret = run_main.run_bot(job, log, already_initialized=True)
+                    log.warning("[WARM_POOL] cold_start ignored under product zero-kill policy slot=%s", slot_id)
+                ret = run_main.run_bot(job, log, already_initialized=True)
                 log.info("[WARM_POOL] slot job finished slot_id=%s ret=%s", slot_id, ret)
                 first_inbox_job = False
                 if _post_job_warm_transition(slot_id, slot_key, slot_dir, env, log):
@@ -232,7 +233,10 @@ def run_warm_loop(slot_id: str, env, log) -> None:
         )
         return
 
-    if not _rebuild_idle_warm_terminal(slot_id, slot_key, slot_dir, env, log):
+    terminal_path = str((Path(slot_dir).resolve() / "terminal64.exe"))
+    if _slot_terminal_running(terminal_path):
+        log.info("[WARM_POOL] existing customer terminal preserved slot=%s terminal=%s", slot_id, terminal_path)
+    elif not _rebuild_idle_warm_terminal(slot_id, slot_key, slot_dir, env, log):
         return
 
     _push_event({"event": "warm_ready", "slot_id": slot_id})

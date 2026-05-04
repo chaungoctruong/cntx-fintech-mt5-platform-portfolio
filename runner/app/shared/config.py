@@ -542,11 +542,10 @@ class RunnerEnv:
 
         self.idle_template_mode = True
         self.disable_warm_standby = _env_bool("DISABLE_WARM_STANDBY", False)
-        # Product STOP_BOT is non-destructive: kill/detach only the bot worker/cmd process, never terminal64.exe.
-        # Keep explicit terminal kills in disconnect/recovery/admin recycle paths instead of honoring KILL_TERMINAL_ON_STOP.
+        # Product cleanup is non-destructive: stop only worker/cmd processes, never terminal64.exe.
         self.kill_terminal_on_stop = False
         self.kill_terminal_on_detach = _env_bool("KILL_TERMINAL_ON_DETACH", False)
-        self.kill_terminal_on_profile_purge = _env_bool("KILL_TERMINAL_ON_PROFILE_PURGE", True)
+        self.kill_terminal_on_profile_purge = False
         self.no_parking_mode = _env_bool("NO_PARKING_MODE", False)
         self.parking_enabled = _env_bool("PARKING_ENABLED", True)
         self.parking_on_soft_detach = _env_bool("PARKING_ON_SOFT_DETACH", True)

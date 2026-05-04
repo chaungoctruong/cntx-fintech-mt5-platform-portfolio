@@ -219,7 +219,7 @@ def _perform_soft_detach_cleanup(
         except ImportError:
             from runner.app.worker.mt5_idle_cleanup import idle_session_end_cleanup
         log.info(
-            "[TERMINAL_KILL_CLEANUP] [DETACH] cmd_id=%s cmd_type=%s profile_id=%s slot_id=%s terminal=%s kill_path=1",
+            "[TERMINAL_PRESERVE_CLEANUP] [DETACH] cmd_id=%s cmd_type=%s profile_id=%s slot_id=%s terminal=%s requested_kill_path=1",
             command_meta.get("cmd_id"),
             requested_cmd_type,
             profile_id,
@@ -266,8 +266,8 @@ def _perform_soft_detach_cleanup(
             slot_id,
             ok=True,
             reason="",
-            terminal_killed=use_kill,
-            slot_release_mode="free" if use_kill else "warm",
+            terminal_killed=False,
+            slot_release_mode="warm",
             command_meta=command_meta,
         )
     finally:

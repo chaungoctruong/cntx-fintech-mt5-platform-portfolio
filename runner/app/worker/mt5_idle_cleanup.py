@@ -1,12 +1,11 @@
-"""Idle-template cleanup helpers for MT5 slot lifecycle.
+"""Customer-preserving cleanup helpers for MT5 slot lifecycle.
 
-Idle slots are returned to a clean template state. This module never logs in a
-standby account and never reads standby account credentials.
+Warm slots keep the last real customer terminal session. Normal START/STOP
+cleanup never restores a seed, parking, or template account.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 try:
@@ -16,7 +15,10 @@ except ImportError:  # pragma: no cover - optional MT5 package in CI
 
 
 def _idle_template_runtime(cfg: Any) -> bool:
-    return True
+    # Product policy: a warm slot is the last real customer terminal session.
+    # Do not restore a seed/parking account after START/STOP; the next customer
+    # START_BOT must hot-swap this same MT5 terminal with the next credentials.
+    return False
 
 
 def stop_strategy_only(log, profile_id: str) -> None:
@@ -24,13 +26,9 @@ def stop_strategy_only(log, profile_id: str) -> None:
 
 
 def disable_algo_trading_if_enabled(terminal_path: str, log, cfg: Any) -> None:
-    try:
-        from worker.mt5_surgeon import set_experts_disabled_for_detach
-    except ImportError:
-        from runner.app.worker.mt5_surgeon import set_experts_disabled_for_detach
-
-    set_experts_disabled_for_detach(terminal_path, runtime_log=log)
-    log.info("[IDLE_TEMPLATE_MODE] experts/algo disabled path=%s", terminal_path)
+    # Product policy: STOP_BOT/cleanup owns the worker process only. It must not
+    # toggle terminal-wide AutoTrading because the next user reuses this MT5 slot.
+    log.info("[IDLE_TEMPLATE_MODE] experts/algo preserved enabled path=%s", terminal_path)
 
 
 def preserve_user_terminal_after_bot_stop(
@@ -45,7 +43,7 @@ def preserve_user_terminal_after_bot_stop(
 ) -> bool:
     """Stop only worker-side trading hooks and keep the user's MT5 terminal alive."""
     log.info(
-        "[MT5_KEEPALIVE] preserve terminal profile_id=%s slot_id=%s terminal=%s reason=%s",
+        "[MT5_KEEPALIVE] preserve customer terminal profile_id=%s slot_id=%s terminal=%s reason=%s",
         profile_id,
         slot_id,
         terminal_path,
@@ -66,7 +64,7 @@ def preserve_user_terminal_after_bot_stop(
             log.debug("[MT5_KEEPALIVE] mt5.shutdown err=%s", exc)
 
     log.info(
-        "[MT5_KEEPALIVE] terminal preserved profile_id=%s slot_id=%s slot_dir=%s",
+        "[MT5_KEEPALIVE] customer terminal preserved profile_id=%s slot_id=%s slot_dir=%s",
         profile_id,
         slot_id,
         slot_dir,
@@ -84,58 +82,16 @@ def idle_session_end_cleanup(
     *,
     reason: str = "idle_template_cleanup",
 ) -> bool:
-    """Shutdown MT5 API, kill the slot terminal, and sanitize back to clean warm config."""
-    log.info(
-        "[IDLE_TEMPLATE_MODE] cleanup start profile_id=%s slot_id=%s terminal=%s reason=%s",
+    """Preserve the current customer MT5 session as the next warm slot state."""
+    return preserve_user_terminal_after_bot_stop(
+        log,
+        cfg,
+        terminal_path,
+        slot_dir,
         profile_id,
         slot_id,
-        terminal_path,
-        reason,
+        reason=locals().get("reason", "idle_template_keep_customer_terminal"),
     )
-    stop_strategy_only(log, profile_id)
-    try:
-        disable_algo_trading_if_enabled(terminal_path, log, cfg)
-    except Exception as exc:
-        log.debug("[IDLE_TEMPLATE_MODE] disable_algo err=%s", exc)
-
-    if mt5:
-        try:
-            mt5.shutdown()
-            log.info("[IDLE_TEMPLATE_MODE] mt5.shutdown ok slot_id=%s", slot_id)
-        except Exception as exc:
-            log.debug("[IDLE_TEMPLATE_MODE] mt5.shutdown err=%s", exc)
-
-    try:
-        from worker.mt5_surgeon import kill_existing_terminal
-    except ImportError:
-        from runner.app.worker.mt5_surgeon import kill_existing_terminal
-
-    try:
-        kill_existing_terminal(slot_dir)
-        log.info("[IDLE_TEMPLATE_MODE] kill_existing_terminal done slot_dir=%s", slot_dir)
-    except Exception as exc:
-        log.warning("[IDLE_TEMPLATE_MODE] kill_existing_terminal err=%s", exc)
-
-    try:
-        from worker.mt5_surgeon import sanitize_slot_for_warm_prewarm
-    except ImportError:
-        from runner.app.worker.mt5_surgeon import sanitize_slot_for_warm_prewarm
-
-    try:
-        effective_terminal_path = str(terminal_path or "").strip()
-        if not effective_terminal_path:
-            effective_terminal_path = str((Path(slot_dir).resolve() / "terminal64.exe"))
-        sanitize_slot_for_warm_prewarm(
-            effective_terminal_path,
-            server=str(getattr(cfg, "mt5_warm_server", "") or "").strip(),
-            templates_root=getattr(cfg, "templates_root", None),
-        )
-        log.info("[IDLE_TEMPLATE_MODE] warm profile sanitized slot_dir=%s", slot_dir)
-    except Exception as exc:
-        log.warning("[IDLE_TEMPLATE_MODE] warm sanitize err=%s", exc)
-
-    log.info("[IDLE_TEMPLATE_MODE] cleanup complete profile_id=%s slot_id=%s", profile_id, slot_id)
-    return True
 
 
 def switch_to_idle_template_account(log, cfg: Any) -> bool:
@@ -144,7 +100,7 @@ def switch_to_idle_template_account(log, cfg: Any) -> bool:
 
 
 def prepare_idle_template_for_warm_boot(log, cfg: Any) -> bool:
-    log.info("[IDLE_TEMPLATE_MODE] warm boot uses clean template")
+    log.info("[IDLE_TEMPLATE_MODE] warm boot template account disabled")
     return False
 
 
@@ -165,25 +121,7 @@ def sanitize_after_idle_cleanup(
     profile_id: str,
     slot_id: str,
 ) -> None:
-    try:
-        from worker.mt5_surgeon import prepare_files
-    except ImportError:
-        from runner.app.worker.mt5_surgeon import prepare_files
-
-    prepare_files(
-        slot_dir=slot_dir,
-        login=None,
-        password=None,
-        server=str(getattr(cfg, "mt5_warm_server", "") or ""),
-        templates_root=None,
-        kill_first=False,
-        warm_mode=True,
-        runtime_log=log,
-        profile_id=profile_id,
-        slot_id=slot_id,
-        warm_idle_template_mode=False,
-    )
-    log.info("[IDLE_TEMPLATE_MODE] wrote clean warm profile slot=%s", slot_id)
+    log.info("[IDLE_TEMPLATE_MODE] sanitize_after_idle_cleanup skipped; customer terminal preserved slot=%s", slot_id)
 
 
 def transition_terminal_to_idle_standby(
