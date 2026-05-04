@@ -9,6 +9,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from runner.alerts.vietnamese_messages import contains_alert_text
+except Exception:
+    def contains_alert_text(*parts: Any) -> bool:
+        return False
+
 
 # This file intentionally contains no trading strategy logic.
 # Python worker/runtime remains the owner of lifecycle and risk handoff; the
@@ -132,8 +138,12 @@ def _pipe_output(process: subprocess.Popen[str], log: Any, stop: threading.Event
                     break
                 time.sleep(0.1)
                 continue
+            text = line.rstrip()
             try:
-                log.info("[GSALGO] %s", line.rstrip())
+                if contains_alert_text(text):
+                    log.warning("[GSALGO] %s", text)
+                else:
+                    log.info("[GSALGO] %s", text)
             except Exception:
                 pass
 

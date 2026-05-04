@@ -10,6 +10,14 @@ from typing import Any, Callable
 from urllib import parse, request
 
 from runner.schemas.events import EventType, RunnerEvent
+from runner.alerts.vietnamese_messages import (
+    ALERT_TEXT_TOKENS,
+    contains_alert_text,
+    render_backend_delivery_failure_alert,
+    render_event_alert,
+    render_log_record_alert,
+    should_alert_log_record,
+)
 
 DEFAULT_ERROR_CHAT_ID = "-1003742123017"
 
@@ -22,24 +30,7 @@ ERROR_EVENT_TYPES = frozenset(
     }
 )
 
-RISK_TEXT_TOKENS = (
-    "error",
-    "failed",
-    "failure",
-    "fatal",
-    "broken",
-    "degraded",
-    "rejected",
-    "timeout",
-    "exception",
-    "unavailable",
-    "exhausted",
-    "restart_budget",
-    "ipc",
-    "-10003",
-    "-10005",
-    "-10001",
-)
+RISK_TEXT_TOKENS = ALERT_TEXT_TOKENS
 
 SECRET_FIELD_NAMES = frozenset(
     {
@@ -130,61 +121,28 @@ class TelegramErrorNotifier:
         if event.event_type in ERROR_EVENT_TYPES:
             return True
         if event.event_type == EventType.RUNTIME_LOG:
-            text = " ".join(
-                str(part or "")
-                for part in (
-                    event.status,
-                    event.reason,
-                    event.error,
-                    event.message,
-                    _compact_payload(dict(event.payload or {}), limit=500),
-                )
-            ).lower()
-            return any(token in text for token in RISK_TEXT_TOKENS)
+            return contains_alert_text(
+                event.status,
+                event.reason,
+                event.error,
+                event.message,
+                _compact_payload(dict(event.payload or {}), limit=500),
+            )
         if event.event_type == EventType.SLOT_STATE_CHANGED:
-            state_text = f"{event.state} {event.status} {event.reason} {event.error}".lower()
-            return any(token in state_text for token in ("broken", "degraded", "failed", "error"))
+            return contains_alert_text(event.state, event.status, event.reason, event.error)
         return False
 
     def notify_event(self, event: RunnerEvent, *, source: str = "runner_event") -> bool:
         if not self.should_alert_event(event):
             return False
-        fields: list[tuple[str, Any]] = [
-            ("source", source),
-            ("event_type", event.event_type.value),
-            ("runner_id", event.runner_id or self._runner_id),
-            ("slot_id", event.slot_id),
-            ("account_id", event.account_id),
-            ("deployment_id", event.deployment_id),
-            ("command_id", event.command_id),
-            ("status", event.status),
-            ("reason", event.reason),
-            ("error", event.error),
-            ("message", event.message),
-        ]
-        payload = _compact_payload(dict(event.payload or {}))
-        if payload:
-            fields.append(("payload", payload))
-        return self._send(
-            title="Windows runner alert",
-            fields=fields,
+        return self._send_text(
+            text=render_event_alert(event, source=source, runner_id=self._runner_id),
             fingerprint=self._event_fingerprint(event, source=source),
         )
 
     def notify_backend_delivery_failure(self, event: RunnerEvent, error: Any) -> bool:
-        fields = [
-            ("source", "backend_event_delivery"),
-            ("event_type", event.event_type.value),
-            ("event_id", event.event_id),
-            ("runner_id", event.runner_id or self._runner_id),
-            ("slot_id", event.slot_id),
-            ("account_id", event.account_id),
-            ("deployment_id", event.deployment_id),
-            ("error", error),
-        ]
-        return self._send(
-            title="Windows runner backend delivery failed",
-            fields=fields,
+        return self._send_text(
+            text=render_backend_delivery_failure_alert(event, error, runner_id=self._runner_id),
             fingerprint=self._fingerprint(
                 "backend_delivery",
                 event.event_type.value,
@@ -197,24 +155,10 @@ class TelegramErrorNotifier:
         )
 
     def notify_log_record(self, record: logging.LogRecord, *, source: str = "central_error_log") -> bool:
-        if int(getattr(record, "levelno", 0) or 0) < logging.ERROR:
+        if not should_alert_log_record(record):
             return False
-        fields = [
-            ("source", source),
-            ("level", getattr(record, "levelname", "ERROR")),
-            ("logger", getattr(record, "name", "")),
-            ("component", getattr(record, "component", "")),
-            ("runner_id", self._runner_id),
-            ("slot_id", getattr(record, "slot_id", "")),
-            ("profile_id", getattr(record, "profile_id", "")),
-            ("account_login", getattr(record, "account_login", "")),
-            ("cmd_type", getattr(record, "cmd_type", "")),
-            ("strategy_id", getattr(record, "strategy_id", "")),
-            ("message", record.getMessage()),
-        ]
-        return self._send(
-            title="Windows runner log error",
-            fields=fields,
+        return self._send_text(
+            text=render_log_record_alert(record, source=source, runner_id=self._runner_id),
             fingerprint=self._fingerprint(
                 "log",
                 getattr(record, "name", ""),
@@ -244,11 +188,14 @@ class TelegramErrorNotifier:
         return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()
 
     def _send(self, *, title: str, fields: list[tuple[str, Any]], fingerprint: str) -> bool:
+        return self._send_text(text=self._render(title, fields), fingerprint=fingerprint)
+
+    def _send_text(self, *, text: str, fingerprint: str) -> bool:
         if not self.configured:
             return False
         if not self._claim_fingerprint(fingerprint):
             return False
-        text = self._render(title, fields)
+        text = _short(text, self._max_text_chars)
         data = {
             "chat_id": self._chat_id,
             "text": text,
@@ -304,7 +251,7 @@ class TelegramErrorNotifier:
 
 class TelegramLogHandler(logging.Handler):
     def __init__(self, env) -> None:
-        super().__init__(level=logging.ERROR)
+        super().__init__(level=logging.WARNING)
         self._notifier = TelegramErrorNotifier(env)
 
     def emit(self, record: logging.LogRecord) -> None:
