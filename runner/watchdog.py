@@ -47,6 +47,25 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if not text:
+        return default
+    return text in {"1", "true", "yes", "on"}
+
+
+def _load_repo_env_for_watchdog() -> None:
+    try:
+        from runner.app.shared.config import load_env
+
+        load_env()
+    except Exception:
+        return
+
+
 def _normalize_probe_host(host: str) -> str:
     host = (host or "").strip()
     if host in {"", "0.0.0.0", "::", "[::]"}:
@@ -100,11 +119,27 @@ def _build_cluster_component() -> RunnerComponent:
     )
 
 
+def _build_template_verification_worker_component() -> RunnerComponent:
+    return RunnerComponent(
+        "template_verification_worker",
+        [
+            _cluster_python_executable(),
+            "-m",
+            "runner.app.template_verification_worker",
+            "--poll-sec",
+            str(_env_float("RUNNER_TEMPLATE_VERIFICATION_WORKER_POLL_SEC", 0.1)),
+        ],
+        REPO_ROOT,
+    )
+
+
 def build_component_catalog() -> dict[str, RunnerComponent]:
+    _load_repo_env_for_watchdog()
     return {
         "gateway": RunnerComponent("gateway", [sys.executable, "-m", "gateway.redis_listener"], APP_DIR),
         "orchestrator": RunnerComponent("orchestrator", [sys.executable, "-m", "orchestrator.job_watcher"], APP_DIR),
         "cluster": _build_cluster_component(),
+        "template_verification_worker": _build_template_verification_worker_component(),
     }
 
 
@@ -115,6 +150,13 @@ MODE_COMPONENT_NAMES = {
     "orchestrator": ("orchestrator",),
     "cluster": ("cluster",),
 }
+
+
+def _component_names_for_mode(mode: str) -> tuple[str, ...]:
+    names = list(MODE_COMPONENT_NAMES[mode])
+    if mode == "cluster" and _env_bool("RUNNER_TEMPLATE_VERIFICATION_WORKER_ENABLED", False):
+        names.append("template_verification_worker")
+    return tuple(names)
 
 
 @dataclass
@@ -200,7 +242,7 @@ class EnterpriseWatchdog:
         self.child_log_max_bytes = max(0, _env_int("WATCHDOG_CHILD_LOG_MAX_BYTES", 10 * 1024 * 1024))
         self.child_log_backup_count = max(0, _env_int("WATCHDOG_CHILD_LOG_BACKUP_COUNT", 3))
         catalog = component_catalog or build_component_catalog()
-        components = [catalog[name] for name in MODE_COMPONENT_NAMES[mode]]
+        components = [catalog[name] for name in _component_names_for_mode(mode)]
         self.children = {component.name: ChildState(component) for component in components}
         self.log = self._build_logger()
         self.alert_publisher = alert_publisher if alert_publisher is not None else BackendWatchdogAlertPublisher(

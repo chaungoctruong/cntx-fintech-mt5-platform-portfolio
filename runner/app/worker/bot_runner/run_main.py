@@ -735,6 +735,49 @@ def _clear_runtime_mql_surface(terminal_path: str, log, profile_id: str, slot_id
         log.debug("[AUTOTRADING] MQL surface cleanup skipped profile_id=%s slot_id=%s err=%s", profile_id, slot_id, exc)
 
 
+def _runtime_algo_config_enabled(terminal_path: str) -> bool:
+    try:
+        from pathlib import Path as _Path
+    except Exception:
+        return False
+    try:
+        slot_dir = _Path(terminal_path).resolve().parent
+    except Exception:
+        return False
+
+    found = False
+    saw_runtime_key = False
+    for rel in (("config", "terminal.ini"), ("Config", "terminal.ini"), ("config", "config.ini"), ("Config", "config.ini")):
+        path = slot_dir.joinpath(*rel)
+        if not path.exists():
+            continue
+        found = True
+        try:
+            raw = path.read_bytes()
+        except Exception:
+            continue
+        try:
+            text = raw.decode("utf-16le", errors="ignore")
+        except Exception:
+            try:
+                text = raw.decode("utf-8", errors="ignore")
+            except Exception:
+                continue
+        for line in text.splitlines():
+            normalized = line.strip().replace(" ", "").lower()
+            if not normalized or normalized.startswith(("#", ";", "[")):
+                continue
+            for key in ("enabled", "allowlivetrading", "expertsenable"):
+                prefix = f"{key}="
+                if not normalized.startswith(prefix):
+                    continue
+                saw_runtime_key = True
+                value = normalized[len(prefix) :].strip()
+                if value in {"0", "false", "no", "off"}:
+                    return False
+    return found and saw_runtime_key
+
+
 @contextlib.contextmanager
 def _temporary_env(overrides: dict[str, str]):
     previous = {key: os.environ.get(key) for key in overrides}
@@ -785,6 +828,9 @@ def _assert_exact_slot_terminal_owner(
     slot_id: str,
     log,
 ) -> tuple[bool, str]:
+    # PRODUCT LOCK: one bot worker may control exactly one already-open MT5
+    # terminal for its slot. Do not relax duplicate/missing terminal rejection;
+    # otherwise a user bot can attach to the wrong MT5 instance.
     pids = _terminal_process_ids_for_path(terminal_path)
     if len(pids) == 1:
         return True, ""
@@ -986,9 +1032,23 @@ def _ensure_start_bot_trade_ready(
                 account_allowed,
             )
         else:
+            if _runtime_algo_config_enabled(terminal_path):
+                # PRODUCT LOCK: AutoTrading is operator-controlled on the MT5
+                # desktop. If config files are live-trading enabled, proceed
+                # without UI automation even when the MT5 API reports the
+                # toolbar state slowly or inaccurately.
+                _clear_runtime_mql_surface(terminal_path, log, profile_id, slot_id)
+                log.warning(
+                    "[AUTOTRADING] terminal API still reports trade disabled after config reapply, but runtime config is enabled; proceeding without UI automation profile_id=%s slot_id=%s terminal_trade_allowed=%s account_trade_allowed=%s",
+                    profile_id,
+                    slot_id,
+                    terminal_allowed,
+                    account_allowed,
+                )
+                return True
             reason = "terminal_trade_not_allowed_manual_intervention_required"
             log.error(
-                "[AUTOTRADING] terminal trade disabled after config reapply; UI automation removed from product path profile_id=%s slot_id=%s",
+                "[AUTOTRADING] terminal trade disabled after config reapply and runtime config is not enabled; manual intervention required profile_id=%s slot_id=%s",
                 profile_id,
                 slot_id,
             )

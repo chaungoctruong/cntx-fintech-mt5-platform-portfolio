@@ -179,6 +179,10 @@ def run(ctx: Any) -> None:
     env["PYTHONPATH"] = str(source_root) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
     env["RUNNER_EXTERNAL_BOT"] = "gsalgo_mt5_bot"
     env["RUNNER_GSALGO_CONFIG"] = str(config_path)
+    # PRODUCT LOCK: runner has already verified login/account and re-applied
+    # live-trading config. Let GsAlgo continue if MT5 API reports terminal
+    # trade_allowed=false late; account trade_allowed remains fatal in GsAlgo.
+    env["GSALGO_ALLOW_TERMINAL_TRADE_DISABLED"] = "1"
 
     cmd = [str(python_exe), str(bot_py), "--config", str(config_path)]
     log.info(

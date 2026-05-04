@@ -60,7 +60,10 @@ def _parse_args() -> argparse.Namespace:
 def _force_template_worker_env() -> None:
     os.environ["RUNNER_VERIFICATION_USE_TEMPLATE"] = "1"
     os.environ.setdefault("RUNNER_VERIFICATION_TEMPLATE_SLOT_ID", "template")
-    os.environ["RUNNER_TEMPLATE_VERIFICATION_NO_KILL"] = "1"
+    # Respect an explicit operator setting. Production verify lanes can set
+    # NO_KILL=0 together with RECYCLE_WORKER_TERMINAL=1 to clear stale MT5
+    # template terminals before each credential check.
+    os.environ.setdefault("RUNNER_TEMPLATE_VERIFICATION_NO_KILL", "1")
     os.environ["RUNNER_VERIFICATION_SUBPROCESS_ENABLED"] = "0"
     templates_root = str(os.getenv("TEMPLATES_ROOT") or "").strip()
     if templates_root and not str(os.getenv("RUNNER_TEMPLATE_TERMINAL_PATH") or "").strip():

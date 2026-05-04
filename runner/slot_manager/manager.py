@@ -508,9 +508,6 @@ class SlotManager:
             record = self._record_for_slot(requested_slot_id)
             if record.binding and str(record.binding.account_id or "").strip() != account_id:
                 raise RuntimeError("active_finder_slot_mismatch")
-            sticky_account_id = str(record.sticky_account_id or "").strip()
-            if sticky_account_id and sticky_account_id != account_id and not record.binding:
-                raise RuntimeError("active_finder_slot_mismatch")
             return record
         for record in self._candidate_slots():
             if record.binding and str(record.binding.account_id or "").strip() == account_id:
@@ -617,8 +614,8 @@ class SlotManager:
             return f"slot_not_available:{record.state.value}"
         if record.binding and record.account_id and record.account_id != account_id:
             return "slot_bound_to_other_account"
-        if record.sticky_account_id and record.sticky_account_id != account_id:
-            return "slot_reserved_for_sticky_account"
+        # sticky_account_id is historical affinity only. It must not reserve an
+        # idle/warm slot against a new customer.
         if self._verification_slot_retry_after(record) > time.time():
             return "slot_verification_cooldown"
         ok, reason = self._ipc_ready_status(record, command)
@@ -649,8 +646,8 @@ class SlotManager:
             return f"slot_not_available:{record.state.value}"
         if record.binding and record.account_id and record.account_id != account_id:
             return "slot_bound_to_other_account"
-        if record.sticky_account_id and record.sticky_account_id != account_id:
-            return "slot_reserved_for_sticky_account"
+        # sticky_account_id is historical affinity only. It must not reserve an
+        # idle/warm slot against a new customer.
         if self._verification_slot_retry_after(record) > time.time():
             return "slot_verification_cooldown"
         return "ok"
@@ -1289,17 +1286,8 @@ class SlotManager:
                 )
                 return False, reason
             requested_account_id = str(account_id or "").strip()
-            sticky_account_id = str(record.sticky_account_id or "").strip()
-            if sticky_account_id and sticky_account_id != requested_account_id:
-                reason = "slot_reserved_for_sticky_account"
-                self._log_verification_gate_reject(
-                    slot_id=slot_id,
-                    requested_account_id=requested_account_id,
-                    record=record,
-                    reason=reason,
-                    source=source,
-                )
-                return False, reason
+            # sticky_account_id is historical affinity only and must not block
+            # verification/start for a new customer on an otherwise clean slot.
             retry_after = self._verification_slot_retry_after(record)
             if retry_after > time.time():
                 reason = "slot_verification_cooldown"

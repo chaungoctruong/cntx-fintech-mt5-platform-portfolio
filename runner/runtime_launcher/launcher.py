@@ -356,11 +356,29 @@ class RuntimeLauncher:
             or os.getenv("RUNNER_GSALGO_SOURCE_ROOT")
             or ""
         ).strip()
-        return (
-            self._resolve_runner_resource_uri(configured_source)
-            if configured_source
-            else (self._bot_trading_root() / "GsAlgo").resolve()
-        )
+        local_root = (self._bot_trading_root() / "GsAlgo").resolve()
+        if not configured_source:
+            return local_root
+        try:
+            return self._resolve_runner_resource_uri(configured_source)
+        except RuntimeError as exc:
+            if "runner_uri_node_mismatch:" not in str(exc):
+                raise
+            if not local_root.is_dir():
+                raise
+            # PRODUCT LOCK: backend may still carry a package URI from a
+            # sibling Windows runner. This runner must use its local GsAlgo
+            # checkout instead of rejecting START_BOT for a URI node mismatch.
+            try:
+                self._log.warning(
+                    "gsalgo_foreign_runner_uri_using_local_root source=%s local_root=%s err=%s",
+                    configured_source,
+                    local_root,
+                    exc,
+                )
+            except Exception:
+                pass
+            return local_root
 
     def _resolve_gsalgo_default_symbols(self, command: RunnerCommand) -> list[str]:
         bot = command.bot
@@ -1488,8 +1506,10 @@ class RuntimeLauncher:
                 target_session_id=target_session_id,
             )
 
-        # START_BOT is a per-user bot worker attached to the exact slot MT5 that is already open.
-        # Do not spawn/reopen/kill terminal64.exe from the product start path; STOP_BOT kills this worker only.
+        # PRODUCT LOCK: START_BOT is a per-user bot worker attached to the
+        # exact slot MT5 that is already open. Do not spawn/reopen/kill
+        # terminal64.exe from the product start path; STOP_BOT kills this
+        # worker only.
         payload = prepared_payload
         self._write_json(path, payload)
         try:

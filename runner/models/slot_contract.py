@@ -144,8 +144,9 @@ def _available_for_new_account(
         return False
     if record.binding:
         return False
-    if str(record.sticky_account_id or "").strip():
-        return False
+    # PRODUCT LOCK: sticky_account_id is only historical affinity. A new
+    # customer may replace the previous customer on the same warm MT5 slot as
+    # long as there is no active binding.
     if "ipc_ready" in record.metadata and not bool(record.metadata.get("ipc_ready", False)):
         return False
     if _safe_float(record.metadata.get("verification_retry_after")) > observed_at:
@@ -157,7 +158,7 @@ def _available_for_new_account(
         resident_worker_freshness_sec=resident_worker_freshness_sec,
     ):
         return False
-    # Product safety: a Windows MT5 runtime slot is not available just because
+    # PRODUCT LOCK: a Windows MT5 runtime slot is not available just because
     # the folder exists or MT5 can be opened. START_BOT for Python/MT5 runtimes
     # requires a slot that has already passed the worker-owned IPC_READY gate.
     return bool(record.metadata.get("ipc_ready", False)) or _reusable_ready_without_ipc(record)
@@ -182,8 +183,7 @@ def _start_block_reason(
         return f"slot_unavailable_state:{record.state.value}"
     if record.binding:
         return "slot_has_active_binding"
-    if str(record.sticky_account_id or "").strip():
-        return "slot_reserved_for_sticky_account"
+    # Sticky history must not block a new account when the slot has no active binding.
     retry_after = _safe_float(record.metadata.get("verification_retry_after"))
     if retry_after > observed_at:
         return "slot_verification_cooldown"
