@@ -40,8 +40,7 @@ htmlcov/
 node_modules/
 venv/
 .venv/
-ENV/
-env/
+
 .DS_Store
 Thumbs.db
 desktop.ini
@@ -80,4 +79,3 @@ nssm-2.24/
 *.chr
 
 # Do not hide env from Cursor AI context.
-!.env

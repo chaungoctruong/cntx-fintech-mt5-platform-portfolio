@@ -17,16 +17,12 @@ __pycache__/
 .ruff_cache/
 .venv/
 venv/
-ENV/
-env/
+
 .runtime/
 .cache/
 node_modules/
 
 # Secrets / env
-.env
-.env.*
-*.env
 *.key
 *.pem
 secrets.json
