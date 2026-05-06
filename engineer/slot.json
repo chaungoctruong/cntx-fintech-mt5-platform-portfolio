@@ -2,7 +2,7 @@
   "version": 1,
   "kind": "runtime_slot_manifest",
   "root": "engineer/slots",
-  "slot_count": 30,
+  "slot_count": 15,
   "task_source": "backend",
   "accepted_tasks": [
     "START_BOT",
@@ -27,21 +27,6 @@
     { "id": "slot_12", "path": "engineer/slots/slot_12", "accepts_start_bot": true },
     { "id": "slot_13", "path": "engineer/slots/slot_13", "accepts_start_bot": true },
     { "id": "slot_14", "path": "engineer/slots/slot_14", "accepts_start_bot": true },
-    { "id": "slot_15", "path": "engineer/slots/slot_15", "accepts_start_bot": true },
-    { "id": "slot_16", "path": "engineer/slots/slot_16", "accepts_start_bot": true },
-    { "id": "slot_17", "path": "engineer/slots/slot_17", "accepts_start_bot": true },
-    { "id": "slot_18", "path": "engineer/slots/slot_18", "accepts_start_bot": true },
-    { "id": "slot_19", "path": "engineer/slots/slot_19", "accepts_start_bot": true },
-    { "id": "slot_20", "path": "engineer/slots/slot_20", "accepts_start_bot": true },
-    { "id": "slot_21", "path": "engineer/slots/slot_21", "accepts_start_bot": true },
-    { "id": "slot_22", "path": "engineer/slots/slot_22", "accepts_start_bot": true },
-    { "id": "slot_23", "path": "engineer/slots/slot_23", "accepts_start_bot": true },
-    { "id": "slot_24", "path": "engineer/slots/slot_24", "accepts_start_bot": true },
-    { "id": "slot_25", "path": "engineer/slots/slot_25", "accepts_start_bot": true },
-    { "id": "slot_26", "path": "engineer/slots/slot_26", "accepts_start_bot": true },
-    { "id": "slot_27", "path": "engineer/slots/slot_27", "accepts_start_bot": true },
-    { "id": "slot_28", "path": "engineer/slots/slot_28", "accepts_start_bot": true },
-    { "id": "slot_29", "path": "engineer/slots/slot_29", "accepts_start_bot": true },
-    { "id": "slot_30", "path": "engineer/slots/slot_30", "accepts_start_bot": true }
+    { "id": "slot_15", "path": "engineer/slots/slot_15", "accepts_start_bot": true }
   ]
 }
