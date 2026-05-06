@@ -6,6 +6,7 @@ from typing import Any
 INTERACTIVE_BOOTSTRAP_STATES = {
     "bootstrapping",
     "interactive_mt5_pending",
+    "interactive_worker_pending_clean_slot",
     "interactive_worker_spawning",
     "bootstrapping_attached_terminal",
     "preparing",
@@ -58,6 +59,8 @@ def can_update_active_job_from_worker(
 
     recorded_generation = _runtime_generation(data.get("runtime_generation"))
     supplied_generation = _runtime_generation(runtime_generation)
+    if recorded_generation > 0 and supplied_generation <= 0:
+        return False, recorded_pid_int, True
     if recorded_generation > 0 and supplied_generation > 0 and recorded_generation != supplied_generation:
         return False, recorded_pid_int, True
 

@@ -814,8 +814,17 @@ def _ensure_interactive_runtime_worker(
     except (TypeError, ValueError):
         existing_pid = 0
     terminal_running = _terminal_running_for_path(payload.get("terminal_path"))
-    attach_existing_terminal = True
-    already_initialized = True
+    clean_slot_start = str(payload.get("clean_slot_start") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    attach_existing_terminal = not clean_slot_start
+    already_initialized = not clean_slot_start
+    if clean_slot_start:
+        payload["force_spawn_terminal"] = True
+        payload["force_cleanup_on_ipc_retry"] = True
     if is_recovery_request and not terminal_running:
         attach_existing_terminal = False
         already_initialized = False

@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import time
 
-from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
+from runner.app.shared.config import RunnerEnv, ensure_live_backend_env, ensure_required_env, load_env
 from runner.command_channel.listener_api import CommandListenerAPI
 from runner.command_channel.message_bridge import TCPMessageBridgeClient, TCPMessageBridgeServer
 from runner.control_plane.client import LinuxBackendClient
@@ -29,6 +29,7 @@ def main() -> None:
     args = parse_args()
     load_env()
     ensure_required_env()
+    ensure_live_backend_env()
     env = RunnerEnv()
     backend_client = LinuxBackendClient(env)
     publisher = BackendIntegratedEventPublisher(

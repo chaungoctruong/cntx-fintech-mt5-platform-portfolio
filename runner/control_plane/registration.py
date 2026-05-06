@@ -32,8 +32,14 @@ def _runner_status(scale_vps: dict[str, Any]) -> str:
     return "online"
 
 
-def _slot_registration(record: SlotRuntimeRecord, *, runner_profile: str, now: float) -> dict[str, Any]:
-    inventory = slot_inventory_entry(record, now=now)
+def _slot_registration(record: SlotRuntimeRecord, *, env, runner_profile: str, now: float) -> dict[str, Any]:
+    inventory = slot_inventory_entry(
+        record,
+        now=now,
+        require_resident_worker_for_start=bool(getattr(env, "require_resident_worker_for_start", True)),
+        resident_worker_freshness_sec=float(getattr(env, "resident_worker_freshness_sec", 120.0) or 0.0),
+        clean_slot_start_allowed=bool(getattr(env, "clean_slot_runtime_enabled", False)),
+    )
     status = inventory["control_plane_state"]
     # Older schedulers may only look at the slot status. If a free slot is not
     # eligible for Python/MT5 START_BOT, do not advertise it as ready.
@@ -92,7 +98,7 @@ def build_runner_registration_payload(
     observed_at = time.time()
     scale = dict(scale_vps or {})
     slots = [
-        _slot_registration(record, runner_profile=runner_profile, now=observed_at)
+        _slot_registration(record, env=env, runner_profile=runner_profile, now=observed_at)
         for record in records
     ]
     version = runner_version_info()

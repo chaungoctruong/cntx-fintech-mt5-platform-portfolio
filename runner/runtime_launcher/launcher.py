@@ -21,6 +21,7 @@ from runner.app.interactive_mt5_handoff import (
 from runner.app.runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
 from runner.app.orchestrator.process_manager import ProcessManager
 from runner.app.shared.config import RunnerEnv
+from runner.app.shared.event_contract import normalize_slot_id
 from runner.app.shared.execution_artifacts import clear_slot_execution_artifacts
 from runner.app.shared.runner_paths import canonical_broker_name
 from runner.app.shared.runtime_secrets import (
@@ -28,10 +29,17 @@ from runner.app.shared.runtime_secrets import (
     scrub_plaintext_password_fields,
     write_runtime_password_secret,
 )
+from runner.app.shared.terminal_process import (
+    assert_no_terminal_for_path,
+    kill_exact_terminal_path,
+    terminal_pids_for_path,
+)
+from runner.models.slot_contract import slot_contract_id
 from runner.models.resource_policy import resolve_runner_resource_policy
 from runner.models.slot_runtime import SlotRuntimeRecord
 from runner.runtime_launcher.snapshot_store import snapshot_path_for_job
 from runner.schemas.commands import RunnerCommand, RuntimeLanguage
+from runner.schemas.events import EventType, RunnerEvent
 
 
 @dataclass(slots=True)
@@ -50,10 +58,27 @@ class RuntimeLaunchResult:
 class RuntimeLauncher:
     inline_interactive_handoff_wait_enabled = True
 
-    def __init__(self, env: RunnerEnv, process_manager: ProcessManager, log) -> None:
+    def __init__(self, env: RunnerEnv, process_manager: ProcessManager, log, publisher=None) -> None:
         self._env = env
         self._process_manager = process_manager
         self._log = log
+        self._publisher = publisher
+
+    def _runner_id(self) -> str:
+        return str(getattr(self._env, "runner_id", getattr(self._env, "node_id", "")) or "").strip()
+
+    def _publish_event(self, event: RunnerEvent) -> None:
+        if self._publisher is None:
+            return
+        try:
+            publish_async = getattr(self._publisher, "publish_async", None)
+            if callable(publish_async):
+                publish_async(event)
+                return
+            self._publisher.publish(event)
+        except Exception as exc:
+            if self._log is not None:
+                self._log.debug("[RUNTIME_LAUNCH] publish_event_failed event_type=%s err=%s", event.event_type, exc)
 
     def _active_job_path(self, profile_id: str) -> Path:
         return self._env.active_jobs_dir().resolve() / f"{profile_id}.json"
@@ -77,6 +102,15 @@ class RuntimeLauncher:
             except Exception:
                 pass
 
+    def _clear_warm_registry_artifact(self, slot_id: str) -> None:
+        norm = normalize_slot_id(slot_id)
+        if not norm:
+            return
+        try:
+            (self._env.warm_registry_dir().resolve() / f"{norm}.json").unlink(missing_ok=True)
+        except Exception:
+            pass
+
     def cleanup_account_slot(
         self,
         *,
@@ -94,6 +128,7 @@ class RuntimeLauncher:
             clear_launch_request(self._env, slot_id)
             clear_launch_response(self._env, slot_id)
             clear_slot_execution_artifacts(self._env, slot_id)
+            self._clear_warm_registry_artifact(slot_id)
         if account_id:
             try:
                 self._active_job_path(account_id).unlink(missing_ok=True)
@@ -117,6 +152,95 @@ class RuntimeLauncher:
                 ).unlink(missing_ok=True)
             except Exception:
                 pass
+
+    def _pre_start_clean_slot(self, command: RunnerCommand, record: SlotRuntimeRecord) -> None:
+        if not bool(getattr(self._env, "kill_terminal_before_start", False)):
+            return
+        terminal_path = str(record.terminal_path or "").strip()
+        started = time.time()
+        base_event = {
+            "trace_id": command.trace_id,
+            "command_id": command.command_id,
+            "account_id": command.account_id,
+            "deployment_id": command.deployment_id,
+            "runner_id": self._runner_id(),
+            "slot_id": slot_contract_id(record.slot_id),
+            "command_type": command.command_type.value,
+            "state": "PREPARING",
+        }
+        self._publish_event(
+            RunnerEvent(
+                event_type=EventType.SLOT_PRE_START_CLEAN_BEGIN,
+                payload={"terminal_path": terminal_path, "reason": "start_bot"},
+                **base_event,
+            )
+        )
+        if self._log is not None:
+            self._log.info(
+                "[SLOT_PRE_START_CLEAN_BEGIN] runner_id=%s slot_id=%s account_id=%s deployment_id=%s command_id=%s trace_id=%s terminal_path=%s reason=start_bot",
+                self._runner_id(),
+                record.slot_id,
+                command.account_id,
+                command.deployment_id,
+                command.command_id,
+                command.trace_id,
+                terminal_path,
+            )
+        killed_pids = kill_exact_terminal_path(terminal_path) if terminal_path else []
+        self.cleanup_account_slot(
+            account_id=command.account_id,
+            slot_id=record.slot_id,
+            deployment_id=command.deployment_id,
+            clear_runtime_snapshot=True,
+        )
+        terminal_gone = assert_no_terminal_for_path(terminal_path) if terminal_path else True
+        duration_ms = int((time.time() - started) * 1000)
+        self._publish_event(
+            RunnerEvent(
+                event_type=EventType.SLOT_ARTIFACT_CLEANUP_DONE,
+                payload={"terminal_path": terminal_path, "reason": "start_bot"},
+                **base_event,
+            )
+        )
+        self._publish_event(
+            RunnerEvent(
+                event_type=EventType.SLOT_PRE_START_CLEAN_DONE,
+                payload={
+                    "terminal_path": terminal_path,
+                    "killed_pids": killed_pids,
+                    "terminal_gone": terminal_gone,
+                    "duration_ms": duration_ms,
+                    "reason": "start_bot",
+                },
+                **base_event,
+            )
+        )
+        if self._log is not None:
+            self._log.info(
+                "[SLOT_ARTIFACT_CLEANUP_DONE] runner_id=%s slot_id=%s account_id=%s deployment_id=%s command_id=%s trace_id=%s terminal_path=%s reason=start_bot",
+                self._runner_id(),
+                record.slot_id,
+                command.account_id,
+                command.deployment_id,
+                command.command_id,
+                command.trace_id,
+                terminal_path,
+            )
+            self._log.info(
+                "[SLOT_PRE_START_CLEAN_DONE] runner_id=%s slot_id=%s account_id=%s deployment_id=%s command_id=%s trace_id=%s terminal_path=%s killed_pids=%s terminal_gone=%s duration_ms=%s reason=start_bot",
+                self._runner_id(),
+                record.slot_id,
+                command.account_id,
+                command.deployment_id,
+                command.command_id,
+                command.trace_id,
+                terminal_path,
+                killed_pids,
+                terminal_gone,
+                duration_ms,
+            )
+        if terminal_path and not terminal_gone:
+            raise RuntimeError("slot_pre_start_terminal_still_running")
 
     def load_active_job(self, profile_id: str) -> dict[str, Any]:
         return self._read_json(self._active_job_path(profile_id))
@@ -249,6 +373,10 @@ class RuntimeLauncher:
             raise RuntimeError("missing_runtime_credentials")
 
     def _validate_ipc_ready_for_launch(self, command: RunnerCommand, record: SlotRuntimeRecord) -> None:
+        if bool(getattr(self._env, "kill_terminal_before_start", False)):
+            if record.state.value in {"DEGRADED", "BROKEN", "REJECTED", "REBUILDING"}:
+                raise RuntimeError("slot_degraded" if record.state.value == "DEGRADED" else f"slot_unavailable_state:{record.state.value}")
+            return
         if not bool(getattr(self._env, "require_ipc_ready_for_start", True)):
             return
         # Defense in depth for the product contract:
@@ -1161,12 +1289,17 @@ class RuntimeLauncher:
         self._ensure_runtime_owner(payload, refresh=True)
         payload.pop("pid", None)
         payload.pop("adapter_pid", None)
+        clean_slot_start = bool(payload.get("clean_slot_start"))
+        attach_existing_terminal = bool(
+            (payload.get("attach_existing_terminal") or payload.get("already_initialized"))
+            and not clean_slot_start
+        )
         payload.update(
             {
-                "attach_existing_terminal": True,
-                "already_initialized": True,
+                "attach_existing_terminal": attach_existing_terminal,
+                "already_initialized": attach_existing_terminal,
                 "spawn_pending": True,
-                "runtime_state": "interactive_mt5_pending",
+                "runtime_state": "interactive_mt5_pending" if attach_existing_terminal else "interactive_worker_pending_clean_slot",
                 "interactive_mt5_requested_at": now,
                 "interactive_mt5_target_session_id": target_session_id,
                 "execution_bridge_owner": "pending",
@@ -1202,7 +1335,7 @@ class RuntimeLauncher:
             terminal_path=record.terminal_path,
             active_job_path=path,
             handoff_pending=True,
-            attach_existing_terminal=True,
+            attach_existing_terminal=attach_existing_terminal,
             target_session_id=target_session_id,
         )
 
@@ -1441,6 +1574,7 @@ class RuntimeLauncher:
             "spawn_pending": True,
             "runtime_state": "queued_by_runner_manager",
             "worker_owns_mt5": bool(getattr(self._env, "slot_worker_owns_mt5", True)),
+            "runtime_generation": record.metadata.get("runtime_generation") or 0,
         }
         self._ensure_runtime_owner(payload)
         if is_gsalgo_runtime:
@@ -1480,16 +1614,29 @@ class RuntimeLauncher:
         self._validate_runtime_credentials_for_start(command)
         self._validate_ipc_ready_for_launch(command, record)
         profile_id = command.profile_id
+        clean_slot_start = bool(getattr(self._env, "kill_terminal_before_start", False))
         self._clear_detach_artifacts(profile_id)
+        self._pre_start_clean_slot(command, record)
         path = self._active_job_path(profile_id)
-        prepared_payload = self.build_job_payload(command, record, attach_existing_terminal=True)
-        prepared_launch = self._try_start_from_prepared_worker(
-            command=command,
-            record=record,
-            payload=prepared_payload,
+        prepared_payload = self.build_job_payload(
+            command,
+            record,
+            attach_existing_terminal=not clean_slot_start,
         )
-        if prepared_launch is not None:
-            return prepared_launch
+        if clean_slot_start:
+            prepared_payload["clean_slot_start"] = True
+            prepared_payload["force_spawn_terminal"] = True
+            prepared_payload["force_cleanup_on_ipc_retry"] = True
+            prepared_payload["attach_existing_terminal"] = False
+            prepared_payload["already_initialized"] = False
+        else:
+            prepared_launch = self._try_start_from_prepared_worker(
+                command=command,
+                record=record,
+                payload=prepared_payload,
+            )
+            if prepared_launch is not None:
+                return prepared_launch
 
         handoff_required, target_session_id = self._interactive_handoff_decision()
         if handoff_required:
@@ -1506,10 +1653,8 @@ class RuntimeLauncher:
                 target_session_id=target_session_id,
             )
 
-        # PRODUCT LOCK: START_BOT is a per-user bot worker attached to the
-        # exact slot MT5 that is already open. Do not spawn/reopen/kill
-        # terminal64.exe from the product start path; STOP_BOT kills this
-        # worker only.
+        # Clean-slot mode starts a fresh terminal owned by this runtime. Legacy
+        # attach remains available when RUNNER_KILL_SLOT_TERMINAL_BEFORE_START=0.
         payload = prepared_payload
         self._write_json(path, payload)
         try:
@@ -1517,7 +1662,7 @@ class RuntimeLauncher:
                 payload=payload,
                 record=record,
                 path=path,
-                attached_terminal=True,
+                attached_terminal=not clean_slot_start,
             )
         except Exception:
             cleanup_runtime_secret_ref(self._env, payload.get("credential_ref"))
@@ -1619,8 +1764,6 @@ class RuntimeLauncher:
     def _request_soft_stop(self, record: SlotRuntimeRecord) -> dict[str, Any] | bool | None:
         if not bool(getattr(self._env, "stop_bot_use_soft_detach", True)):
             return None
-        if bool(getattr(self._env, "kill_terminal_on_stop", False)):
-            return None
         profile_id = str(record.account_id or "").strip()
         if not profile_id:
             return None
@@ -1689,11 +1832,13 @@ class RuntimeLauncher:
             clear_launch_request(self._env, record.slot_id)
             clear_launch_response(self._env, record.slot_id)
             slot_mode = str(soft_result.get("slot_release_mode") or "").strip().lower()
-            if slot_mode in {"terminal_only", "worker_stopped", "mt5_kept"}:
+            if slot_mode in {"terminal_only", "worker_stopped", "mt5_kept", "free", "terminal_killed"}:
                 forget_profile = getattr(self._process_manager, "forget_profile", None)
                 if callable(forget_profile) and record.account_id:
                     forget_profile(record.account_id)
                 self.cleanup_slot(record)
+                if slot_mode in {"free", "terminal_killed"}:
+                    self._stop_slot_terminal_if_configured(record)
             return True
         if soft_result:
             clear_launch_request(self._env, record.slot_id)
@@ -1733,12 +1878,80 @@ class RuntimeLauncher:
             except Exception:
                 pass
         terminal_path = str(record.terminal_path or "").strip()
+        binding = record.binding
+        command_id = str(getattr(binding, "command_id", "") or "").strip() if binding else ""
+        trace_id = str(getattr(binding, "trace_id", "") or "").strip() if binding else ""
+        command_type = str(getattr(binding, "command_type", "") or "STOP_BOT").strip() if binding else "STOP_BOT"
+        base_event = {
+            "trace_id": trace_id,
+            "command_id": command_id,
+            "account_id": record.account_id,
+            "deployment_id": record.deployment_id,
+            "runner_id": self._runner_id(),
+            "slot_id": slot_contract_id(record.slot_id),
+            "command_type": command_type,
+            "state": "STOPPING",
+        }
+        started = time.time()
+        self._publish_event(
+            RunnerEvent(
+                event_type=EventType.SLOT_TERMINAL_KILL_BEGIN,
+                payload={"terminal_path": terminal_path, "reason": "stop_bot"},
+                **base_event,
+            )
+        )
         if self._log is not None:
-            self._log.warning(
-                "[RUNTIME_LAUNCH] terminal_stop_skipped slot_id=%s terminal=%s reason=explicit_terminal_kill_not_supported_on_stop",
+            self._log.info(
+                "[SLOT_TERMINAL_KILL_BEGIN] runner_id=%s slot_id=%s account_id=%s deployment_id=%s terminal_path=%s reason=stop_bot",
+                self._runner_id(),
                 record.slot_id,
+                record.account_id,
+                record.deployment_id,
                 terminal_path,
             )
+        killed_pids = kill_exact_terminal_path(terminal_path) if terminal_path else []
+        remaining_pids = terminal_pids_for_path(terminal_path) if terminal_path else []
+        duration_ms = int((time.time() - started) * 1000)
+        done_event_type = EventType.SLOT_TERMINAL_KILL_DONE if not remaining_pids else EventType.SLOT_TERMINAL_KILL_FAILED
+        self._publish_event(
+            RunnerEvent(
+                event_type=done_event_type,
+                payload={
+                    "terminal_path": terminal_path,
+                    "killed_pids": killed_pids,
+                    "remaining_pids": remaining_pids,
+                    "duration_ms": duration_ms,
+                    "reason": "stop_bot",
+                },
+                **base_event,
+            )
+        )
+        if self._log is not None:
+            level = self._log.info if not remaining_pids else self._log.error
+            level(
+                "[SLOT_TERMINAL_KILL_DONE] runner_id=%s slot_id=%s account_id=%s deployment_id=%s terminal_path=%s killed_pids=%s remaining_pids=%s duration_ms=%s reason=stop_bot",
+                self._runner_id(),
+                record.slot_id,
+                record.account_id,
+                record.deployment_id,
+                terminal_path,
+                killed_pids,
+                remaining_pids,
+                duration_ms,
+            )
+        if remaining_pids:
+            if self._log is not None:
+                self._log.error(
+                    "[SLOT_TERMINAL_KILL_FAILED] runner_id=%s slot_id=%s account_id=%s deployment_id=%s terminal_path=%s remaining_pids=%s duration_ms=%s reason=stop_bot",
+                    self._runner_id(),
+                    record.slot_id,
+                    record.account_id,
+                    record.deployment_id,
+                    terminal_path,
+                    remaining_pids,
+                    duration_ms,
+                )
+            raise RuntimeError("slot_terminal_kill_failed")
 
     def cleanup_slot(self, record: SlotRuntimeRecord, *, clear_runtime_snapshot: bool = False) -> None:
         binding = record.binding

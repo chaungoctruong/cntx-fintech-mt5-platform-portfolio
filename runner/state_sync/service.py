@@ -50,6 +50,8 @@ class StateSyncService:
         message = str(execution.get("message") or "").strip()
         reason = str(execution.get("reason") or "").strip()
         payload = dict(execution.get("payload") or {})
+        payload.setdefault("runtime_generation", session.runtime_generation)
+        payload.setdefault("runtime_owner_token_present", bool(session.runtime_owner_token))
         event_name = str(execution.get("event_type") or "").strip().upper()
 
         if event_name in {EventType.ORDER_FILLED.value, EventType.ORDER_REJECTED.value}:
@@ -81,7 +83,11 @@ class StateSyncService:
                 command_type=str(execution.get("command_type") or ""),
                 reason=reason,
                 message=message,
-                payload=dict(execution),
+                payload={
+                    **dict(execution),
+                    "runtime_generation": session.runtime_generation,
+                    "runtime_owner_token_present": bool(session.runtime_owner_token),
+                },
             )
         )
 
@@ -116,6 +122,9 @@ class StateSyncService:
         force: bool = False,
     ) -> None:
         self._publish_execution_events(session, snapshot)
+        snapshot_payload = dict(snapshot or {})
+        snapshot_payload.setdefault("runtime_generation", session.runtime_generation)
+        snapshot_payload.setdefault("runtime_owner_token_present", bool(session.runtime_owner_token))
         encoded = json.dumps(self._state_payload(snapshot), sort_keys=True, default=str)
         if force or self._last_state_hash.get(session.slot_id) != encoded:
             self._last_state_hash[session.slot_id] = encoded
@@ -129,7 +138,7 @@ class StateSyncService:
                     account_id=session.account_id,
                     deployment_id=session.deployment_id,
                     command_type=command_type,
-                    payload=snapshot,
+                    payload=snapshot_payload,
                 )
             )
         self._publisher.publish(
@@ -146,6 +155,8 @@ class StateSyncService:
                     "state_sync": "ok",
                     "worker_pid": session.worker_pid,
                     "terminal_running": bool(snapshot.get("terminal_running")),
+                    "runtime_generation": session.runtime_generation,
+                    "runtime_owner_token_present": bool(session.runtime_owner_token),
                 },
             )
         )

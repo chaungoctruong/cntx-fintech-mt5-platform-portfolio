@@ -25,6 +25,8 @@ def _heartbeat_extra_from_job(
         "strategy_id": j.get("strategy_id") or j.get("bot_code"),
         "account_login": j.get("account_login") or j.get("login"),
         "account_server": j.get("account_server") or j.get("server"),
+        "runtime_owner_token": j.get("runtime_owner_token") or os.getenv("RUNNER_RUNTIME_OWNER_TOKEN"),
+        "runtime_generation": j.get("runtime_generation") or os.getenv("RUNNER_RUNTIME_GENERATION"),
     }
     if terminal_path:
         extra["terminal_path"] = terminal_path

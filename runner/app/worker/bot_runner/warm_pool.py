@@ -169,6 +169,10 @@ def run_slot_inbox_loop(
     """Poll warm_inbox. After each user job, preserve the customer terminal as warm state."""
     from . import run_main
 
+    if bool(getattr(env, "clean_slot_runtime_enabled", False)):
+        log.info("[WARM_POOL] inbox loop disabled in clean-slot runtime slot_id=%s", slot_id)
+        return
+
     inbox_dir = env.warm_inbox_dir().resolve()
     first_inbox_job = True
     while True:
@@ -224,6 +228,9 @@ def run_warm_loop(slot_id: str, env, log) -> None:
         return
 
     cfg0 = _runner_env_storage()
+    if bool(getattr(cfg0, "clean_slot_runtime_enabled", False)):
+        log.info("[WARM_POOL] disabled in clean-slot runtime slot_id=%s", slot_id)
+        return
     if getattr(cfg0, "disable_warm_standby", False):
         log.info(
             "[DISABLE_WARM_STANDBY] warm worker exiting immediately slot_id=%s disable_warm=%s idle_template_mode=%s",

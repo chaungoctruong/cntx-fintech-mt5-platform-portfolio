@@ -1141,6 +1141,18 @@ def _safe_mt5_init_with_retry(
         retry_needs_cleanup = bool(kill_terminal_on_retry or (cleanup_on_ipc_retry and _is_ipc_error(code, message)))
         if attempt < max_retries:
             if retry_needs_cleanup:
+                status = _health_status_from_error(code, message)
+                if status in {"IPC_10003", "IPC_10005", "IPC_FAILED"}:
+                    log.warning(
+                        "[IPC_1003_RECOVERY_BEGIN] slot_dir=%s terminal_path=%s attempt=%s/%s status=%s last_code=%s last_error=%s",
+                        slot_dir,
+                        terminal_path,
+                        attempt + 1,
+                        max_retries + 1,
+                        status,
+                        code,
+                        message,
+                    )
                 _cleanup_mt5_retry_state(slot_dir, log)
                 retry_spawn_needed = bool(spawn_terminal and not skip_subprocess)
                 time.sleep(min(2.0 + float(attempt), 6.0))
@@ -1154,6 +1166,15 @@ def _safe_mt5_init_with_retry(
                 retry_needs_cleanup,
             )
             continue
+        if retry_needs_cleanup and _health_status_from_error(code, message) in {"IPC_10003", "IPC_10005", "IPC_FAILED"}:
+            log.error(
+                "[IPC_1003_RECOVERY_FAILED] slot_dir=%s terminal_path=%s attempts=%s last_code=%s last_error=%s",
+                slot_dir,
+                terminal_path,
+                max_retries + 1,
+                code,
+                message,
+            )
         return False
 
     return False

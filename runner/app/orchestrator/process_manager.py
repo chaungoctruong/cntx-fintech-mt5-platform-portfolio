@@ -24,6 +24,11 @@ try:
 except Exception:
     from runner.app.shared.slot_health import is_slot_unhealthy as _shared_is_slot_unhealthy
 
+try:
+    from shared.terminal_process import kill_exact_terminal_path
+except Exception:
+    from runner.app.shared.terminal_process import kill_exact_terminal_path
+
 _app = Path(__file__).resolve().parents[1]
 if str(_app) not in sys.path:
     sys.path.insert(0, str(_app))
@@ -647,6 +652,17 @@ class ProcessManager:
             kill_tree=True,
             preserve_exe_paths=preserve_paths or None,
         )
+        if bool(getattr(self._env, "kill_terminal_on_stop", False)) and not self._slot_is_always_on(
+            slot_id_log or slot_id_override
+        ):
+            terminal_path = self._slot_terminal_path(slot_id_log or slot_id_override)
+            killed_pids = kill_exact_terminal_path(terminal_path) if terminal_path else []
+            self.log.info(
+                "[SLOT_TERMINAL_KILL] reason=stop_bot slot=%s path=%s killed_pids=%s",
+                self._normalize_slot_id(slot_id_log or slot_id_override),
+                terminal_path,
+                killed_pids,
+            )
         self.log.info(
             "Stopped worker profile_id=%s slot=%s pid=%s (recovered=%s preserve_slot_terminal=%s preserve_paths=%s)",
             profile_id,

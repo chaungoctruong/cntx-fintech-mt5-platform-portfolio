@@ -52,6 +52,14 @@ def _optional_int(value: Any) -> int | None:
     return None
 
 
+def _optional_identifier(value: Any) -> int | str | None:
+    raw = _string(value)
+    if not raw:
+        return None
+    parsed = _optional_int(raw)
+    return parsed if parsed is not None else raw
+
+
 def _iso_timestamp(value: Any) -> str:
     if isinstance(value, str):
         text = value.strip()
@@ -245,6 +253,27 @@ class LinuxBackendClient:
         quoted = parse.quote(_string(command_id), safe="")
         return self._request("GET", f"{self._env.backend_runner_api_prefix}/commands/{quoted}")
 
+    def fetch_runner_bootstrap(self) -> dict[str, Any]:
+        return self._request("GET", f"{self._env.backend_runner_api_prefix}/bootstrap")
+
+    def claim_command(
+        self,
+        *,
+        runner_id: str,
+        slot_id: str = "",
+        command_types: list[str] | None = None,
+        wait_timeout_sec: float = 10.0,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "runner_id": _string(runner_id),
+            "wait_timeout_sec": max(0.0, float(wait_timeout_sec or 0.0)),
+        }
+        if slot_id:
+            body["slot_id"] = slot_contract_id(slot_id)
+        if command_types:
+            body["command_types"] = [_string(item) for item in command_types if _string(item)]
+        return self._request("POST", f"{self._env.backend_runner_api_prefix}/commands/claim", payload=body)
+
     def fetch_runner_readiness(self, runner_id: str, expected_bot: str | None = None) -> dict[str, Any]:
         quoted = parse.quote(_string(runner_id), safe="")
         path = f"/api/v2/system/runner-readiness/{quoted}"
@@ -286,8 +315,8 @@ class LinuxBackendClient:
         )
 
     def post_event(self, event: RunnerEvent, *, timeout_sec: float | None = None) -> dict[str, Any]:
-        account_id = _optional_int(event.account_id)
-        deployment_id = _optional_int(event.deployment_id)
+        account_id = _optional_identifier(event.account_id)
+        deployment_id = _optional_identifier(event.deployment_id)
         if event.event_type == EventType.HEARTBEAT:
             payload = {
                 "runner_id": event.runner_id,

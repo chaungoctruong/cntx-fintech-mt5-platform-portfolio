@@ -20,13 +20,14 @@ except ImportError:
     redis_lib = None
 
 try:
-    from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
+    from runner.app.shared.config import RunnerEnv, ensure_required_env, live_backend_env_missing, load_env
 except Exception:
     try:
-        from shared.config import RunnerEnv, ensure_required_env, load_env
+        from shared.config import RunnerEnv, ensure_required_env, live_backend_env_missing, load_env
     except Exception:
         RunnerEnv = None
         ensure_required_env = None
+        live_backend_env_missing = None
         load_env = None
 
 
@@ -50,7 +51,9 @@ def parse_host_port(url: str, default_port: int) -> tuple[str, int]:
         return host, int(parsed.port)
     if parsed.scheme == "https":
         return host, 443
-    if parsed.scheme in {"http", "tcp"}:
+    if parsed.scheme == "http":
+        return host, 80
+    if parsed.scheme == "tcp":
         return host, default_port
     if parsed.scheme == "rediss":
         return host, 6380
@@ -73,6 +76,24 @@ def warn(msg: str) -> None:
 
 def fail(msg: str) -> None:
     print(f"[FAIL] {msg}")
+
+
+def mask_url_secret(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return raw
+    parsed = parse.urlparse(raw if "://" in raw else f"tcp://{raw}")
+    if not parsed.username and not parsed.password:
+        return raw
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    if parsed.username:
+        netloc = f"{parsed.username}:***@{netloc}"
+    return parse.urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
 
 
 def check_tcp(host: str, port: int, label: str, timeout: float) -> bool:
@@ -170,25 +191,35 @@ def main() -> int:
     env = RunnerEnv()
     missing: list[str] = []
     for key, value in {
-        "NODE_ID": env.node_id,
         "TEMPLATES_ROOT": env.templates_root,
-        "BACKEND_URL": env.backend_url,
-        "REDIS_URL": env.redis_url,
     }.items():
         if not str(value or "").strip():
             missing.append(key)
+    if callable(live_backend_env_missing):
+        missing.extend([key for key in live_backend_env_missing() if key not in missing])
+    else:
+        for key, value in {
+            "NODE_ID": os.getenv("NODE_ID") or os.getenv("RUNNER_ID"),
+            "BACKEND_URL": env.backend_url,
+            "BACKEND_API_KEY": env.backend_api_key,
+            "REDIS_URL": os.getenv("REDIS_URL") or os.getenv("BOT_COMMAND_QUEUE_REDIS_URL"),
+        }.items():
+            if not str(value or "").strip():
+                missing.append(key)
 
     print_header("Environment")
     if missing:
         for key in missing:
             fail(f"{key} is empty")
-        warn("Set the missing values in .env before attempting live startup")
+        example = root / "runner" / "config" / "live_backend.env.example"
+        warn(f"Set the missing values in .env before attempting live startup. Example: {example}")
         return 1
 
     ok(f"NODE_ID={env.node_id}")
     ok(f"TEMPLATES_ROOT={env.templates_root}")
     ok(f"BACKEND_URL={env.backend_url}")
-    ok(f"REDIS_URL={env.redis_url}")
+    ok(f"BACKEND_RUNNER_API_PREFIX={env.backend_runner_api_prefix}")
+    ok(f"REDIS_URL={mask_url_secret(env.redis_url)}")
     ok(f"runner_command_queue={env.runner_command_queue_key}")
     ok(f"runner_verification_queue={env.runner_verification_queue_key}")
     ok(f"execution_command_stream={env.execution_command_stream_key}")
@@ -241,6 +272,7 @@ def main() -> int:
         warn("BACKEND_API_KEY is empty; authenticated routes may return 401/403")
 
     probes = [
+        (f"{env.backend_url}{env.backend_runner_api_prefix}/bootstrap", "GET runner bootstrap route"),
         (f"{env.backend_url}{env.backend_runner_api_prefix}/commands/probe-command-id", "GET command route"),
         (f"{env.backend_url}{env.backend_runner_api_prefix}/deployments/probe-deployment-id/package", "GET package route"),
         (f"{env.backend_url}{env.backend_runner_api_prefix}/accounts/probe-account-id/bundle", "GET account bundle route"),

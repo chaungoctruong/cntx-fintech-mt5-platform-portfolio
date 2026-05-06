@@ -1,7 +1,7 @@
-"""Customer-preserving cleanup helpers for MT5 slot lifecycle.
+"""Legacy warm-slot cleanup helpers.
 
-Warm slots keep the last real customer terminal session. Normal START/STOP
-cleanup never restores a seed, parking, or template account.
+Production clean-slot mode bypasses these helpers for STOP_BOT and kills only
+the exact terminal path owned by the target slot.
 """
 
 from __future__ import annotations
@@ -15,9 +15,8 @@ except ImportError:  # pragma: no cover - optional MT5 package in CI
 
 
 def _idle_template_runtime(cfg: Any) -> bool:
-    # Product policy: a warm slot is the last real customer terminal session.
-    # Do not restore a seed/parking account after START/STOP; the next customer
-    # START_BOT must hot-swap this same MT5 terminal with the next credentials.
+    # Legacy warm mode: do not restore a seed/parking account. Production
+    # clean-slot mode disables warm reuse and performs exact-path cleanup.
     return False
 
 
@@ -26,8 +25,8 @@ def stop_strategy_only(log, profile_id: str) -> None:
 
 
 def disable_algo_trading_if_enabled(terminal_path: str, log, cfg: Any) -> None:
-    # Product policy: STOP_BOT/cleanup owns the worker process only. It must not
-    # toggle terminal-wide AutoTrading because the next user reuses this MT5 slot.
+    # Legacy warm mode does not toggle terminal-wide AutoTrading. Clean-slot
+    # STOP_BOT does not call this path.
     log.info("[IDLE_TEMPLATE_MODE] experts/algo preserved enabled path=%s", terminal_path)
 
 
@@ -49,7 +48,7 @@ def preserve_user_terminal_after_bot_stop(
         terminal_path,
         reason,
     )
-    # User START/STOP owns only the bot worker/cmd process. Never kill or reopen terminal64.exe here.
+    # Legacy warm-mode helper only; clean-slot STOP_BOT kills via terminal_process.py.
     stop_strategy_only(log, profile_id)
     try:
         disable_algo_trading_if_enabled(terminal_path, log, cfg)
@@ -138,7 +137,7 @@ def transition_terminal_to_idle_standby(
         profile_id,
         slot_id,
     )
-    # Normal bot stop/end is zero-kill: kill the bot worker/cmd only, keep terminal64.exe open for the user account.
+    # Legacy warm-mode helper only; clean-slot STOP_BOT kills via terminal_process.py.
     return preserve_user_terminal_after_bot_stop(
         log,
         cfg,

@@ -11,12 +11,6 @@ try:
 except Exception:
     from runner.app.shared.event_contract import normalize_slot_id as _normalize_slot_id
 
-try:
-    import psutil
-except ImportError:
-    psutil = None
-
-
 _INTENTIONAL_STOP_TYPES = {
     "stop_bot",
     "soft_detach",
@@ -55,24 +49,14 @@ def _job_age_sec(path: Path, job: dict[str, Any]) -> float:
 
 
 def _terminal_status(terminal_path: str) -> bool | None:
-    tp = str(terminal_path or "").strip().lower()
-    if not tp:
+    if not str(terminal_path or "").strip():
         return False
-    if psutil is None:
-        return None
     try:
-        for proc in psutil.process_iter(["name", "cmdline"]):
-            try:
-                if str(proc.info.get("name") or "").lower() != "terminal64.exe":
-                    continue
-                cmdline = " ".join(proc.info.get("cmdline") or [])
-                if tp in cmdline.lower():
-                    return True
-            except Exception:
-                continue
+        from runner.app.shared.terminal_process import terminal_pids_for_path
+
+        return bool(terminal_pids_for_path(terminal_path))
     except Exception:
-        return False
-    return False
+        return None
 
 
 def _has_intentional_stop(env, profile_id: str) -> bool:

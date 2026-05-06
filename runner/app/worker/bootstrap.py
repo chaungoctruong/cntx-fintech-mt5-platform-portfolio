@@ -91,6 +91,16 @@ def _release_active_job_if_our_pid(profile_id: str, slot_id: str, env: RunnerEnv
                 my_pid,
             )
             return
+        recorded_generation = str(data.get("runtime_generation") or "").strip()
+        my_generation = str(os.getenv("RUNNER_RUNTIME_GENERATION") or "").strip()
+        if recorded_generation and recorded_generation != my_generation:
+            log.warning(
+                "[RUNTIME] phase=ownership_release result=skip reason=runtime_generation_mismatch profile_id=%s slot_id=%s my_pid=%s",
+                profile_id,
+                slot_id,
+                my_pid,
+            )
+            return
         rec = data.get("pid")
         if rec is not None and int(rec) != my_pid:
             log.warning(
@@ -157,11 +167,20 @@ def _claim_active_job_if_unclaimed(profile_id: str, slot_id: str, env: RunnerEnv
             my_pid,
         )
         return
+    recorded_generation = str(data.get("runtime_generation") or "").strip()
+    my_generation = str(os.getenv("RUNNER_RUNTIME_GENERATION") or "").strip()
+    if recorded_generation and recorded_generation != my_generation:
+        log.debug(
+            "[RUNTIME] phase=ownership_claim result=skip reason=runtime_generation_mismatch profile_id=%s slot_id=%s pid=%s",
+            profile_id,
+            slot_id,
+            my_pid,
+        )
+        return
     if rec_int > 0 and rec_int != my_pid:
         return
     if my_token and not recorded_token:
         data["runtime_owner_token"] = my_token
-    my_generation = str(os.getenv("RUNNER_RUNTIME_GENERATION") or "").strip()
     if my_generation and not data.get("runtime_generation"):
         data["runtime_generation"] = my_generation
     data["pid"] = my_pid

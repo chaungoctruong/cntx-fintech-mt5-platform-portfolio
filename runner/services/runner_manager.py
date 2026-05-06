@@ -93,7 +93,12 @@ class RunnerManager:
         self.publisher = publisher or RedisEventPublisher(self.env)
         self.process_manager = process_manager or ProcessManager(self.env, self.log)
         self.execution_adapter = execution_adapter or WorkerManagedMT5Adapter(self.env)
-        self.runtime_launcher = runtime_launcher or RuntimeLauncher(self.env, self.process_manager, self.log)
+        self.runtime_launcher = runtime_launcher or RuntimeLauncher(
+            self.env,
+            self.process_manager,
+            self.log,
+            publisher=self.publisher,
+        )
         self.state_store = state_store or SlotStateStore(
             self.env.storage_dir / "slot_registry",
             self.env.node_id,

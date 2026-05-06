@@ -35,10 +35,30 @@ from ._deps import mt5
 
 
 class WorkerExecutionBridge:
-    def __init__(self, env: RunnerEnv, slot_id: str, account_id: str, log) -> None:
+    def __init__(
+        self,
+        env: RunnerEnv,
+        slot_id: str,
+        account_id: str,
+        log,
+        *,
+        deployment_id: str = "",
+        expected_login: str = "",
+        expected_server: str = "",
+        runtime_owner_token: str = "",
+        runtime_generation: object = None,
+    ) -> None:
         self.env = env
         self.slot_id = normalize_slot_id(slot_id)
         self.account_id = str(account_id or "").strip()
+        self.deployment_id = str(deployment_id or "").strip()
+        self.expected_login = str(expected_login or "").strip()
+        self.expected_server = str(expected_server or "").strip()
+        self.runtime_owner_token = str(runtime_owner_token or "").strip()
+        try:
+            self.runtime_generation = int(runtime_generation or 0)
+        except Exception:
+            self.runtime_generation = 0
         self.log = log
         self.request_dir = self.env.execution_requests_dir(self.slot_id)
         self.response_dir = self.env.execution_responses_dir(self.slot_id)
@@ -71,7 +91,11 @@ class WorkerExecutionBridge:
         self._write_json(self.response_dir / f"{request.get('request_id')}.json", response)
 
     def _snapshot_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._state.snapshot_payload(payload)
+        snapshot = self._state.snapshot_payload(payload)
+        snapshot.setdefault("deployment_id", self.deployment_id)
+        snapshot.setdefault("runtime_owner_token", self.runtime_owner_token)
+        snapshot.setdefault("runtime_generation", self.runtime_generation)
+        return snapshot
 
     def _write_snapshot(self, payload: dict[str, Any]) -> None:
         self._write_json(self.snapshot_path, self._snapshot_payload(payload))
@@ -94,12 +118,69 @@ class WorkerExecutionBridge:
             return False, f"terminal_info_failed:{exc}"
         if terminal is None:
             return False, "terminal_info_unavailable"
+        try:
+            account = mt5.account_info()
+        except Exception as exc:
+            return False, f"account_info_failed:{exc}"
+        if self.expected_login:
+            try:
+                current_login = str(int(getattr(account, "login", 0) or 0)) if account else ""
+            except Exception:
+                current_login = str(getattr(account, "login", "") or "") if account else ""
+            if current_login != self.expected_login:
+                return False, "account_login_mismatch"
+        if self.expected_server:
+            current_server = str(getattr(account, "server", "") or "").strip() if account else ""
+            if current_server.lower() != self.expected_server.lower():
+                return False, "account_server_mismatch"
         return True, ""
 
     def _sync_state(self) -> dict[str, Any]:
         return sync_state_payload(mt5, self.account_id)
 
+    @staticmethod
+    def _runtime_generation(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except Exception:
+            return 0
+
+    def _validate_request_owner(self, request: dict[str, Any]) -> tuple[bool, str]:
+        session = dict(request.get("session") or {})
+        request_slot = normalize_slot_id(request.get("slot_id") or session.get("slot_id"))
+        if self.slot_id and request_slot != self.slot_id:
+            return False, "stale_runtime_owner"
+        request_account = str(session.get("account_id") or "").strip()
+        if self.account_id and request_account != self.account_id:
+            return False, "stale_runtime_owner"
+        request_deployment = str(session.get("deployment_id") or "").strip()
+        if self.deployment_id and request_deployment != self.deployment_id:
+            return False, "stale_runtime_owner"
+        request_token = str(
+            request.get("runtime_owner_token")
+            or session.get("runtime_owner_token")
+            or ""
+        ).strip()
+        if self.runtime_owner_token and (not request_token or request_token != self.runtime_owner_token):
+            return False, "stale_runtime_owner"
+        request_generation = self._runtime_generation(
+            request.get("runtime_generation") or session.get("runtime_generation")
+        )
+        if self.runtime_generation > 0 and request_generation <= 0:
+            return False, "stale_runtime_owner"
+        if self.runtime_generation > 0 and request_generation != self.runtime_generation:
+            return False, "stale_runtime_owner"
+        return True, ""
+
     def handle(self, request: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        owner_ok, owner_reason = self._validate_request_owner(request)
+        if not owner_ok:
+            return False, owner_reason, {
+                "slot_id": self.slot_id,
+                "account_id": self.account_id,
+                "deployment_id": self.deployment_id,
+                "runtime_generation": self.runtime_generation,
+            }
         ready, reason = self._ensure_mt5_ready()
         command_type = str(request.get("command_type") or "").strip().upper()
         payload = dict(request.get("payload") or {})
@@ -175,8 +256,23 @@ def start_worker_execution_bridge(
     account_id: str,
     log,
     stop_event: threading.Event,
+    deployment_id: str = "",
+    expected_login: str = "",
+    expected_server: str = "",
+    runtime_owner_token: str = "",
+    runtime_generation: object = None,
 ) -> tuple[WorkerExecutionBridge, threading.Thread]:
-    bridge = WorkerExecutionBridge(env, slot_id, account_id, log)
+    bridge = WorkerExecutionBridge(
+        env,
+        slot_id,
+        account_id,
+        log,
+        deployment_id=deployment_id,
+        expected_login=expected_login,
+        expected_server=expected_server,
+        runtime_owner_token=runtime_owner_token,
+        runtime_generation=runtime_generation,
+    )
     try:
         bridge.refresh_snapshot()
     except Exception as exc:

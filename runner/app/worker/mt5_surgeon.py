@@ -212,39 +212,9 @@ def _config_dir(terminal_path: str) -> Path:
 
 
 def kill_terminal_in_slot(terminal_path: str) -> None:
-    if not terminal_path:
-        return
+    from runner.app.shared.terminal_process import kill_exact_terminal_path
 
-    target_path = Path(terminal_path).resolve()
-    if not target_path.is_file():
-        return
-
-    target_path_str = str(target_path).lower()
-
-    if psutil:
-        for proc in psutil.process_iter(attrs=["pid", "exe"]):
-            try:
-                exe = proc.info.get("exe")
-                if not exe:
-                    continue
-
-                if exe.lower() == target_path_str:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except psutil.TimeoutExpired:
-                        proc.kill()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                try:
-                    pid = proc.info.get("pid")
-                    if pid:
-                        subprocess.run(
-                            ["taskkill", "/F", "/PID", str(pid)],
-                            capture_output=True,
-                            timeout=2,
-                        )
-                except Exception:
-                    pass
+    kill_exact_terminal_path(terminal_path)
 
 
 def _path_is_within(root: Path, target: Path) -> bool:

@@ -134,10 +134,45 @@ def load_env(override: bool = False) -> None:
         pass
 
 
+def live_backend_env_missing() -> list[str]:
+    missing: list[str] = []
+    node_id = (_env("NODE_ID") or _env("RUNNER_ID")).strip()
+    backend_url = (_env("RUNNER_CONTROL_PLANE_URL") or _env("BACKEND_URL")).strip()
+    redis_url = (_env("BOT_COMMAND_QUEUE_REDIS_URL") or _env("REDIS_URL")).strip()
+
+    if not node_id:
+        missing.append("NODE_ID")
+    if not backend_url:
+        missing.append("BACKEND_URL or RUNNER_CONTROL_PLANE_URL")
+    if not _env("BACKEND_API_KEY"):
+        missing.append("BACKEND_API_KEY")
+    if not redis_url:
+        missing.append("REDIS_URL or BOT_COMMAND_QUEUE_REDIS_URL")
+    return missing
+
+
+def ensure_live_backend_env() -> None:
+    if not _env_bool("RUNNER_REQUIRE_BACKEND_CONNECTION", True):
+        return
+    missing = live_backend_env_missing()
+    if not missing:
+        return
+    env_hint = find_env_file() or (find_project_root() / ".env")
+    example_hint = find_project_root() / "runner" / "config" / "live_backend.env.example"
+    raise SystemExit(
+        "[FATAL] Runner live backend is not configured: %s. "
+        "Set these values in %s before starting node_control. Example: %s. "
+        "For offline local tooling only, set RUNNER_REQUIRE_BACKEND_CONNECTION=0."
+        % (", ".join(missing), env_hint, example_hint)
+    )
+
+
 def ensure_required_env() -> None:
     missing: list[str] = []
-    if not (os.getenv("NODE_ID") or "").strip():
+    if not ((os.getenv("NODE_ID") or "").strip() or (os.getenv("RUNNER_ID") or "").strip()):
         missing.append("NODE_ID")
+    elif not (os.getenv("NODE_ID") or "").strip() and (os.getenv("RUNNER_ID") or "").strip():
+        os.environ.setdefault("NODE_ID", str(os.getenv("RUNNER_ID") or "").strip())
     templates_root_raw = (os.getenv("RUNNER_TEMPLATES_ROOT") or os.getenv("TEMPLATES_ROOT") or "").strip()
     default_templates_root = (find_project_root() / "engineer" / "templates" / "templates").resolve()
     if not templates_root_raw and default_templates_root.is_dir():
@@ -229,6 +264,18 @@ def _slot_ids_from_csv(raw: str, max_slots: int) -> list[str]:
     return result
 
 
+def _normalize_backend_runner_api_prefix(raw: str) -> str:
+    text = str(raw or "").strip() or "/api/v2"
+    if "://" in text:
+        text = "/" + text.split("://", 1)[1].split("/", 1)[1] if "/" in text.split("://", 1)[1] else "/api/v2"
+    path = "/" + text.strip("/")
+    if path == "/":
+        path = "/api/v2"
+    if path.lower().endswith("/runner"):
+        return path
+    return f"{path}/runner"
+
+
 def _resolve_config_path(value: str | Path | None, default: str | Path) -> Path:
     raw = str(value or "").strip()
     path = Path(raw or str(default)).expanduser()
@@ -239,7 +286,9 @@ def _resolve_config_path(value: str | Path | None, default: str | Path) -> Path:
 
 class RunnerEnv:
     def __init__(self) -> None:
-        self.node_id = _env("NODE_ID") or f"node-{os.getpid()}"
+        self.node_id = _env("NODE_ID") or _env("RUNNER_ID") or f"node-{os.getpid()}"
+        self.require_backend_connection = _env_bool("RUNNER_REQUIRE_BACKEND_CONNECTION", True)
+        self.live_backend_config_missing = live_backend_env_missing()
         self.runner_control_plane_url = _env("RUNNER_CONTROL_PLANE_URL").rstrip("/")
         self.backend_url = (self.runner_control_plane_url or _env("BACKEND_URL")).rstrip("/")
         self.backend_api_key = _env("BACKEND_API_KEY")
@@ -282,7 +331,8 @@ class RunnerEnv:
         self.runner_verification_queue_key = _env("MT5_RUNNER_VERIFICATION_QUEUE", f"mt5:runner:{self.node_id}:verification")
         self.execution_command_stream_key = _env("MT5_EXECUTION_COMMAND_STREAM", "mt5:execution:commands")
         self.execution_event_stream_key = _env("MT5_EXECUTION_EVENT_STREAM", "mt5:execution:events")
-        self.backend_runner_api_prefix = _env("BACKEND_RUNNER_API_PREFIX", "/api/v2/runner").strip() or "/api/v2/runner"
+        self.backend_api_prefix = _env("BACKEND_RUNNER_API_PREFIX", "/api/v2").strip() or "/api/v2"
+        self.backend_runner_api_prefix = _normalize_backend_runner_api_prefix(self.backend_api_prefix)
 
         self.consumer_group_global = _env("MT5_RUNNER_GLOBAL_CONSUMER_GROUP", "cg:mt5:runner")
         self.consumer_group_node = _env("MT5_RUNNER_NODE_CONSUMER_GROUP", f"cg:mt5:runner:{self.node_id}")
@@ -385,7 +435,7 @@ class RunnerEnv:
 
         self.runner_id = _env("RUNNER_ID", _env("NODE_ID", self.node_id))
         self.runner_broker = _env("RUNNER_BROKER")
-        self.max_slots = max(1, _env_int("RUNNER_MAX_SLOTS", _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", 70))))
+        self.max_slots = max(1, _env_int("RUNNER_MAX_SLOTS", _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", 15))))
         self.scale_vps_redirect_at = max(1, min(self.max_slots, _env_int("RUNNER_SCALE_REDIRECT_AT", min(self.max_slots, 13))))
         self.scale_vps_hard_limit = max(
             self.scale_vps_redirect_at,
@@ -411,13 +461,13 @@ class RunnerEnv:
             )
         )
         self._always_on_slot_id_set = frozenset(self.always_on_slot_ids)
-        self.warm_pool_size = max(0, _env_int("WARM_POOL_SIZE", 3))
+        self.warm_pool_size = max(0, _env_int("WARM_POOL_SIZE", 0))
         self.warm_pool_refill_sec = max(1, _env_int("WARM_POOL_REFILL_SEC", 5))
         self.warm_pool_initial_delay_sec = max(0, _env_int("WARM_POOL_INITIAL_DELAY_SEC", 2))
         self.slot_respawn_cooldown_sec = max(30, _env_int("SLOT_RESPAWN_COOLDOWN_SEC", _env_int("WARM_POOL_COOLDOWN_SEC", 120)))
 
         self.mt5_spawn_interval_sec = max(0, _env_float("MT5_SPAWN_INTERVAL_SEC", 5.0))
-        self.cold_start_concurrency = max(1, _env_int("COLD_START_CONCURRENCY", 2))
+        self.cold_start_concurrency = max(1, _env_int("COLD_START_CONCURRENCY", 1))
         self.control_plane_consumer_count = max(1, _env_int("RUNNER_QUEUE_CONSUMERS", max(2, self.cold_start_concurrency)))
         _force_default = _env_int("WARM_POOL_SIZE", 0) == 0
         self.force_cold_start = _env_bool("FORCE_COLD_START", _force_default)
@@ -542,8 +592,18 @@ class RunnerEnv:
 
         self.idle_template_mode = True
         self.disable_warm_standby = _env_bool("DISABLE_WARM_STANDBY", False)
-        # Product cleanup is non-destructive: stop only worker/cmd processes, never terminal64.exe.
-        self.kill_terminal_on_stop = False
+        # Clean-slot production mode kills only the terminal64.exe whose exe path
+        # exactly matches the target slot terminal path. It never taskkills MT5 by name.
+        self.kill_terminal_on_stop = _env_bool("RUNNER_KILL_SLOT_TERMINAL_ON_STOP", False)
+        self.kill_terminal_before_start = _env_bool("RUNNER_KILL_SLOT_TERMINAL_BEFORE_START", False)
+        self.clean_slot_runtime_enabled = bool(self.kill_terminal_on_stop or self.kill_terminal_before_start)
+        if self.clean_slot_runtime_enabled:
+            self.warm_pool_size = 0
+            self.always_on_slot_count = 0
+            self.always_on_slots_enabled = False
+            self.always_on_slot_ids = ()
+            self._always_on_slot_id_set = frozenset()
+            self.disable_warm_standby = True
         self.kill_terminal_on_detach = _env_bool("KILL_TERMINAL_ON_DETACH", False)
         self.kill_terminal_on_profile_purge = False
         self.no_parking_mode = _env_bool("NO_PARKING_MODE", False)
@@ -674,6 +734,11 @@ class RunnerEnv:
 
     def execution_snapshots_dir(self) -> Path:
         p = (self.storage_dir / "execution_snapshots").resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def execution_idempotency_dir(self) -> Path:
+        p = (self.storage_dir / "execution_idempotency").resolve()
         p.mkdir(parents=True, exist_ok=True)
         return p
 

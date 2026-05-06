@@ -14,6 +14,7 @@ except Exception:  # pragma: no cover - Python/tzdata fallback.
 
 from runner.app.interactive_mt5_handoff import load_launch_response, write_launch_request
 from runner.app.shared.runner_paths import canonical_broker_name
+from runner.app.shared.terminal_process import terminal_pids_for_path
 from runner.models.slot_runtime import (
     RunnerProfileClass,
     SlotBinding,
@@ -108,6 +109,15 @@ class SlotManager:
             return
         self._publisher.publish(event)
 
+    def _risk_guard_for_record(self, record: SlotRuntimeRecord, policy: RiskPolicy) -> LocalRiskGuard:
+        guard = self._risk_guards.get(record.slot_id)
+        if guard is not None:
+            return guard
+        path = self._env.execution_idempotency_dir() / f"{slot_storage_id(record.slot_id)}.json"
+        guard = LocalRiskGuard(policy, idempotency_path=path)
+        self._risk_guards[record.slot_id] = guard
+        return guard
+
     def _publish_state_change(self, record: SlotRuntimeRecord, previous: SlotState, reason: str) -> None:
         previous_control_plane = slot_control_plane_state(previous)
         current_control_plane = slot_control_plane_state(record.state)
@@ -186,7 +196,7 @@ class SlotManager:
         records = self.list_records()
         observed_at = time.time()
         recent_recovery_window_sec = max(60.0, float(getattr(self._env, "mt5_recovery_cooldown_sec", 15.0)) * 4.0)
-        counts = LogMetricsCollector().collect(records)
+        counts = LogMetricsCollector(self._env).collect(records)
         counts["slot_inventory"] = [
             slot_inventory_entry(
                 record,
@@ -194,6 +204,7 @@ class SlotManager:
                 recent_recovery_window_sec=recent_recovery_window_sec,
                 require_resident_worker_for_start=bool(getattr(self._env, "require_resident_worker_for_start", True)),
                 resident_worker_freshness_sec=float(getattr(self._env, "resident_worker_freshness_sec", 120.0) or 0.0),
+                clean_slot_start_allowed=bool(getattr(self._env, "clean_slot_runtime_enabled", False)),
             )
             for record in records
         ]
@@ -207,7 +218,11 @@ class SlotManager:
             soft_redirect_at=self._env.scale_vps_redirect_at,
             hard_limit=self._env.scale_vps_hard_limit,
         )
-        if bool(getattr(self._env, "require_ipc_ready_for_start", True)) and int(counts["slots_start_eligible"]) <= 0:
+        if (
+            bool(getattr(self._env, "require_ipc_ready_for_start", True))
+            and not bool(getattr(self._env, "clean_slot_runtime_enabled", False))
+            and int(counts["slots_start_eligible"]) <= 0
+        ):
             counts["scale_vps"].update(
                 {
                     "accepting_new_accounts": False,
@@ -592,6 +607,8 @@ class SlotManager:
                         return False, "slot_resident_worker_stale"
             return True, ""
         if record.state in {SlotState.IPC_READY, SlotState.WARM_IDLE}:
+            return True, ""
+        if bool(getattr(self._env, "clean_slot_runtime_enabled", False)):
             return True, ""
         return False, "slot_not_ipc_ready"
 
@@ -1128,7 +1145,7 @@ class SlotManager:
                 machine = self._machine(record)
             machine.transition(SlotState.READY, reason="terminal_attached")
             machine.transition(SlotState.ACTIVE, reason="bot_runtime_started")
-            self._risk_guards[record.slot_id] = LocalRiskGuard(risk_policy)
+            self._risk_guard_for_record(record, risk_policy)
             started_record = record.clone()
         if worker_pid:
             try:
@@ -1169,8 +1186,27 @@ class SlotManager:
                     )
                     machine = self._machine(record)
                     machine.transition(SlotState.READY, reason=reason, error="", failure_category="")
-                    self._risk_guards.pop(record.slot_id, None)
+                self._risk_guards.pop(record.slot_id, None)
                 raise _StartBotFastFailure(reason)
+        self._publish_event(
+            RunnerEvent(
+                event_type=EventType.SLOT_IPC_READY,
+                trace_id=trace_id,
+                command_id=command_id,
+                account_id=account_id,
+                deployment_id=deployment_id,
+                runner_id=self._runner_id,
+                slot_id=slot_contract_id(storage_slot_id),
+                command_type=command_type,
+                state=slot_control_plane_state(SlotState.ACTIVE),
+                payload={
+                    "terminal_path": terminal_path,
+                    "worker_pid": worker_pid,
+                    "runtime_generation": session.runtime_generation,
+                    "runtime_owner_token_present": bool(session.runtime_owner_token),
+                },
+            )
+        )
         self._publish_event(
             RunnerEvent(
                 event_type=EventType.BOT_STARTED,
@@ -1190,6 +1226,9 @@ class SlotManager:
                     "runner_state": SlotState.ACTIVE.value,
                     "storage_slot_id": storage_slot_id,
                     "attach_existing_terminal": bool(getattr(launch, "attach_existing_terminal", False)),
+                    "runtime_generation": session.runtime_generation or started_record.metadata.get("runtime_generation"),
+                    "runtime_owner_token_present": bool(session.runtime_owner_token)
+                    or bool(started_record.metadata.get("runtime_owner_token_present")),
                 },
             )
         )
@@ -1638,6 +1677,16 @@ class SlotManager:
             terminal_path = self._execution_adapter.resolve_terminal_path(record.slot_id)
             try:
                 record.set_binding(binding, terminal_path)
+                if bool(getattr(self._env, "kill_terminal_before_start", False)):
+                    for key in (
+                        "ipc_ready",
+                        "resident_worker_owner",
+                        "resident_worker_pid",
+                        "resident_worker_heartbeat_at",
+                        "last_ipc_healthcheck_at",
+                        "runtime_owner_token_present",
+                    ):
+                        record.metadata.pop(key, None)
                 record.metadata["resource_policy"] = resolve_runner_resource_policy(
                     self._runner_profile,
                     self._env.max_slots,
@@ -1681,6 +1730,13 @@ class SlotManager:
             launch = self._runtime_launcher.launch_start(command, record)
             with self._lock:
                 record.worker_pid = launch.worker_pid
+                try:
+                    active_job = self._runtime_launcher.load_active_job(command.account_id)
+                except Exception:
+                    active_job = {}
+                if active_job:
+                    record.metadata["runtime_generation"] = active_job.get("runtime_generation") or 0
+                    record.metadata["runtime_owner_token_present"] = bool(active_job.get("runtime_owner_token"))
                 if launch.adapter_pid:
                     record.metadata["adapter_pid"] = launch.adapter_pid
                 if launch.handoff_pending:
@@ -1692,6 +1748,26 @@ class SlotManager:
                     record.metadata["interactive_handoff_target_session_id"] = launch.target_session_id
                     record.metadata["interactive_handoff_error"] = ""
                 self._state_store.save(record)
+            if launch.worker_pid:
+                self._publish_event(
+                    RunnerEvent(
+                        event_type=EventType.BOT_WORKER_STARTED,
+                        trace_id=command.trace_id,
+                        command_id=command.command_id,
+                        account_id=command.account_id,
+                        deployment_id=command.deployment_id,
+                        runner_id=self._runner_id,
+                        slot_id=slot_contract_id(record.slot_id),
+                        command_type=command.command_type.value,
+                        state=slot_control_plane_state(record.state),
+                        payload={
+                            "worker_pid": launch.worker_pid,
+                            "terminal_path": launch.terminal_path,
+                            "runtime_generation": record.metadata.get("runtime_generation"),
+                            "attach_existing_terminal": bool(launch.attach_existing_terminal),
+                        },
+                    )
+                )
             if launch.handoff_pending:
                 self._runtime_log(
                     record,
@@ -2015,9 +2091,50 @@ class SlotManager:
                     raise RuntimeError("active_finder_slot_mismatch")
                 machine = self._machine(record)
                 machine.transition(SlotState.STOPPING, reason="stop_bot_requested")
+                stop_record = record.clone()
+            else:
+                stop_record = None
+        if stop_record is not None:
+            self._publish_event(
+                RunnerEvent(
+                    event_type=EventType.BOT_STOP_REQUESTED,
+                    trace_id=command.trace_id,
+                    command_id=command.command_id,
+                    account_id=command.account_id,
+                    deployment_id=command.deployment_id,
+                    runner_id=self._runner_id,
+                    slot_id=slot_contract_id(stop_record.slot_id),
+                    command_type=command.command_type.value,
+                    state=slot_control_plane_state(stop_record.state),
+                    payload={
+                        "terminal_path": stop_record.terminal_path,
+                        "worker_pid": stop_record.worker_pid,
+                        "runtime_generation": stop_record.metadata.get("runtime_generation"),
+                    },
+                )
+            )
         if record is None:
             return self._stop_bot_idempotent_cleanup(command, keep_sticky=keep_sticky)
         stopped = self._runtime_launcher.stop(record, keep_sticky=keep_sticky)
+        if stopped:
+            self._publish_event(
+                RunnerEvent(
+                    event_type=EventType.BOT_WORKER_STOPPED,
+                    trace_id=command.trace_id,
+                    command_id=command.command_id,
+                    account_id=command.account_id,
+                    deployment_id=command.deployment_id,
+                    runner_id=self._runner_id,
+                    slot_id=slot_contract_id(record.slot_id),
+                    command_type=command.command_type.value,
+                    state=slot_control_plane_state(SlotState.STOPPING),
+                    payload={
+                        "terminal_path": record.terminal_path,
+                        "worker_pid": record.worker_pid,
+                        "runtime_generation": record.metadata.get("runtime_generation"),
+                    },
+                )
+            )
         if self._state_sync is not None:
             self._state_sync.unwatch_slot(record.slot_id)
         with self._lock:
@@ -2025,7 +2142,18 @@ class SlotManager:
                 record.clear_binding(keep_sticky=keep_sticky)
                 self._clear_interactive_handoff_metadata(record)
             machine = self._machine(record)
-            if (
+            if bool(getattr(self._env, "kill_terminal_on_stop", False)):
+                for key in (
+                    "ipc_ready",
+                    "resident_worker_owner",
+                    "resident_worker_pid",
+                    "resident_worker_heartbeat_at",
+                    "last_ipc_healthcheck_at",
+                    "runtime_owner_token_present",
+                ):
+                    record.metadata.pop(key, None)
+                target_state = SlotState.READY
+            elif (
                 bool(getattr(self._env, "require_resident_worker_for_start", True))
                 and bool(record.metadata.get("resident_worker_owner", False))
                 and bool(record.metadata.get("ipc_ready", False))
@@ -2091,8 +2219,31 @@ class SlotManager:
             record = self._find_active_for_account(command.account_id)
             if record is None or record.state != SlotState.ACTIVE:
                 raise RuntimeError("slot_not_active")
-            guard = self._risk_guards.setdefault(record.slot_id, LocalRiskGuard(command.risk_policy))
-        decision = guard.validate_command(command.command_type.value, basket_count=int(request.get("basket_count") or 0))
+            guard = self._risk_guard_for_record(record, command.risk_policy)
+        enriched_request = dict(request or {})
+        enriched_request.setdefault("trace_id", command.trace_id)
+        enriched_request.setdefault("command_id", command.command_id)
+        enriched_request.setdefault("account_id", command.account_id)
+        enriched_request.setdefault("deployment_id", command.deployment_id)
+        enriched_request.setdefault("slot_id", record.slot_id)
+        enriched_request.setdefault("idempotency_key", command.command_id)
+        active_job = {}
+        try:
+            active_job = self._runtime_launcher.load_active_job(command.account_id)
+        except Exception:
+            active_job = {}
+        runtime_owner_token = str(active_job.get("runtime_owner_token") or "").strip()
+        try:
+            runtime_generation = int(active_job.get("runtime_generation") or 0)
+        except Exception:
+            runtime_generation = 0
+        enriched_request.setdefault("runtime_owner_token", runtime_owner_token)
+        enriched_request.setdefault("runtime_generation", runtime_generation)
+        decision = guard.validate_command(
+            command.command_type.value,
+            basket_count=int(enriched_request.get("basket_count") or 0),
+            idempotency_key=str(enriched_request.get("idempotency_key") or ""),
+        )
         if not decision.allowed:
             raise RuntimeError(decision.reason)
         session = MT5SlotSession(
@@ -2102,16 +2253,18 @@ class SlotManager:
             account_id=record.account_id,
             deployment_id=record.deployment_id,
             binding_snapshot=record.binding.to_dict() if record.binding else {},
+            runtime_owner_token=runtime_owner_token,
+            runtime_generation=runtime_generation,
         )
         publish_event_type = True
         if command.command_type == CommandType.PLACE_ORDER:
-            result = self._execution_adapter.place_order(session, request)
+            result = self._execution_adapter.place_order(session, enriched_request)
             event_type = EventType.ORDER_SENT if result.accepted else EventType.ORDER_REJECTED
         elif command.command_type == CommandType.MODIFY_ORDER:
-            result = self._execution_adapter.modify_order(session, request)
+            result = self._execution_adapter.modify_order(session, enriched_request)
             event_type = EventType.ORDER_SENT if result.accepted else EventType.ORDER_REJECTED
         elif command.command_type == CommandType.CLOSE_ORDER:
-            result = self._execution_adapter.close_order(session, request)
+            result = self._execution_adapter.close_order(session, enriched_request)
             event_type = EventType.ORDER_FILLED if result.accepted else EventType.ORDER_REJECTED
         else:
             if self._state_sync is not None:
@@ -2130,6 +2283,8 @@ class SlotManager:
         response_payload.setdefault("slot_id", slot_contract_id(record.slot_id))
         response_payload.setdefault("runner_state", record.state.value)
         response_payload.setdefault("control_plane_state", slot_control_plane_state(record.state))
+        response_payload.setdefault("runtime_generation", runtime_generation)
+        response_payload.setdefault("runtime_owner_token_present", bool(runtime_owner_token))
         if hasattr(result, "accepted"):
             response_payload.setdefault("accepted", bool(result.accepted))
         if publish_event_type:
@@ -2157,16 +2312,21 @@ class SlotManager:
                 if record.state not in {SlotState.PREPARING, SlotState.ACTIVE, SlotState.DEGRADED}:
                     continue
                 pid = record.worker_pid
-                if not pid:
+                if not pid and record.state == SlotState.PREPARING:
                     continue
                 adapter_pid = int(record.metadata.get("adapter_pid") or 0)
                 worker_alive = bool(pid and self._process_manager.is_process_running(pid))
                 adapter_alive = bool(adapter_pid and self._process_manager.is_process_running(adapter_pid))
-                if worker_alive and (not adapter_pid or adapter_alive):
-                    continue
-                reason = "worker_missing"
-                if worker_alive and adapter_pid and not adapter_alive:
+                terminal_pids = terminal_pids_for_path(record.terminal_path) if record.terminal_path else []
+                if len(terminal_pids) > 1:
+                    reason = "duplicate_slot_terminal"
+                    record.metadata["duplicate_terminal_pids"] = terminal_pids
+                elif worker_alive and adapter_pid and not adapter_alive:
                     reason = "adapter_missing"
+                elif worker_alive and (not adapter_pid or adapter_alive):
+                    continue
+                else:
+                    reason = "worker_missing"
                 machine = self._machine(record)
                 if record.state == SlotState.DEGRADED:
                     machine.transition(

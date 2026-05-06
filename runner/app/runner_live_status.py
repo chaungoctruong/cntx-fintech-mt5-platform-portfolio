@@ -171,7 +171,7 @@ def _infer_target_session_id(roots: list[Path] | None = None) -> int | None:
 
 
 def _policy_target_session_id(roots: list[Path] | None = None) -> int | None:
-    for name in ("CNTX_MT5_TARGET_SESSION_ID",):
+    for name in ("CNTX_MT5_TARGET_SESSION_ID", "RUNNER_MT5_REQUIRED_SESSION_ID"):
         value = _normalize_target_session_id(os.getenv(name))
         if value is not None:
             return value
@@ -191,6 +191,9 @@ def _policy_target_session_id(roots: list[Path] | None = None) -> int | None:
         value = _normalize_target_session_id((payload or {}).get("target_session_id"))
         if value is not None:
             return value
+
+    if str(os.getenv("RUNNER_MT5_FORCE_SESSION1", "1") or "1").strip().lower() in {"1", "true", "yes", "on"}:
+        return 1
 
     current = _normalize_target_session_id(_current_process_session_id())
     if current is not None and current > 0:

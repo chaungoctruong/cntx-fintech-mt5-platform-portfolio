@@ -89,6 +89,10 @@ class WorkerManagedMT5Adapter:
                 pid_int = int(pid) if pid not in (None, "") else record.worker_pid
                 terminal_path = str(data.get("terminal_path") or record.terminal_path or "").strip()
                 if last_state == "running":
+                    try:
+                        runtime_generation = int(data.get("runtime_generation") or 0)
+                    except Exception:
+                        runtime_generation = 0
                     return MT5SlotSession(
                         slot_id=record.slot_id,
                         terminal_path=terminal_path,
@@ -96,6 +100,8 @@ class WorkerManagedMT5Adapter:
                         account_id=record.account_id,
                         deployment_id=record.deployment_id,
                         binding_snapshot=record.binding.to_dict() if record.binding else {},
+                        runtime_owner_token=str(data.get("runtime_owner_token") or "").strip(),
+                        runtime_generation=runtime_generation,
                     )
                 if last_state.startswith("fatal_"):
                     raise RuntimeError(f"slot_bootstrap_failed:{last_state}")
@@ -121,21 +127,42 @@ class WorkerManagedMT5Adapter:
 
     def place_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
         try:
-            result = self._bridge.request(session.slot_id, "PLACE_ORDER", session=session, request_payload=request)
+            result = self._bridge.request(
+                session.slot_id,
+                "PLACE_ORDER",
+                session=session,
+                request_payload=request,
+                trace_id=str(request.get("trace_id") or ""),
+                command_id=str(request.get("command_id") or ""),
+            )
             return MT5OrderResult(result.accepted, reason=result.reason, payload=dict(result.payload or {}))
         except Exception as exc:
             return self._unsupported(str(exc))
 
     def modify_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
         try:
-            result = self._bridge.request(session.slot_id, "MODIFY_ORDER", session=session, request_payload=request)
+            result = self._bridge.request(
+                session.slot_id,
+                "MODIFY_ORDER",
+                session=session,
+                request_payload=request,
+                trace_id=str(request.get("trace_id") or ""),
+                command_id=str(request.get("command_id") or ""),
+            )
             return MT5OrderResult(result.accepted, reason=result.reason, payload=dict(result.payload or {}))
         except Exception as exc:
             return self._unsupported(str(exc))
 
     def close_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
         try:
-            result = self._bridge.request(session.slot_id, "CLOSE_ORDER", session=session, request_payload=request)
+            result = self._bridge.request(
+                session.slot_id,
+                "CLOSE_ORDER",
+                session=session,
+                request_payload=request,
+                trace_id=str(request.get("trace_id") or ""),
+                command_id=str(request.get("command_id") or ""),
+            )
             return MT5OrderResult(result.accepted, reason=result.reason, payload=dict(result.payload or {}))
         except Exception as exc:
             return self._unsupported(str(exc))

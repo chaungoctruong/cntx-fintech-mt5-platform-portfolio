@@ -98,14 +98,102 @@ def normalize_order_type(mt5_module, raw: Any) -> tuple[int | None, str]:
     return mapping.get(text), text
 
 
+def _trace_comment(payload: dict[str, Any], default: str) -> str:
+    raw = str(payload.get("comment") or default).strip() or default
+    command_id = str(payload.get("command_id") or payload.get("idempotency_key") or "").strip()
+    deployment_id = str(payload.get("deployment_id") or "").strip()
+    suffix = ""
+    if command_id or deployment_id:
+        suffix = "|%s|%s" % (command_id[:8], deployment_id[:8])
+    return (raw + suffix)[:31]
+
+
+def _require_command_id(payload: dict[str, Any]) -> tuple[bool, str]:
+    if str(payload.get("command_id") or payload.get("idempotency_key") or "").strip():
+        return True, ""
+    return False, "missing_command_id"
+
+
+def _validate_symbol_policy(symbol: str, payload: dict[str, Any]) -> tuple[bool, str]:
+    allowed = payload.get("allowed_symbols")
+    if allowed is None:
+        allowed = payload.get("symbols_allowed")
+    if allowed is None:
+        return True, ""
+    if isinstance(allowed, str):
+        raw_items = allowed.replace(";", ",").split(",")
+    else:
+        raw_items = list(allowed or [])
+    symbols = {str(item or "").strip().upper() for item in raw_items if str(item or "").strip()}
+    if symbols and symbol.upper() not in symbols:
+        return False, "symbol_not_allowed"
+    return True, ""
+
+
+def _validate_volume_policy(volume: float, payload: dict[str, Any]) -> tuple[bool, str]:
+    try:
+        max_volume = float(payload.get("max_volume") or payload.get("max_lot") or 0.0)
+    except Exception:
+        max_volume = 0.0
+    if max_volume > 0.0 and volume > max_volume:
+        return False, "volume_limit_exceeded"
+    return True, ""
+
+
+def _validate_magic(payload: dict[str, Any]) -> tuple[bool, str]:
+    try:
+        magic = int(payload.get("magic") or 0)
+    except Exception:
+        magic = 0
+    if magic <= 0:
+        return False, "missing_magic"
+    return True, ""
+
+
+def _payload_magic(payload: dict[str, Any]) -> int:
+    try:
+        return int(payload.get("magic") or 0)
+    except Exception:
+        return 0
+
+
+def _validate_position_magic(position: Any, payload: dict[str, Any]) -> tuple[bool, str]:
+    expected = _payload_magic(payload)
+    try:
+        actual = int(getattr(position, "magic", 0) or 0)
+    except Exception:
+        actual = 0
+    if actual > 0 and expected > 0 and actual != expected:
+        return False, "position_magic_mismatch"
+    return True, ""
+
+
 def place_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    ok, reason = _require_command_id(payload)
+    if not ok:
+        return False, reason, {}
     order_type, normalized = normalize_order_type(mt5_module, payload.get("type") or payload.get("side"))
     if order_type is None:
         return False, "unsupported_order_type", {}
     symbol = str(payload.get("symbol") or "").strip()
-    volume = float(payload.get("volume") or 0.0)
+    try:
+        volume = float(payload.get("volume") or 0.0)
+    except Exception:
+        volume = 0.0
     if not symbol or volume <= 0:
         return False, "missing_symbol_or_volume", {}
+    ok, reason = _validate_symbol_policy(symbol, payload)
+    if not ok:
+        return False, reason, {}
+    ok, reason = _validate_volume_policy(volume, payload)
+    if not ok:
+        return False, reason, {}
+    ok, reason = _validate_magic(payload)
+    if not ok:
+        return False, reason, {}
+    if str(payload.get("require_sl_tp") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        if float(payload.get("sl") or 0.0) <= 0.0 or float(payload.get("tp") or 0.0) <= 0.0:
+            return False, "missing_required_sl_tp", {}
     if getattr(mt5_module, "symbol_select", None):
         try:
             mt5_module.symbol_select(symbol, True)
@@ -125,7 +213,7 @@ def place_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[st
         "tp": float(payload.get("tp") or 0.0),
         "deviation": int(payload.get("deviation") or 20),
         "magic": int(payload.get("magic") or 0),
-        "comment": str(payload.get("comment") or "cntx-runner"),
+        "comment": _trace_comment(payload, "cntx-runner"),
         "type_time": int(payload.get("type_time") or getattr(mt5_module, "ORDER_TIME_GTC", 0)),
         "type_filling": int(payload.get("type_filling") or getattr(mt5_module, "ORDER_FILLING_IOC", 1)),
     }
@@ -138,15 +226,33 @@ def place_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[st
 
 
 def modify_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    ok, reason = _require_command_id(payload)
+    if not ok:
+        return False, reason, {}
+    ok, reason = _validate_magic(payload)
+    if not ok:
+        return False, reason, {}
     target = int(payload.get("position") or payload.get("ticket") or 0)
     if target <= 0:
         return False, "missing_ticket", {}
+    positions = list(mt5_module.positions_get(ticket=target) or [])
+    if not positions:
+        return False, "position_not_found", {}
+    position = positions[0]
+    symbol = str(getattr(position, "symbol", "") or payload.get("symbol") or "").strip()
+    ok, reason = _validate_symbol_policy(symbol, payload)
+    if not ok:
+        return False, reason, {}
+    ok, reason = _validate_position_magic(position, payload)
+    if not ok:
+        return False, reason, {}
     request = {
         "action": getattr(mt5_module, "TRADE_ACTION_SLTP", 6),
         "position": target,
         "sl": float(payload.get("sl") or 0.0),
         "tp": float(payload.get("tp") or 0.0),
-        "comment": str(payload.get("comment") or "cntx-runner-modify"),
+        "magic": int(payload.get("magic") or 0),
+        "comment": _trace_comment(payload, "cntx-modify"),
     }
     result = mt5_module.order_send(request)
     if result is None:
@@ -157,6 +263,12 @@ def modify_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[s
 
 
 def close_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    ok, reason = _require_command_id(payload)
+    if not ok:
+        return False, reason, {}
+    ok, reason = _validate_magic(payload)
+    if not ok:
+        return False, reason, {}
     target = int(payload.get("position") or payload.get("ticket") or 0)
     if target <= 0:
         return False, "missing_position", {}
@@ -166,6 +278,17 @@ def close_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[st
     position = positions[0]
     symbol = str(getattr(position, "symbol", "") or payload.get("symbol") or "").strip()
     volume = float(payload.get("volume") or getattr(position, "volume", 0.0) or 0.0)
+    if not symbol or volume <= 0.0:
+        return False, "missing_symbol_or_volume", {}
+    ok, reason = _validate_symbol_policy(symbol, payload)
+    if not ok:
+        return False, reason, {}
+    ok, reason = _validate_volume_policy(volume, payload)
+    if not ok:
+        return False, reason, {}
+    ok, reason = _validate_position_magic(position, payload)
+    if not ok:
+        return False, reason, {}
     pos_type = int(getattr(position, "type", 0))
     close_type = getattr(mt5_module, "ORDER_TYPE_SELL", 1) if pos_type == getattr(mt5_module, "ORDER_TYPE_BUY", 0) else getattr(mt5_module, "ORDER_TYPE_BUY", 0)
     side = "sell" if close_type == getattr(mt5_module, "ORDER_TYPE_SELL", 1) else "buy"
@@ -179,7 +302,7 @@ def close_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[st
         "price": price,
         "deviation": int(payload.get("deviation") or 20),
         "magic": int(payload.get("magic") or 0),
-        "comment": str(payload.get("comment") or "cntx-runner-close"),
+        "comment": _trace_comment(payload, "cntx-close"),
         "type_time": getattr(mt5_module, "ORDER_TIME_GTC", 0),
         "type_filling": getattr(mt5_module, "ORDER_FILLING_IOC", 1),
     }

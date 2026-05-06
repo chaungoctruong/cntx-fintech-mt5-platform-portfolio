@@ -29,6 +29,26 @@ class FileBridgeClient:
     def _write_json(self, path: Path, payload: dict[str, Any]) -> None:
         write_json_atomic(path, payload)
 
+    def _active_job_path(self, account_id: str) -> Path:
+        return self._env.active_jobs_dir().resolve() / f"{str(account_id or '').strip()}.json"
+
+    def _active_runtime_owner(self, account_id: str) -> dict[str, Any]:
+        account_id = str(account_id or "").strip()
+        if not account_id:
+            return {}
+        try:
+            data = json.loads(self._active_job_path(account_id).read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            "runtime_owner_token": str(data.get("runtime_owner_token") or "").strip(),
+            "runtime_generation": data.get("runtime_generation") or 0,
+            "deployment_id": str(data.get("deployment_id") or "").strip(),
+            "slot_id": str(data.get("slot_id") or "").strip(),
+        }
+
     def request(
         self,
         slot_id: str,
@@ -45,12 +65,21 @@ class FileBridgeClient:
         resp_dir = self._env.execution_responses_dir(slot_id)
         req_path = req_dir / f"{request_id}.json"
         resp_path = resp_dir / f"{request_id}.json"
+        active_owner = self._active_runtime_owner(session.account_id if session else "")
+        runtime_owner_token = str(
+            active_owner.get("runtime_owner_token")
+            or (session.runtime_owner_token if session else "")
+            or ""
+        ).strip()
+        runtime_generation = active_owner.get("runtime_generation") or (session.runtime_generation if session else 0)
         payload = {
             "request_id": request_id,
             "command_type": str(command_type or "").upper(),
             "slot_id": str(slot_id or "").strip(),
             "trace_id": str(trace_id or "").strip(),
             "command_id": str(command_id or "").strip(),
+            "runtime_owner_token": runtime_owner_token,
+            "runtime_generation": runtime_generation,
             "created_at": time.time(),
             "expires_at": time.time() + float(timeout_sec or self._timeout_sec),
             "payload": dict(request_payload or {}),
@@ -61,6 +90,8 @@ class FileBridgeClient:
                 "account_id": session.account_id if session else "",
                 "deployment_id": session.deployment_id if session else "",
                 "binding_snapshot": dict(session.binding_snapshot or {}) if session else {},
+                "runtime_owner_token": runtime_owner_token,
+                "runtime_generation": runtime_generation,
             },
         }
         self._write_json(req_path, payload)

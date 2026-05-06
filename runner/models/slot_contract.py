@@ -138,6 +138,7 @@ def _available_for_new_account(
     now: float | None = None,
     require_resident_worker_for_start: bool = True,
     resident_worker_freshness_sec: float = 120.0,
+    clean_slot_start_allowed: bool = False,
 ) -> bool:
     observed_at = float(now if now is not None else time.time())
     if slot_control_plane_state(record.state) != "ready":
@@ -158,6 +159,8 @@ def _available_for_new_account(
         resident_worker_freshness_sec=resident_worker_freshness_sec,
     ):
         return False
+    if bool(clean_slot_start_allowed):
+        return True
     # PRODUCT LOCK: a Windows MT5 runtime slot is not available just because
     # the folder exists or MT5 can be opened. START_BOT for Python/MT5 runtimes
     # requires a slot that has already passed the worker-owned IPC_READY gate.
@@ -177,6 +180,7 @@ def _start_block_reason(
     now: float | None = None,
     require_resident_worker_for_start: bool = True,
     resident_worker_freshness_sec: float = 120.0,
+    clean_slot_start_allowed: bool = False,
 ) -> str:
     observed_at = float(now if now is not None else time.time())
     if slot_control_plane_state(record.state) != "ready":
@@ -197,6 +201,8 @@ def _start_block_reason(
         return resident_reason
     if bool(record.metadata.get("ipc_ready", False)) or _reusable_ready_without_ipc(record):
         return ""
+    if bool(clean_slot_start_allowed):
+        return ""
     return "slot_not_ipc_ready"
 
 
@@ -207,6 +213,7 @@ def slot_inventory_entry(
     recent_recovery_window_sec: float = 180.0,
     require_resident_worker_for_start: bool = True,
     resident_worker_freshness_sec: float = 120.0,
+    clean_slot_start_allowed: bool = False,
 ) -> dict[str, Any]:
     observed_at = float(now if now is not None else time.time())
     liveness = dict(record.metadata.get("mt5_liveness") or {})
@@ -255,13 +262,17 @@ def slot_inventory_entry(
         now=observed_at,
         require_resident_worker_for_start=require_resident_worker_for_start,
         resident_worker_freshness_sec=resident_worker_freshness_sec,
+        clean_slot_start_allowed=clean_slot_start_allowed,
     )
     available_for_new_account = _available_for_new_account(
         record,
         now=observed_at,
         require_resident_worker_for_start=require_resident_worker_for_start,
         resident_worker_freshness_sec=resident_worker_freshness_sec,
+        clean_slot_start_allowed=clean_slot_start_allowed,
     )
+    if clean_slot_start_allowed and "python_mt5_clean_start" not in supported_runtime_adapters:
+        supported_runtime_adapters.append("python_mt5_clean_start")
     return {
         "slot_id": slot_contract_id(record.slot_id),
         "storage_slot_id": slot_storage_id(record.slot_id),

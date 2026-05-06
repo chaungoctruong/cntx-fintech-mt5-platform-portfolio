@@ -1922,6 +1922,11 @@ def run_bot(
                 account_id=profile_id,
                 log=log,
                 stop_event=stop_hb,
+                deployment_id=str(job.get("deployment_id") or ""),
+                expected_login=str(job.get("account_login") or job.get("login") or ""),
+                expected_server=str(job.get("account_server") or job.get("server") or ""),
+                runtime_owner_token=str(job.get("runtime_owner_token") or os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or ""),
+                runtime_generation=job.get("runtime_generation") or os.getenv("RUNNER_RUNTIME_GENERATION"),
             )
             log.info(
                 "[WORKER_EXEC_BRIDGE] enabled profile_id=%s slot_id=%s attached_terminal=%s",

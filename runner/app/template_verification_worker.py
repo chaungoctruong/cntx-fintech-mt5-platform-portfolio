@@ -544,40 +544,9 @@ def _is_worker_owned_verify_terminal_path(terminal_path: str) -> bool:
 
 
 def _stop_exact_terminal(terminal_path: str, *, timeout_sec: float = 3.0) -> list[int]:
-    if psutil is None or not terminal_path:
-        return []
-    try:
-        target = str(Path(terminal_path).resolve()).lower()
-    except Exception:
-        return []
-    procs = []
-    for proc in psutil.process_iter(attrs=["pid", "name", "exe"]):
-        try:
-            if str(proc.info.get("name") or "").lower() != "terminal64.exe":
-                continue
-            exe = str(proc.info.get("exe") or "")
-            if exe and str(Path(exe).resolve()).lower() == target:
-                procs.append(proc)
-        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-            continue
-    stopped: list[int] = []
-    for proc in procs:
-        try:
-            stopped.append(int(proc.pid))
-            proc.terminate()
-        except Exception:
-            pass
-    deadline = time.monotonic() + max(0.2, float(timeout_sec))
-    for proc in procs:
-        remaining = max(0.1, deadline - time.monotonic())
-        try:
-            proc.wait(timeout=remaining)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-    return stopped
+    from runner.app.shared.terminal_process import kill_exact_terminal_path
+
+    return kill_exact_terminal_path(terminal_path, timeout_sec=timeout_sec)
 
 
 def _verify_template_with_terminal_log(env: RunnerEnv, request: dict[str, Any], job_id: str) -> dict[str, Any]:

@@ -148,6 +148,11 @@ def _perform_soft_detach_cleanup(
         and not bool(getattr(cfg, "kill_terminal_on_stop", False))
         and not bool(getattr(cfg, "kill_terminal_on_detach", False))
     )
+    kill_mt5_for_stop_bot = (
+        requested_cmd_type == "stop_bot"
+        and bool(getattr(cfg, "kill_terminal_on_stop", False))
+        and not slot_is_always_on
+    )
     use_kill = (
         requested_cmd_type == "disconnect_account"
         or bool(getattr(cfg, "kill_terminal_on_detach", False))
@@ -208,6 +213,92 @@ def _perform_soft_detach_cleanup(
                 slot_release_mode="terminal_only",
                 command_meta=command_meta,
                 message="bot_worker_stopped_mt5_kept",
+            )
+        finally:
+            _cleanup_signal_file()
+        return True
+
+    if kill_mt5_for_stop_bot:
+        try:
+            from shared.execution_artifacts import clear_slot_execution_artifacts
+            from shared.terminal_process import assert_no_terminal_for_path, kill_exact_terminal_path
+        except Exception:
+            from runner.app.shared.execution_artifacts import clear_slot_execution_artifacts
+            from runner.app.shared.terminal_process import assert_no_terminal_for_path, kill_exact_terminal_path
+
+        started = time.time()
+        if mt5:
+            try:
+                mt5.shutdown()
+                log.info("[STOP_BOT] mt5.shutdown detached worker IPC slot_id=%s", slot_id)
+            except Exception as e:
+                log.debug("[STOP_BOT] mt5.shutdown err=%s", e)
+        log.info(
+            "[SLOT_TERMINAL_KILL_BEGIN] runner_id=%s slot_id=%s account_id=%s deployment_id=%s command_id=%s trace_id=%s terminal_path=%s reason=stop_bot",
+            os.getenv("RUNNER_ID", os.getenv("NODE_ID", "")),
+            slot_id,
+            command_meta.get("account_id") or command_meta.get("profile_id") or profile_id,
+            command_meta.get("deployment_id"),
+            command_meta.get("cmd_id"),
+            command_meta.get("trace_id"),
+            terminal_path,
+        )
+        killed_pids = kill_exact_terminal_path(terminal_path)
+        terminal_gone = assert_no_terminal_for_path(terminal_path)
+        try:
+            clear_slot_execution_artifacts(cfg, slot_id)
+            log.info(
+                "[SLOT_ARTIFACT_CLEANUP_DONE] runner_id=%s slot_id=%s account_id=%s deployment_id=%s command_id=%s trace_id=%s terminal_path=%s reason=stop_bot",
+                os.getenv("RUNNER_ID", os.getenv("NODE_ID", "")),
+                slot_id,
+                command_meta.get("account_id") or command_meta.get("profile_id") or profile_id,
+                command_meta.get("deployment_id"),
+                command_meta.get("cmd_id"),
+                command_meta.get("trace_id"),
+                terminal_path,
+            )
+        except Exception as e:
+            log.debug("[SLOT_ARTIFACT_CLEANUP] execution artifacts clear failed slot=%s err=%s", slot_id, e)
+        try:
+            _clear_warm_registry_file(cfg, _slot_key_from_id(slot_id), log)
+        except Exception:
+            pass
+        duration_ms = int((time.time() - started) * 1000)
+        log.info(
+            "[SLOT_TERMINAL_KILL_DONE] runner_id=%s slot_id=%s account_id=%s deployment_id=%s command_id=%s trace_id=%s terminal_path=%s killed_pids=%s terminal_gone=%s duration_ms=%s reason=stop_bot",
+            os.getenv("RUNNER_ID", os.getenv("NODE_ID", "")),
+            slot_id,
+            command_meta.get("account_id") or command_meta.get("profile_id") or profile_id,
+            command_meta.get("deployment_id"),
+            command_meta.get("cmd_id"),
+            command_meta.get("trace_id"),
+            terminal_path,
+            killed_pids,
+            terminal_gone,
+            duration_ms,
+        )
+        if not terminal_gone:
+            log.error(
+                "[SLOT_TERMINAL_KILL_FAILED] runner_id=%s slot_id=%s account_id=%s deployment_id=%s command_id=%s trace_id=%s terminal_path=%s reason=stop_bot",
+                os.getenv("RUNNER_ID", os.getenv("NODE_ID", "")),
+                slot_id,
+                command_meta.get("account_id") or command_meta.get("profile_id") or profile_id,
+                command_meta.get("deployment_id"),
+                command_meta.get("cmd_id"),
+                command_meta.get("trace_id"),
+                terminal_path,
+            )
+            return _fail_detach("slot_terminal_kill_failed", "terminal still running after exact-path kill")
+        try:
+            _write_detach_ack_file(
+                profile_id,
+                slot_id,
+                ok=True,
+                reason="",
+                terminal_killed=True,
+                slot_release_mode="free",
+                command_meta=command_meta,
+                message="bot_worker_stopped_mt5_killed",
             )
         finally:
             _cleanup_signal_file()

@@ -58,7 +58,7 @@ if getattr(_env, "idle_template_mode", False):
 if getattr(_env, "disable_warm_standby", False):
     log.info("[DISABLE_WARM_STANDBY] enabled â€” no idle MT5 warm workers / rehydrate skipped")
 if getattr(_env, "kill_terminal_on_stop", False):
-    log.info("[TERMINAL_KILL_CLEANUP] KILL_TERMINAL_ON_STOP=1 -> stop_bot uses hard stop path")
+    log.info("[TERMINAL_KILL_CLEANUP] RUNNER_KILL_SLOT_TERMINAL_ON_STOP=1 -> stop_bot uses exact slot terminal cleanup")
 
 try:
     if getattr(_env, "disable_warm_standby", False):
@@ -158,21 +158,24 @@ def _interactive_ready_slots() -> list[str]:
 
 
 def _maybe_kill_slot_terminal(terminal_path: str, reason: str) -> None:
-    """Product policy: never kill slot MT5 from orchestrator cleanup paths."""
+    """Kill only the exact slot terminal path when clean-slot policy is enabled."""
     tp = (terminal_path or "").strip()
     if not tp:
         return
     try:
-        p = Path(tp)
-        slot_dir = str(p.parent.resolve()) if p.name.lower() == "terminal64.exe" else ""
-    except Exception:
-        slot_dir = ""
-    log.info(
-        "[TERMINAL_PRESERVE_CLEANUP] orchestrator terminal kill skipped reason=%s terminal_path=%s slot_dir=%s",
-        reason,
-        terminal_path,
-        slot_dir,
-    )
+        from runner.app.shared.terminal_process import kill_exact_terminal_path, terminal_pids_for_path
+
+        killed_pids = kill_exact_terminal_path(tp)
+        remaining_pids = terminal_pids_for_path(tp)
+        log.info(
+            "[SLOT_TERMINAL_KILL] source=job_watcher reason=%s terminal_path=%s killed_pids=%s remaining_pids=%s",
+            reason,
+            tp,
+            killed_pids,
+            remaining_pids,
+        )
+    except Exception as exc:
+        log.warning("[SLOT_TERMINAL_KILL_FAILED] source=job_watcher reason=%s terminal_path=%s err=%s", reason, tp, exc)
 
 
 def _csv_slot_set(value: Any) -> set[str]:
@@ -2001,7 +2004,7 @@ def run_job_watcher(poll_sec: float = 1.0) -> None:
             hard_stop_files: list[tuple[Path, str]] = []
             start_files = []
 
-            use_soft = getattr(_env, "stop_bot_use_soft_detach", True) and not getattr(_env, "kill_terminal_on_stop", False)
+            use_soft = getattr(_env, "stop_bot_use_soft_detach", True)
 
             for f in files:
                 parse_failed = False

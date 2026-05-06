@@ -21,6 +21,8 @@ class MT5SlotSession:
     account_id: str
     deployment_id: str
     binding_snapshot: dict[str, Any] = field(default_factory=dict)
+    runtime_owner_token: str = ""
+    runtime_generation: int = 0
 
 
 class SlotExecutionAdapter(Protocol):
