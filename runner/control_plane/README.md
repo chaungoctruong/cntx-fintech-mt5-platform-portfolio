@@ -80,6 +80,10 @@ Quét catalog bot từ thư mục bot-trading:
 - Trả danh sách bot/codes/names cho registration + heartbeat.
 - Hỗ trợ exclude bot theo cấu hình.
 
+Manifest-only registry note:
+- Khi `BOT_TRADING_ROOT` tro toi `bot-runner` hoac root co `_catalog_policy.json`, scanner chay manifest-only: chi direct child co `bot_manifest.json` hop le moi duoc report.
+- Thu muc bat dau bang `_` hoac `.` nhu `_templates/` khong duoc scan thanh bot.
+
 ---
 
 ### `__init__.py`

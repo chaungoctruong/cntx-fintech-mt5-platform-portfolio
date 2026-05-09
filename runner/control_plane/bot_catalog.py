@@ -11,7 +11,10 @@ _MANIFEST_NAMES = (
     "bot_manifest.json",
     "manifest.json",
 )
+_STRICT_MANIFEST_NAMES = ("bot_manifest.json",)
 _SECRET_KEY_PARTS = ("password", "secret", "token", "api_key", "apikey", "private_key")
+_ROOT_POLICY_NAME = "_catalog_policy.json"
+_SKIP_DIR_NAMES = {"__pycache__", "node_modules", "venv", ".venv"}
 
 
 def parse_excluded_bots(value: Any) -> set[str]:
@@ -39,15 +42,19 @@ def bot_identifier_excluded(values: Any, excluded_bots: Any) -> bool:
 
 
 def discover_bot_catalog(root: str | Path, *, enabled: bool = True, excluded_bots: Any = None) -> dict[str, Any]:
-    """Scan bot-trading packages without importing or executing bot code."""
+    """Scan bot package metadata without importing or executing bot code."""
     root_path = Path(root).expanduser()
     excluded = parse_excluded_bots(excluded_bots)
+    policy = _read_root_policy(root_path)
+    strict_registry = _strict_registry_mode(root_path, policy)
     result: dict[str, Any] = {
-        "source": "bot-trading",
+        "source": "disk" if strict_registry else "bot-trading",
         "root_name": root_path.name,
         "count": 0,
         "bots": [],
     }
+    if strict_registry:
+        result["registry_mode"] = "manifest_only"
     if excluded:
         result["excluded_bots"] = sorted(excluded)
     if not enabled:
@@ -65,9 +72,14 @@ def discover_bot_catalog(root: str | Path, *, enabled: bool = True, excluded_bot
     for child in sorted(root_path.iterdir(), key=lambda item: item.name.lower()):
         if not child.is_dir():
             continue
-        if child.name.startswith(".") or child.name in {"__pycache__", "node_modules", "venv", ".venv"}:
+        if child.name.startswith((".", "_")) or child.name in _SKIP_DIR_NAMES:
             continue
-        entry = _build_bot_entry(root_path, child)
+        entry = _build_bot_entry(
+            root_path,
+            child,
+            manifest_required=strict_registry,
+            manifest_names=_STRICT_MANIFEST_NAMES if strict_registry else _MANIFEST_NAMES,
+        )
         if entry and _bot_entry_excluded(entry, excluded):
             continue
         if entry:
@@ -113,12 +125,22 @@ def bot_catalog_payload_fields(catalog: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _build_bot_entry(root: Path, package_dir: Path) -> dict[str, Any] | None:
-    metadata = _read_manifest(package_dir)
+def _build_bot_entry(
+    root: Path,
+    package_dir: Path,
+    *,
+    manifest_required: bool = False,
+    manifest_names: tuple[str, ...] = _MANIFEST_NAMES,
+) -> dict[str, Any] | None:
+    metadata = _read_manifest(package_dir, manifest_names=manifest_names)
+    if manifest_required and not metadata:
+        return None
     bootstrap = _read_bootstrap_metadata(package_dir / "app" / "bootstrap.py")
     merged = {**metadata, **bootstrap}
 
-    bot_id = _string(merged.get("bot_id") or merged.get("id") or merged.get("bot_code") or package_dir.name)
+    bot_id = _string(merged.get("bot_id") or merged.get("id") or merged.get("bot_code"))
+    if not bot_id and not manifest_required:
+        bot_id = _string(package_dir.name)
     if not bot_id:
         return None
     bot_name = _string(merged.get("bot_name") or merged.get("name") or bot_id)
@@ -143,6 +165,10 @@ def _build_bot_entry(root: Path, package_dir: Path) -> dict[str, Any] | None:
         "entrypoint": entrypoint,
         "config_path": config_path,
         "profile_class": profile_class,
+        "bot_type": _string(merged.get("bot_type")),
+        "execution_owner": _string(merged.get("execution_owner")),
+        "windows_role": _string(merged.get("windows_role")),
+        "tradingview_webhook_owner": _string(merged.get("tradingview_webhook_owner")),
         "strategy_tags": strategy_tags,
         "resource_hints": resource_hints,
         "package_dir": relative_path,
@@ -163,8 +189,8 @@ def _bot_entry_excluded(entry: dict[str, Any], excluded: set[str]) -> bool:
     return bot_identifier_excluded(values, excluded)
 
 
-def _read_manifest(package_dir: Path) -> dict[str, Any]:
-    for name in _MANIFEST_NAMES:
+def _read_manifest(package_dir: Path, *, manifest_names: tuple[str, ...] = _MANIFEST_NAMES) -> dict[str, Any]:
+    for name in manifest_names:
         path = package_dir / name
         if not path.is_file():
             continue
@@ -176,6 +202,26 @@ def _read_manifest(package_dir: Path) -> dict[str, Any]:
             continue
         return {**_safe_mapping(data), "manifest_source": name}
     return {}
+
+
+def _read_root_policy(root_path: Path) -> dict[str, Any]:
+    path = root_path / _ROOT_POLICY_NAME
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _strict_registry_mode(root_path: Path, policy: dict[str, Any]) -> bool:
+    if root_path.name.casefold() == "bot-runner":
+        return True
+    value = policy.get("manifest_required")
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _read_bootstrap_metadata(path: Path) -> dict[str, Any]:
