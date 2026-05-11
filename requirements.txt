@@ -1,3 +1,18 @@
+# Golden Windows MT5 runner dependency lock.
+# Verified on: 2026-05-09
+# Python: 3.12.10
+# pip: 25.0.1
+# Install with:
+#   .\.venv\Scripts\python.exe -m pip install -r .\requirements.txt
+#
+# Windows / MT5:
+#   - metatrader5: official MetaQuotes wheel; must match Python bitness AND MT5 terminal64.exe arch.
+#     Install failures here usually mean wrong Python (32 vs 64) or non-Windows OS.
+#
+# Optional / transitive stacks (do not remove without pip dependency analysis on a staging venv):
+#   - google-* / grpc / protobuf: pulled for historical or auxiliary integrations; not all are imported
+#     directly by runner core. Treat as locked transitive surface unless audit proves unused.
+#
 annotated-types==0.7.0
 anyio==4.12.1
 async-timeout==5.0.1
@@ -47,3 +62,6 @@ typing_extensions==4.15.0
 tzdata==2025.3
 uritemplate==4.2.0
 urllib3==2.6.3
+# Optional ops tool — tools/ssh_tunnel_178.py (SSH tunnel helper). Pin verified 2026-05-11 via clean
+# Python 3.12 temp venv: `pip install paramiko` resolved to 5.0.0. Not required for node_control / slot loop.
+paramiko==5.0.0
