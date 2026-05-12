@@ -83,14 +83,19 @@ class BackendIntegratedEventPublisher:
         self._retry_thread: threading.Thread | None = None
         self._last_full_retry_scan_at = time.time()
 
-    def start(self) -> None:
-        if self._retry_thread and self._retry_thread.is_alive():
-            return
+    def _ensure_retry_thread(self) -> None:
         if not bool(self._backend_client.enabled):
+            return
+        if self._retry_thread and self._retry_thread.is_alive():
             return
         self._stop.clear()
         self._retry_thread = threading.Thread(target=self._retry_loop, daemon=True, name="runner_backend_event_retry")
         self._retry_thread.start()
+
+    def start(self) -> None:
+        if not bool(self._backend_client.enabled):
+            return
+        self._ensure_retry_thread()
 
     def stop(self) -> None:
         self._stop.set()
@@ -145,14 +150,11 @@ class BackendIntegratedEventPublisher:
                 backend_published = True
             except Exception as exc:
                 last_error = str(exc)
-                self._alert_notifier.notify_backend_delivery_failure(event, exc)
                 log.warning(
                     "backend event post failed",
                     exc_info=True,
                     extra={"event_id": event.event_id, "event_type": str(event.event_type)},
                 )
-
-        self._alert_notifier.notify_event(event)
 
         attempts = int(record.get("attempts") or 0) + 1
         published = backend_published if self._backend_client.enabled else bool(stream_published)
@@ -172,6 +174,12 @@ class BackendIntegratedEventPublisher:
             updated["next_retry_at"] = time.time() + self._retry_interval_sec
             updated["last_error"] = last_error
         self._event_store.put(event.event_id, updated)
+        try:
+            if last_error:
+                self._alert_notifier.notify_backend_delivery_failure(event, last_error)
+            self._alert_notifier.notify_event(event)
+        except Exception:
+            log.debug("backend event notifier failed event_id=%s", event.event_id, exc_info=True)
         return updated
 
     def retry_pending_once(self) -> int:
@@ -226,6 +234,7 @@ class BackendIntegratedEventPublisher:
 
     def publish_async(self, event: RunnerEvent) -> None:
         """Persist an event for retry delivery without blocking the caller on backend HTTP."""
+        self._ensure_retry_thread()
         record = self._event_store.get(event.event_id)
         if record and bool(record.get("published")):
             return
