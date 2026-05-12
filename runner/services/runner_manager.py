@@ -18,7 +18,7 @@ from runner.mt5_adapter.worker_managed import WorkerManagedMT5Adapter
 from runner.runtime_launcher.launcher import RuntimeLauncher
 from runner.schemas.commands import CommandType, RunnerCommand, is_backend_webhook_signal_bot, is_mt5_executor_only_bot
 from runner.schemas.events import EventType, RunnerEvent
-from runner.slot_manager.manager import SlotManager
+from runner.slot_manager.manager import SlotCommandResult, SlotManager
 from runner.slot_manager.state_store import SlotStateStore
 from runner.state_sync.service import StateSyncService
 from runner.models.slot_contract import slot_contract_id
@@ -144,7 +144,53 @@ class RunnerManager:
 
     def submit_and_wait(self, command: RunnerCommand, *, timeout_sec: float | None = None) -> Any:
         handle = self.submit_command(command)
-        return handle.wait(timeout_sec=timeout_sec or float(self.env.command_execution_timeout_sec))
+        try:
+            return handle.wait(timeout_sec=timeout_sec or float(self.env.command_execution_timeout_sec))
+        except TimeoutError:
+            recovered = self._recover_start_timeout(command)
+            if recovered is not None:
+                return recovered
+            raise
+
+    @staticmethod
+    def _record_matches_start_command(record: Any, command: RunnerCommand) -> bool:
+        binding = getattr(record, "binding", None)
+        if binding is None:
+            return False
+        if str(getattr(binding, "account_id", "") or getattr(record, "account_id", "") or "").strip() != str(command.account_id or "").strip():
+            return False
+        if str(command.deployment_id or "").strip():
+            deployment_id = str(getattr(binding, "deployment_id", "") or getattr(record, "deployment_id", "") or "").strip()
+            if deployment_id != str(command.deployment_id or "").strip():
+                return False
+        command_id = str(getattr(binding, "command_id", "") or "").strip()
+        return not command_id or command_id == str(command.command_id or "").strip()
+
+    def _recover_start_timeout(self, command: RunnerCommand) -> SlotCommandResult | None:
+        if command.command_type != CommandType.START_BOT:
+            return None
+        try:
+            resumed = self.slot_manager.resume_pending_starts()
+        except Exception:
+            self.log.warning(
+                "[RUNNER_MANAGER] start timeout reconcile failed command_id=%s account_id=%s deployment_id=%s",
+                command.command_id,
+                command.account_id,
+                command.deployment_id,
+                exc_info=True,
+            )
+            resumed = []
+        for record in resumed:
+            if self._record_matches_start_command(record, command):
+                self.log.warning(
+                    "[RUNNER_MANAGER] start timeout recovered command_id=%s account_id=%s deployment_id=%s slot_id=%s",
+                    command.command_id,
+                    command.account_id,
+                    command.deployment_id,
+                    record.slot_id,
+                )
+                return SlotCommandResult(record=record.clone(), message="bot_started_timeout_recovered")
+        return None
 
     def start(self) -> None:
         self.state_sync.start()

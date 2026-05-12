@@ -2056,6 +2056,7 @@ class RuntimeLauncher:
         killed_pids = kill_exact_terminal_path(terminal_path) if terminal_path else []
         remaining_pids = terminal_pids_for_path(terminal_path) if terminal_path else []
         duration_ms = int((time.time() - started) * 1000)
+        terminal_gone = not bool(remaining_pids)
         done_event_type = EventType.SLOT_TERMINAL_KILL_DONE if not remaining_pids else EventType.SLOT_TERMINAL_KILL_FAILED
         self._publish_event(
             RunnerEvent(
@@ -2064,6 +2065,7 @@ class RuntimeLauncher:
                     "terminal_path": terminal_path,
                     "killed_pids": killed_pids,
                     "remaining_pids": remaining_pids,
+                    "terminal_gone": terminal_gone,
                     "duration_ms": duration_ms,
                     "reason": reason,
                 },

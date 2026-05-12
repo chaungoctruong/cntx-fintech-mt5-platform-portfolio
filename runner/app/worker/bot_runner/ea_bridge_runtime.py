@@ -66,6 +66,20 @@ def _source_mq5() -> Path:
     return (_repo_root() / "labs" / "ea_bridge_minimal" / "mql5" / "Experts" / "CNTX" / f"{EA_NAME}.mq5").resolve()
 
 
+def _copy_prebuilt_ex5_if_fresh(source_mq5: Path, target_ex5: Path, log) -> None:
+    source_ex5 = source_mq5.with_suffix(".ex5")
+    if not source_ex5.is_file():
+        return
+    try:
+        if source_ex5.stat().st_mtime < source_mq5.stat().st_mtime:
+            return
+        target_ex5.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_ex5, target_ex5)
+        log.info("[EA_BRIDGE] copied prebuilt bridge ex5 source=%s target=%s", source_ex5, target_ex5)
+    except Exception as exc:
+        log.warning("[EA_BRIDGE] prebuilt bridge ex5 copy skipped source=%s target=%s err=%s", source_ex5, target_ex5, exc)
+
+
 def _read_text_auto(path: Path) -> str:
     raw = path.read_bytes()
     for enc in ("utf-16le", "utf-8-sig", "utf-8", "cp1252"):
@@ -250,7 +264,9 @@ def prepare_ea_bridge_slot(
     target = slot / EA_RELATIVE
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
-    _compile_mql_if_needed(slot, target, slot / EA_EX5_RELATIVE, log)
+    target_ex5 = slot / EA_EX5_RELATIVE
+    _copy_prebuilt_ex5_if_fresh(source, target_ex5, log)
+    _compile_mql_if_needed(slot, target, target_ex5, log)
     preset = _write_preset(slot, bridge_id)
     load_env(override=True)
     symbol = str(

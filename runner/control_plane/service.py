@@ -44,6 +44,8 @@ _IMMEDIATE_BACKEND_EVENT_TYPES = frozenset(
     {
         EventType.BOT_STARTED,
         EventType.BOT_STOPPED,
+        EventType.BOT_STOP_REQUESTED,
+        EventType.BOT_WORKER_STOPPED,
         EventType.COMMAND_REJECTED,
         EventType.ORDER_SENT,
         EventType.ORDER_FILLED,
@@ -51,6 +53,9 @@ _IMMEDIATE_BACKEND_EVENT_TYPES = frozenset(
         EventType.POSITION_UPDATED,
         EventType.SLOT_BROKEN,
         EventType.SLOT_DEGRADED,
+        EventType.SLOT_TERMINAL_KILL_BEGIN,
+        EventType.SLOT_TERMINAL_KILL_DONE,
+        EventType.SLOT_TERMINAL_KILL_FAILED,
         EventType.SLOT_IPC_READY,
     }
 )

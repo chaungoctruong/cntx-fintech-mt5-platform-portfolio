@@ -38,6 +38,11 @@ _BACKEND_EVENT_TYPES = frozenset(
         EventType.SLOT_BROKEN,
         EventType.RUNTIME_LOG,
         EventType.SLOT_STATE_CHANGED,
+        EventType.SLOT_TERMINAL_KILL_BEGIN,
+        EventType.SLOT_TERMINAL_KILL_DONE,
+        EventType.SLOT_TERMINAL_KILL_FAILED,
+        EventType.BOT_STOP_REQUESTED,
+        EventType.BOT_WORKER_STOPPED,
         EventType.COMMAND_REJECTED,
         EventType.SIGNAL_EXECUTOR_PREPARING,
         EventType.SIGNAL_EXECUTOR_READY,
@@ -50,6 +55,13 @@ _BACKEND_EVENT_TYPES = frozenset(
 
 def _string(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _log_safe_text(value: Any, limit: int = 300) -> str:
+    text = str(value or "")
+    if limit > 0:
+        text = text[:limit]
+    return text.encode("ascii", errors="backslashreplace").decode("ascii")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -285,6 +297,7 @@ class LinuxBackendClient:
                 body_text = exc.read().decode("utf-8", errors="ignore")
             except Exception:
                 body_text = ""
+            body_excerpt = _log_safe_text(body_text)
             duration_ms = int((time.monotonic() - t0) * 1000)
             log.warning(
                 "backend http %s response",
@@ -293,29 +306,30 @@ class LinuxBackendClient:
                     **log_extra,
                     "status": exc.code,
                     "duration_ms": duration_ms,
-                    "response_excerpt": body_text[:300],
+                    "response_excerpt": body_excerpt,
                     "hint": (
                         "4xx -> client/payload issue, check schema; 5xx -> backend bug or DB outage,"
                         " check backend logs for the same trace_id"
                     ),
                 },
             )
-            raise RuntimeError(f"backend_http_{exc.code}:{body_text[:300]}") from exc
+            raise RuntimeError(f"backend_http_{exc.code}:{body_excerpt}") from exc
         except error.URLError as exc:
             duration_ms = int((time.monotonic() - t0) * 1000)
+            reason_text = _log_safe_text(exc.reason)
             log.warning(
                 "backend unreachable",
                 extra={
                     **log_extra,
                     "duration_ms": duration_ms,
-                    "reason": str(exc.reason),
+                    "reason": reason_text,
                     "hint": (
                         "DNS/network/TLS failure to backend; verify backend_base_url and outbound firewall;"
                         " heartbeat queue will buffer until reachable"
                     ),
                 },
             )
-            raise RuntimeError(f"backend_unreachable:{exc.reason}") from exc
+            raise RuntimeError(f"backend_unreachable:{reason_text}") from exc
 
     def fetch_account_bundle(self, account_id: str, *, timeout_sec: float | None = None) -> dict[str, Any]:
         quoted = parse.quote(_string(account_id), safe="")
