@@ -36,6 +36,8 @@ log = logging.getLogger("runner.control_plane")
 _IN_FLIGHT_VERIFICATION_STATUSES = frozenset({"queued", "received", "slot_locked", "bundle_fetched", "running"})
 _QUEUE_STREAM_KEY_FIELD = "__runner_queue_stream_key__"
 _QUEUE_STREAM_ID_FIELD = "__runner_queue_stream_id__"
+_QUEUE_LIST_PROCESSING_KEY_FIELD = "__runner_queue_processing_key__"
+_QUEUE_LIST_RAW_FIELD = "__runner_queue_raw__"
 _EVENT_RETRY_QUICK_SCAN_LIMIT = 500
 _EVENT_RETRY_FULL_SCAN_INTERVAL_SEC = 300.0
 _IMMEDIATE_BACKEND_EVENT_TYPES = frozenset(
@@ -296,23 +298,56 @@ class RunnerControlPlaneService:
             self._env.runner_command_queue_key: "$",
             self._env.runner_verification_queue_key: "$",
         }
+        self._redis_lock = threading.Lock()
         self._redis = None
-        if redis_lib is not None:
-            try:
-                self._redis = redis_lib.from_url(
-                    self._env.redis_url,
-                    decode_responses=True,
-                    socket_connect_timeout=2,
-                    socket_timeout=2,
-                )
-            except Exception as exc:
-                log.warning("control plane redis client init failed err=%s", exc)
-                self._redis = None
+        self._redis = self._new_redis_client()
 
     @staticmethod
     def _consumer_failure_backoff_sec(consecutive_failures: int) -> float:
         failures = max(1, int(consecutive_failures or 1))
         return min(15.0, 0.5 * (2 ** (failures - 1)))
+
+    def _new_redis_client(self):
+        if redis_lib is None:
+            return None
+        try:
+            return redis_lib.from_url(
+                self._env.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=2,
+                socket_timeout=5,
+                health_check_interval=30,
+                retry_on_timeout=True,
+            )
+        except Exception as exc:
+            log.warning("control plane redis client init failed err=%s", exc)
+            return None
+
+    def _reset_redis_client(self) -> None:
+        with self._redis_lock:
+            try:
+                if self._redis is not None:
+                    self._redis.close()
+            except Exception:
+                pass
+            self._redis = self._new_redis_client()
+
+    @staticmethod
+    def _processing_queue_key(key: str) -> str:
+        return key if str(key).endswith(":processing") else f"{key}:processing"
+
+    def _recover_processing_queue(self, key: str) -> None:
+        if self._redis is None:
+            return
+        processing_key = self._processing_queue_key(key)
+        moved = 0
+        while moved < 1000:
+            raw = self._redis.rpoplpush(processing_key, key)
+            if raw is None:
+                break
+            moved += 1
+        if moved:
+            log.warning("recovered redis inflight commands source=%s processing=%s moved=%s", key, processing_key, moved)
 
     def start(self) -> None:
         if self._redis is None:
@@ -321,6 +356,8 @@ class RunnerControlPlaneService:
         if self._threads:
             return
         worker_count = max(1, int(self._env.control_plane_consumer_count))
+        self._recover_processing_queue(self._env.runner_command_queue_key)
+        self._recover_processing_queue(self._env.runner_verification_queue_key)
         self._threads = [
             threading.Thread(target=self._command_loop, daemon=True, name=f"runner_backend_command_{idx:02d}")
             for idx in range(1, worker_count + 1)
@@ -379,12 +416,14 @@ class RunnerControlPlaneService:
                 payload[_QUEUE_STREAM_ID_FIELD] = str(message_id or "")
                 return payload
             return {"payload": payload}
-        item = self._redis.brpop(key, timeout=max(1, int(timeout_sec)))
-        if not item:
+        processing_key = self._processing_queue_key(key)
+        raw = self._redis.brpoplpush(key, processing_key, timeout=max(1, int(timeout_sec)))
+        if raw is None:
             return None
-        _, raw = item
         payload = json.loads(raw)
         if isinstance(payload, dict):
+            payload[_QUEUE_LIST_PROCESSING_KEY_FIELD] = processing_key
+            payload[_QUEUE_LIST_RAW_FIELD] = raw
             return payload
         return {"payload": payload}
 
@@ -424,10 +463,20 @@ class RunnerControlPlaneService:
         payload = dict(raw or {})
         payload.pop(_QUEUE_STREAM_KEY_FIELD, None)
         payload.pop(_QUEUE_STREAM_ID_FIELD, None)
+        payload.pop(_QUEUE_LIST_PROCESSING_KEY_FIELD, None)
+        payload.pop(_QUEUE_LIST_RAW_FIELD, None)
         return payload
 
     def _delete_queue_message(self, raw: dict[str, Any]) -> None:
         if self._redis is None:
+            return
+        processing_key = str((raw or {}).get(_QUEUE_LIST_PROCESSING_KEY_FIELD) or "").strip()
+        list_raw = (raw or {}).get(_QUEUE_LIST_RAW_FIELD)
+        if processing_key and isinstance(list_raw, str):
+            try:
+                self._redis.lrem(processing_key, 1, list_raw)
+            except Exception as exc:
+                log.debug("queue processing ack failed key=%s err=%s", processing_key, exc)
             return
         key = str((raw or {}).get(_QUEUE_STREAM_KEY_FIELD) or "").strip()
         message_id = str((raw or {}).get(_QUEUE_STREAM_ID_FIELD) or "").strip()
@@ -2010,11 +2059,14 @@ class RunnerControlPlaneService:
                     consecutive_failures = 0
                     continue
                 self.handle_command_message(payload)
+                self._delete_queue_message(payload)
                 consecutive_failures = 0
             except Exception as exc:
                 consecutive_failures += 1
                 log.warning("command consumer failed err=%s", exc)
+                self._reset_redis_client()
                 if isinstance(payload, dict):
+                    clean_payload = self._strip_queue_meta(payload)
                     command_id = str(payload.get("command_id") or payload.get("id") or "").strip()
                     if command_id and self._backend_client.enabled:
                         try:
@@ -2035,7 +2087,7 @@ class RunnerControlPlaneService:
                         None,
                         str(exc),
                         command_type=str(payload.get("command_type") or ""),
-                        payload=dict(payload),
+                        payload=clean_payload,
                     )
                 if self._stop.wait(self._consumer_failure_backoff_sec(consecutive_failures)):
                     break
@@ -2062,6 +2114,7 @@ class RunnerControlPlaneService:
             except Exception as exc:
                 consecutive_failures += 1
                 log.warning("verification consumer failed err=%s", exc)
+                self._reset_redis_client()
                 if isinstance(payload, dict) and self._backend_client.enabled:
                     job_id = self._verification_job_id(payload)
                     if job_id:
