@@ -14,6 +14,14 @@ from .heartbeat import _heartbeat_extra_from_job, _heartbeat_loop
 from .slot_health import _mark_slot_unhealthy
 
 
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "on", "y"}
+
+
 def _emit_ready_or_prepared(
     job: dict[str, Any],
     profile_id: str,
@@ -49,7 +57,25 @@ def _emit_ready_or_prepared(
         "account_server": job.get("account_server") or job.get("server"),
         "status": "prepared" if prepare_only else "ready",
     }
-    _push_event(payload)
+    try:
+        _push_event(payload)
+    except Exception:
+        if log is not None:
+            log.exception(
+                "%s event publish failed",
+                event_name,
+                extra={
+                    "phase": "emit_lifecycle_event",
+                    "reason": "event_publish_failed",
+                    "event_name": event_name,
+                    "cmd_id": job.get("cmd_id"),
+                    "profile_id": profile_id,
+                    "slot_id": slot_id,
+                    "terminal_path": terminal_path,
+                    "hint": "backend HTTP unreachable or schema rejected; bot may run but UI will not show ready status",
+                },
+            )
+        raise
     if log is not None:
         log.info(
             "[RUNTIME] phase=emit_%s_dispatched cmd_id=%s profile_id=%s slot_id=%s pid=%s",
@@ -143,19 +169,34 @@ def _perform_soft_detach_cleanup(
         or command_meta.get("cmd_type")
         or "soft_detach"
     ).strip().lower()
+    signal_kill_on_stop = _truthy(command_meta.get("kill_terminal_on_stop"))
+    signal_kill_on_detach = _truthy(command_meta.get("kill_terminal_on_detach"))
+    kill_on_stop = bool(getattr(cfg, "kill_terminal_on_stop", False)) or signal_kill_on_stop
+    kill_on_detach = bool(getattr(cfg, "kill_terminal_on_detach", False)) or signal_kill_on_detach
+    if requested_cmd_type == "stop_bot":
+        log.info(
+            "[STOP_BOT] detach_cleanup_policy profile_id=%s slot_id=%s kill_on_stop=%s kill_on_detach=%s slot_is_always_on=%s signal_kill_on_stop=%s",
+            profile_id,
+            slot_id,
+            kill_on_stop,
+            kill_on_detach,
+            slot_is_always_on,
+            signal_kill_on_stop,
+        )
+
     keep_mt5_for_stop_bot = (
         requested_cmd_type == "stop_bot"
-        and not bool(getattr(cfg, "kill_terminal_on_stop", False))
-        and not bool(getattr(cfg, "kill_terminal_on_detach", False))
+        and not kill_on_stop
+        and not kill_on_detach
     )
     kill_mt5_for_stop_bot = (
         requested_cmd_type == "stop_bot"
-        and bool(getattr(cfg, "kill_terminal_on_stop", False))
+        and kill_on_stop
         and not slot_is_always_on
     )
     use_kill = (
         requested_cmd_type == "disconnect_account"
-        or bool(getattr(cfg, "kill_terminal_on_detach", False))
+        or kill_on_detach
     )
 
     def _cleanup_signal_file() -> None:

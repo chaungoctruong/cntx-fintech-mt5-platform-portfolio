@@ -16,7 +16,7 @@ from runner.event_publisher.publisher import RedisEventPublisher
 from runner.monitoring.heartbeat import HeartbeatAgent
 from runner.mt5_adapter.worker_managed import WorkerManagedMT5Adapter
 from runner.runtime_launcher.launcher import RuntimeLauncher
-from runner.schemas.commands import CommandType, RunnerCommand
+from runner.schemas.commands import CommandType, RunnerCommand, is_backend_webhook_signal_bot, is_mt5_executor_only_bot
 from runner.schemas.events import EventType, RunnerEvent
 from runner.slot_manager.manager import SlotManager
 from runner.slot_manager.state_store import SlotStateStore
@@ -148,6 +148,9 @@ class RunnerManager:
 
     def start(self) -> None:
         self.state_sync.start()
+        resumed = self.slot_manager.resume_active_state_sync()
+        if resumed:
+            self.log.warning("[RUNNER_MANAGER] resumed_active_state_sync_slots=%s", [record.slot_id for record in resumed])
         self.heartbeat_agent.start()
         self._threads = [
             threading.Thread(
@@ -209,12 +212,18 @@ class RunnerManager:
 
     def _dispatch(self, command: RunnerCommand) -> None:
         if command.command_type == CommandType.START_BOT:
+            if is_backend_webhook_signal_bot(command) and not is_mt5_executor_only_bot(command):
+                return self.slot_manager.start_signal_executor(command)
             return self.slot_manager.start_bot(command)
         if command.command_type == CommandType.STOP_BOT:
+            if self.slot_manager.has_signal_executor_binding(command):
+                return self.slot_manager.stop_signal_executor(command)
+            if is_backend_webhook_signal_bot(command) and not is_mt5_executor_only_bot(command):
+                return self.slot_manager.stop_signal_executor(command)
             return self.slot_manager.stop_bot(command)
         if command.command_type == CommandType.UPDATE_BOT_CONFIG:
             return self.slot_manager.update_bot_config(command)
-        if command.command_type in {CommandType.PLACE_ORDER, CommandType.MODIFY_ORDER, CommandType.CLOSE_ORDER, CommandType.SYNC_STATE}:
+        if command.command_type in {CommandType.PLACE_ORDER, CommandType.CLOSE_ORDER, CommandType.SYNC_STATE}:
             return self.slot_manager.route_execution_command(command, request=dict(command.payload))
         raise RuntimeError("unsupported_command")
 

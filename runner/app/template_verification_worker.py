@@ -71,15 +71,12 @@ def _force_template_worker_env() -> None:
 
 
 def _setup_logging(env: RunnerEnv) -> None:
-    log_path = (env.logs_dir / "template_verification_worker.log").resolve()
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    root = logging.getLogger()
-    if not root.handlers:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s %(levelname)s %(name)s %(message)s",
-            handlers=[logging.FileHandler(log_path, encoding="utf-8"), logging.StreamHandler()],
-        )
+    from runner.app.shared.logger import bootstrap_logging
+
+    bootstrap_logging(
+        component="template_verification_worker",
+        log_dir=env.logs_dir,
+    )
 
 
 def _process_exists(pid: int) -> bool:

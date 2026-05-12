@@ -1,5 +1,7 @@
 # Configuration manifest — Windows MT5 Runner (template)
 
+**Tiếng Việt:** mẫu manifest cấu hình (không secret) để clone server / scale node.
+
 > **Mục đích:** đóng băng “hình dạng” cấu hình production để clone server / scale node mới **không đoán mù**.  
 > **Quy tắc:** chỉ điền placeholder hoặc giá trị phi bí mật; secret/API key/password **không** ghi vào file này — lưu vault/secret manager.
 
@@ -45,7 +47,7 @@ Sao chép bảng dưới thành bản riêng (ví dụ `CONFIG_MANIFEST.<hostnam
 | **RUNNER_LABEL / RUNNER_HOST** | `<same-as-policy>` |
 | **Backend base URL** | `https://<control-plane-host>` |
 | **Redis URL (writer)** | `redis://<user>@<host>:<port>/<db>` — **không** paste password vào manifest |
-| **Command transport** | `redis_queue` / `http_poll` / `auto` |
+| **Command transport** | `redis_queue` only (see `AGENTS.md` at repo root) |
 | **Runner API prefix** | `/api/v2` (hoặc theo backend) |
 | **Health / smoke URL (optional)** | `https://<control-plane-host>/api/v2/...` hoặc path nội bộ do backend định nghĩa |
 

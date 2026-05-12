@@ -1,5 +1,7 @@
 # runner/runtime_launcher - Nhiệm vụ và luồng khởi chạy runtime
 
+Đọc chính sách repo: [`../../AGENTS.md`](../../AGENTS.md) — lệnh điều khiển bot/verification qua **Redis**; module này chỉ spawn/dừng process theo slot sau khi control plane đã quyết định.
+
 ## 1) Mục tiêu của module
 `runner/runtime_launcher` là lớp chịu trách nhiệm khởi chạy và dừng runtime bot theo slot một cách an toàn.
 

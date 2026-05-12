@@ -4,7 +4,7 @@
 `runner/services` là lớp orchestration ở mức service/process cho Windows runner.
 Module này chịu trách nhiệm:
 - Dựng và vận hành `RunnerManager` (điều phối command loop + reconcile loop).
-- Khởi động endpoint nhận lệnh nội bộ (HTTP/TCP bridge).
+- Khởi động **listener nội bộ** `command_channel` (HTTP/TCP **localhost** — xem `runner/command_channel/README.md`); đây là cổng phụ, song song với consumer Redis của control plane.
 - Điều phối lifecycle node với control-plane/registration/metrics.
 - Lập kế hoạch và thực thi recovery MT5 khi slot bị suy giảm/hỏng.
 - Hỗ trợ dựng kế hoạch chạy resident worker theo dải slot.
@@ -19,7 +19,7 @@ Nói ngắn gọn: đây là “lớp điều hành node runner” nối phần 
 - Recovery workflow cho MT5 theo liveness report.
 
 ### Ngoài phạm vi
-- Không chứa logic trade chi tiết (place/modify/close thực thi ở lớp adapter/slot manager).
+- Không chứa logic trade chi tiết (place/close thực thi ở lớp adapter/slot manager).
 - Không tự định nghĩa schema command/event (dùng từ `runner/schemas`).
 - Không thay thế control-plane API contract (chỉ tích hợp và gọi).
 
@@ -32,7 +32,7 @@ Lõi điều phối runtime:
 - Chạy nhiều worker thread cho `_command_loop`.
 - Dispatch command theo `CommandType`:
   - `START_BOT`, `STOP_BOT`, `UPDATE_BOT_CONFIG`
-  - `PLACE_ORDER`, `MODIFY_ORDER`, `CLOSE_ORDER`, `SYNC_STATE`
+  - `PLACE_ORDER`, `CLOSE_ORDER`, `SYNC_STATE`
 - Chạy `_reconcile_loop` định kỳ để:
   - resume interactive handoff/recovery còn dở
   - release sticky slot hết hạn
@@ -87,12 +87,13 @@ Export lazy `RunnerManager` cho API bề mặt của package.
 
 ## 4) Luồng vận hành điển hình
 1. Node start bằng `node_control.py`.
-2. `RunnerManager` nhận command từ HTTP listener qua TCP bridge.
-3. Command vào `AccountCommandQueue`, xử lý tuần tự theo account.
-4. `RunnerManager` dispatch xuống `SlotManager` để thực thi.
-5. Song song, reconcile loop chạy liên tục để ổn định hệ thống.
-6. Khi MT5 degraded/broken, recovery coordinator lập plan và recover.
-7. Event/metrics được phát sang control-plane và hệ thống giám sát.
+2. `RunnerControlPlaneService` đọc **Redis** → đẩy `RunnerCommand` vào `RunnerManager` (queue nội bộ theo account).
+3. **Tuỳ chọn:** `CommandListenerAPI` / `TCPMessageBridgeServer` nhận lệnh **localhost** (tooling / tích hợp nội bộ) → cùng sink vào `RunnerManager` — không thay cho Redis của control plane.
+4. Command vào `AccountCommandQueue`, xử lý tuần tự theo account.
+5. `RunnerManager` dispatch xuống `SlotManager` để thực thi.
+6. Song song, reconcile loop chạy liên tục để ổn định hệ thống.
+7. Khi MT5 degraded/broken, recovery coordinator lập plan và recover.
+8. Event/metrics được phát sang control-plane và hệ thống giám sát.
 
 ## 5) Cơ chế an toàn quan trọng
 - **Serialize theo account:** tránh race condition giữa lệnh cùng tài khoản.

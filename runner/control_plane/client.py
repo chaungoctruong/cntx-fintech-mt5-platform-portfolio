@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib import error, parse, request
@@ -9,6 +11,9 @@ from urllib import error, parse, request
 from runner.app.shared.config import RunnerEnv
 from runner.models.slot_contract import slot_contract_id
 from runner.app.shared.runner_paths import canonical_broker_name
+
+
+log = logging.getLogger("runner.control_plane.client")
 from runner.schemas.commands import (
     AccountCredentials,
     BotPackageSpec,
@@ -18,6 +23,29 @@ from runner.schemas.commands import (
     RuntimeLanguage,
 )
 from runner.schemas.events import EventType, RunnerEvent
+
+
+_BACKEND_EVENT_TYPES = frozenset(
+    {
+        EventType.HEARTBEAT,
+        EventType.BOT_STARTED,
+        EventType.BOT_STOPPED,
+        EventType.ORDER_SENT,
+        EventType.ORDER_FILLED,
+        EventType.ORDER_REJECTED,
+        EventType.POSITION_UPDATED,
+        EventType.SLOT_DEGRADED,
+        EventType.SLOT_BROKEN,
+        EventType.RUNTIME_LOG,
+        EventType.SLOT_STATE_CHANGED,
+        EventType.COMMAND_REJECTED,
+        EventType.SIGNAL_EXECUTOR_PREPARING,
+        EventType.SIGNAL_EXECUTOR_READY,
+        EventType.BOT_LISTENING,
+        EventType.SIGNAL_EXECUTOR_STOPPING,
+        EventType.SIGNAL_EXECUTOR_STOPPED,
+    }
+)
 
 
 def _string(value: Any) -> str:
@@ -213,16 +241,40 @@ class LinuxBackendClient:
         body = None
         if payload is not None:
             body = json.dumps(payload).encode("utf-8")
+        method_norm = str(method or "GET").upper()
+        url = self._url(path)
         req = request.Request(
-            self._url(path),
+            url,
             data=body,
             headers=self._headers(),
-            method=str(method or "GET").upper(),
+            method=method_norm,
         )
         timeout_value = max(0.5, float(timeout_sec if timeout_sec is not None else getattr(self._env, "backend_http_timeout_sec", 30.0) or 30.0))
+        log_extra = {
+            "phase": "backend_http",
+            "method": method_norm,
+            "path": path,
+            "url": url,
+            "body_size": 0 if body is None else len(body),
+            "timeout_sec": timeout_value,
+        }
+        # Successful HTTP calls (heartbeat, events, registration) can be frequent.
+        # Keep success at DEBUG so production INFO stays clean; bump only on failure.
+        log.debug("backend http request", extra=log_extra)
+        t0 = time.monotonic()
         try:
             with request.urlopen(req, timeout=timeout_value) as resp:
                 raw = resp.read().decode("utf-8")
+                duration_ms = int((time.monotonic() - t0) * 1000)
+                log.debug(
+                    "backend http response",
+                    extra={
+                        **log_extra,
+                        "status": getattr(resp, "status", None),
+                        "duration_ms": duration_ms,
+                        "response_size": len(raw),
+                    },
+                )
                 if not raw.strip():
                     return {}
                 data = json.loads(raw)
@@ -233,8 +285,36 @@ class LinuxBackendClient:
                 body_text = exc.read().decode("utf-8", errors="ignore")
             except Exception:
                 body_text = ""
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            log.warning(
+                "backend http %s response",
+                exc.code,
+                extra={
+                    **log_extra,
+                    "status": exc.code,
+                    "duration_ms": duration_ms,
+                    "response_excerpt": body_text[:300],
+                    "hint": (
+                        "4xx -> client/payload issue, check schema; 5xx -> backend bug or DB outage,"
+                        " check backend logs for the same trace_id"
+                    ),
+                },
+            )
             raise RuntimeError(f"backend_http_{exc.code}:{body_text[:300]}") from exc
         except error.URLError as exc:
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            log.warning(
+                "backend unreachable",
+                extra={
+                    **log_extra,
+                    "duration_ms": duration_ms,
+                    "reason": str(exc.reason),
+                    "hint": (
+                        "DNS/network/TLS failure to backend; verify backend_base_url and outbound firewall;"
+                        " heartbeat queue will buffer until reachable"
+                    ),
+                },
+            )
             raise RuntimeError(f"backend_unreachable:{exc.reason}") from exc
 
     def fetch_account_bundle(self, account_id: str, *, timeout_sec: float | None = None) -> dict[str, Any]:
@@ -255,24 +335,6 @@ class LinuxBackendClient:
 
     def fetch_runner_bootstrap(self) -> dict[str, Any]:
         return self._request("GET", f"{self._env.backend_runner_api_prefix}/bootstrap")
-
-    def claim_command(
-        self,
-        *,
-        runner_id: str,
-        slot_id: str = "",
-        command_types: list[str] | None = None,
-        wait_timeout_sec: float = 10.0,
-    ) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "runner_id": _string(runner_id),
-            "wait_timeout_sec": max(0.0, float(wait_timeout_sec or 0.0)),
-        }
-        if slot_id:
-            body["slot_id"] = slot_contract_id(slot_id)
-        if command_types:
-            body["command_types"] = [_string(item) for item in command_types if _string(item)]
-        return self._request("POST", f"{self._env.backend_runner_api_prefix}/commands/claim", payload=body)
 
     def fetch_runner_readiness(self, runner_id: str, expected_bot: str | None = None) -> dict[str, Any]:
         quoted = parse.quote(_string(runner_id), safe="")
@@ -337,6 +399,15 @@ class LinuxBackendClient:
                 timeout_sec=timeout_sec,
             )
         payload = event.model_dump(mode="json")
+        original_event_type = event.event_type
+        if original_event_type not in _BACKEND_EVENT_TYPES:
+            meta_payload = dict(payload.get("payload") or {})
+            meta_payload.setdefault("runner_event_type", original_event_type.value)
+            meta_payload.setdefault("runner_event_message", payload.get("message") or original_event_type.value)
+            payload["payload"] = meta_payload
+            payload["event_type"] = EventType.RUNTIME_LOG.value
+            if not _string(payload.get("message")):
+                payload["message"] = original_event_type.value
         payload["created_at"] = _iso_timestamp(payload.get("created_at"))
         if account_id is not None:
             payload["account_id"] = account_id

@@ -96,19 +96,20 @@ def mask_url_secret(url: str) -> str:
     return parse.urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
 
 
-def check_tcp(host: str, port: int, label: str, timeout: float) -> bool:
+def check_tcp(host: str, port: int, label: str, timeout: float, *, required: bool = True) -> bool:
+    report = fail if required else warn
     try:
         with socket.create_connection((host, port), timeout=timeout):
             ok(f"{label}: {host}:{port} reachable")
             return True
     except socket.timeout:
-        fail(f"{label}: {host}:{port} timeout")
+        report(f"{label}: {host}:{port} timeout")
     except socket.gaierror as exc:
-        fail(f"{label}: {host}:{port} DNS error: {exc}")
+        report(f"{label}: {host}:{port} DNS error: {exc}")
     except ConnectionRefusedError:
-        fail(f"{label}: {host}:{port} connection refused")
+        report(f"{label}: {host}:{port} connection refused")
     except Exception as exc:
-        fail(f"{label}: {host}:{port} {exc}")
+        report(f"{label}: {host}:{port} {exc}")
     return False
 
 
@@ -142,8 +143,8 @@ def http_probe(url: str, *, headers: dict[str, str], timeout: float) -> tuple[bo
             return True, f"HTTP {resp.status}"
     except error.HTTPError as exc:
         detail = _http_error_detail(exc)
-        if exc.code in (200, 401, 403):
-            return True, f"HTTP {exc.code}"
+        if exc.code in (401, 403):
+            return False, f"HTTP {exc.code} ({detail or 'auth_failed'})"
         # Route exists but probe resource is intentionally missing.
         if exc.code == 404 and detail and detail.lower() != "not found":
             return True, f"HTTP 404 ({detail})"
@@ -219,6 +220,7 @@ def main() -> int:
     ok(f"TEMPLATES_ROOT={env.templates_root}")
     ok(f"BACKEND_URL={env.backend_url}")
     ok(f"BACKEND_RUNNER_API_PREFIX={env.backend_runner_api_prefix}")
+    ok(f"RUNNER_TRANSPORT={getattr(env, 'runner_transport', 'redis_queue')}")
     ok(f"REDIS_URL={mask_url_secret(env.redis_url)}")
     ok(f"runner_command_queue={env.runner_command_queue_key}")
     ok(f"runner_verification_queue={env.runner_verification_queue_key}")
@@ -234,18 +236,25 @@ def main() -> int:
 
     print_header("TCP Connectivity")
     backend_host, backend_port = parse_host_port(env.backend_url, 8001)
-    redis_host, redis_port = parse_host_port(env.redis_url, 6379)
     backend_tcp = check_tcp(backend_host, backend_port, "Linux backend", args.timeout)
-    redis_tcp = check_tcp(redis_host, redis_port, "Redis", args.timeout)
-    if not (backend_tcp and redis_tcp):
+    if not backend_tcp:
         return 1
 
     print_header("Redis")
+    redis_host, redis_port = parse_host_port(env.redis_url, 6379)
+    redis_tcp = check_tcp(redis_host, redis_port, "Redis", args.timeout, required=True)
+    if not redis_tcp:
+        return 1
     if redis_lib is None:
         warn("python redis package is unavailable, skipping Redis PING/type checks")
     else:
         try:
-            client = redis_lib.from_url(env.redis_url, decode_responses=True)
+            client = redis_lib.from_url(
+                env.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=max(1.0, float(args.timeout)),
+                socket_timeout=max(1.0, float(args.timeout)),
+            )
             pong = client.ping()
             ok(f"Redis PING={pong}")
             for key in (
@@ -291,10 +300,7 @@ def main() -> int:
     if args.write_probe:
         print_header("Write Probe")
         probe_heartbeat = {
-            "event_id": "probe-heartbeat",
-            "event_type": "HEARTBEAT",
             "runner_id": env.node_id,
-            "message": "connectivity_probe",
             "payload": {"probe": True},
         }
         heartbeat_ok, heartbeat_detail = post_probe(

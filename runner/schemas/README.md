@@ -18,12 +18,11 @@ Nói ngắn gọn: đây là “hợp đồng dữ liệu” để các thành p
   - `STOP_BOT`
   - `UPDATE_BOT_CONFIG`
   - `PLACE_ORDER`
-  - `MODIFY_ORDER`
   - `CLOSE_ORDER`
   - `SYNC_STATE`
 - `AccountCredentials`: thông tin account MT5.
 - `BotPackageSpec`: metadata bot cần chạy.
-- `RiskPolicy`: policy guard cơ bản (order/basket/modify rate).
+- `RiskPolicy`: policy guard cơ bản (order/basket rate).
 - `RunnerCommand`: object command chuẩn, có validator:
   - `START_BOT` bắt buộc có `bot`.
 
@@ -65,7 +64,8 @@ Phù hợp để:
 Export API schema công khai để import thống nhất giữa các module.
 
 ## 3) Quy tắc thực tế cần nắm
-- Mọi command/event đi qua runner nên bám theo schema này.
+- Mọi **`RunnerCommand`** / **`RunnerEvent`** đi qua control plane + `RunnerManager` nên bám theo schema này.
+- **Lệnh lifecycle miniapp** (start/stop trên stream gateway) là JSON trong `pending_jobs` — **không** bắt buộc là instance `RunnerCommand`; khi train, phân biệt rõ hai hình dạng payload (xem `app/README.md` §0 và §4).
 - Dữ liệu trace (`trace_id`, `command_id`) cần giữ xuyên suốt để debug end-to-end.
 - `START_BOT` bắt buộc có `BotPackageSpec`; thiếu sẽ fail validation sớm.
 - `to_payload()` là dạng serialize chuẩn để phát ra stream/backend.

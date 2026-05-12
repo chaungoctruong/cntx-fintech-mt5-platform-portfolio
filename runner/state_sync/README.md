@@ -1,5 +1,7 @@
 # runner/state_sync - Đồng bộ trạng thái runtime theo chu kỳ
 
+Luồng này chạy **sau** khi slot đã active và adapter MT5 đã attach — không liên quan trực tiếp tới hàng đợi lệnh Redis đầu vào (xem [`../../AGENTS.md`](../../AGENTS.md)).
+
 ## 1) Nhiệm vụ chính
 `runner/state_sync` chịu trách nhiệm đồng bộ trạng thái MT5 runtime từ adapter và phát event quan sát ra hệ thống.
 

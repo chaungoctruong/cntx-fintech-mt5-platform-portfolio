@@ -317,7 +317,11 @@ def main() -> int:
     load_env()
     ensure_required_env()
     args = _parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    from runner.app.shared.logger import bootstrap_logging, LogContext
+
+    env = RunnerEnv()
+    bootstrap_logging(component="runtime_provisioning_worker", log_dir=env.logs_dir)
+    LogContext.set(slot_id=args.slot_id)
     result = provision_slot(
         slot_id=args.slot_id,
         terminal_path=args.terminal_path,

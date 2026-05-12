@@ -7,24 +7,26 @@ Module này chịu trách nhiệm:
 - Theo dõi và persist trạng thái slot (`EMPTY`, `READY`, `ACTIVE`, `DEGRADED`, `BROKEN`, ...).
 - Chọn slot phù hợp khi nhận `START_BOT`.
 - Điều phối `START_BOT` / `STOP_BOT` / `UPDATE_BOT_CONFIG`.
-- Route lệnh execution (`PLACE_ORDER`, `MODIFY_ORDER`, `CLOSE_ORDER`, `SYNC_STATE`) tới adapter.
-- Reconcile định kỳ để phát hiện process lỗi và degrade/break slot.
+- Chuyển tiếp lệnh execution (`PLACE_ORDER`, `CLOSE_ORDER`, `SYNC_STATE`) tới adapter.
+- Đối soát định kỳ để phát hiện tiến trình lỗi và degrade/break slot.
 - Tự động rebuild slot hỏng và auto-recovery MT5 khi đủ điều kiện.
 
 Nói ngắn gọn: đây là “bộ não trạng thái slot” của runner.
 
+**Giới hạn node:** cấu hình `max_slots` bị **clamp tối đa 10** slot MT5 / một máy Windows (SaaS); muốn nhiều MT5 song song → thêm node runner.
+
 ## 2) File chính và vai trò
 
 ### `manager.py`
-Lớp `SlotManager` chứa toàn bộ orchestration cho slot:
+Lớp `SlotManager` chứa toàn bộ điều phối cho slot:
 - Quản lý danh sách `SlotRuntimeRecord` trong memory + đồng bộ với state store.
-- Dùng `SlotStateMachine` để transition trạng thái có kiểm soát.
-- Publish event trạng thái (`SLOT_STATE_CHANGED`, `SLOT_DEGRADED`, `SLOT_BROKEN`) và runtime log.
+- Dùng `SlotStateMachine` để chuyển trạng thái có kiểm soát.
+- Đăng sự kiện trạng thái (`SLOT_STATE_CHANGED`, `SLOT_DEGRADED`, `SLOT_BROKEN`) và nhật ký runtime.
 - Tạo/duy trì `LocalRiskGuard` theo từng slot cho execution command.
 - Tích hợp:
   - `RuntimeLauncher` (launch/stop/update runtime)
   - `StateSyncService` (sync state/position)
-  - `MT5TerminalLivenessWatchdog` (đánh giá health MT5)
+  - `MT5TerminalLivenessWatchdog` (đánh giá tình trạng MT5)
   - `MT5RecoveryCoordinator` (lập kế hoạch/phục hồi MT5).
 
 Các API vận hành quan trọng:
@@ -91,7 +93,7 @@ Export lazy `SlotManager` và `SlotStateStore` để import thống nhất.
   - Chỉ nhận khi slot `ACTIVE`.
   - Chạy `LocalRiskGuard` trước khi gửi lệnh.
   - Bổ sung `trace_id`, `command_id`, `runtime_owner_token`, `runtime_generation` vào request.
-  - Route sang adapter (`place/modify/close/sync`) và phát event kết quả.
+  - Chuyển tiếp sang adapter (`place/close/sync`) và phát sự kiện kết quả.
 
 ## 5) Reconcile và tự chữa lỗi
 - **`reconcile_slots()`**
@@ -106,13 +108,13 @@ Export lazy `SlotManager` và `SlotStateStore` để import thống nhất.
 
 - **`recover_mt5_failures()`**
   - Dựa trên liveness report để quyết định có recycle/recover.
-  - Quản lý retry budget, cooldown, failure metadata.
+  - Quản lý ngân sách thử lại, thời gian nguội, siêu dữ liệu lỗi.
   - Có thể phục hồi về `ACTIVE` nếu MT5/worker/adapter ổn định lại.
   - Khi quá ngân sách recovery sẽ đưa slot về `BROKEN`.
 
 ## 6) Cơ chế an toàn quan trọng
-- State transition đi qua `SlotStateMachine` để tránh nhảy trạng thái sai.
-- Persist state thường xuyên vào file store để chống mất trạng thái khi process restart.
+- Chuyển trạng thái đi qua `SlotStateMachine` để tránh nhảy trạng thái sai.
+- Persist state thường xuyên vào file store để chống mất trạng thái khi khởi động lại tiến trình.
 - Gate verification (`can_run_verification`) chặn slot busy/unhealthy/đang cooldown.
 - Sticky account chỉ là affinity lịch sử, không được chặn vô lý slot sạch cho account mới.
 - Risk guard per-slot chống lệnh trade nguy hiểm/lặp lại.

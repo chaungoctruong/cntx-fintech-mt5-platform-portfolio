@@ -9,7 +9,7 @@ Nhiệm vụ chính:
 - Chuẩn hóa interface thao tác execution theo slot.
 - Tạo/attach session runtime cho slot.
 - Đồng bộ trạng thái positions/orders.
-- Thực thi lệnh `PLACE_ORDER`, `MODIFY_ORDER`, `CLOSE_ORDER` qua bridge tới worker.
+- Thực thi lệnh `PLACE_ORDER`, `CLOSE_ORDER` qua bridge tới worker.
 
 ## 2) Module này làm / không làm
 ### Có làm
@@ -33,7 +33,6 @@ Nhiệm vụ chính:
   - `start_or_attach`
   - `sync_state`
   - `place_order`
-  - `modify_order`
   - `close_order`
 
 Ý nghĩa: toàn hệ thống gọi adapter qua interface thống nhất, không phụ thuộc implementation cụ thể.
@@ -43,6 +42,7 @@ Nhiệm vụ chính:
 ### `file_bridge.py`
 Chứa `FileBridgeClient` giao tiếp với worker qua file request/response:
 - Ghi request JSON vào thư mục bridge theo `slot_id`.
+- Worker đọc qua helper `runner.app.shared.execution_bridge_files` (đổi tên `.json` → `.processing` khi bắt đầu xử lý, tránh xử lý trùng).
 - Poll file response theo `request_id` đến khi timeout.
 - Gắn metadata runtime ownership:
   - `runtime_owner_token`
@@ -65,7 +65,7 @@ Chứa 2 adapter:
 - `sync_state(...)`:
   - gọi bridge command `SYNC_STATE`
   - nếu bridge lỗi thì fallback snapshot từ file persisted.
-- `place/modify/close_order(...)`:
+- `place/close_order(...)`:
   - gửi command tương ứng qua bridge
   - trả `MT5OrderResult`.
 
@@ -87,7 +87,6 @@ Export API công khai:
 3. Gọi `adapter.sync_state(session)` để lấy trạng thái hiện tại.
 4. Khi cần giao dịch:
    - `place_order(...)`
-   - `modify_order(...)`
    - `close_order(...)`
 5. Adapter gửi request qua file bridge tới worker slot và nhận phản hồi.
 

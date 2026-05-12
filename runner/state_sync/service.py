@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
+import time
 
+from runner.app.shared.logger import LogContext
 from runner.mt5_adapter.base import MT5SlotSession
 from runner.models.slot_contract import slot_contract_id
 from runner.schemas.events import EventType, RunnerEvent
+
+
+log = logging.getLogger("runner.state_sync")
 
 
 class StateSyncService:
@@ -24,12 +30,31 @@ class StateSyncService:
     def watch_slot(self, session: MT5SlotSession) -> None:
         with self._lock:
             self._sessions[session.slot_id] = session
+        log.info(
+            "state_sync watching slot",
+            extra={
+                "phase": "state_sync_watch",
+                "slot_id": session.slot_id,
+                "account_id": session.account_id,
+                "deployment_id": session.deployment_id,
+                "worker_pid": session.worker_pid,
+            },
+        )
 
     def unwatch_slot(self, slot_id: str) -> None:
         with self._lock:
-            self._sessions.pop(slot_id, None)
+            session = self._sessions.pop(slot_id, None)
             self._last_state_hash.pop(slot_id, None)
             self._last_execution_seq.pop(slot_id, None)
+        log.info(
+            "state_sync unwatching slot",
+            extra={
+                "phase": "state_sync_unwatch",
+                "slot_id": slot_id,
+                "account_id": getattr(session, "account_id", "") if session else "",
+                "had_session": session is not None,
+            },
+        )
 
     def _state_payload(self, snapshot: dict) -> dict:
         payload = dict(snapshot or {})
@@ -173,10 +198,65 @@ class StateSyncService:
             self._thread.join(timeout=5)
 
     def _run(self) -> None:
+        log.info(
+            "state_sync loop started",
+            extra={"phase": "state_sync_run", "poll_sec": self._poll_sec, "runner_id": self._runner_id},
+        )
+        consecutive_loop_errors = 0
         while not self._stop.is_set():
             with self._lock:
                 sessions = list(self._sessions.values())
             for session in sessions:
-                snapshot = self._adapter.sync_state(session)
-                self._publish_snapshot(session, snapshot)
-            self._stop.wait(self._poll_sec)
+                with LogContext.bind(
+                    slot_id=session.slot_id,
+                    account_login=session.account_id,
+                ):
+                    t0 = time.monotonic()
+                    try:
+                        snapshot = self._adapter.sync_state(session)
+                    except Exception:
+                        log.exception(
+                            "state_sync adapter.sync_state raised; skipping slot this tick",
+                            extra={
+                                "phase": "state_sync_run",
+                                "reason": "sync_state_error",
+                                "slot_id": session.slot_id,
+                                "account_id": session.account_id,
+                                "hint": "adapter should normally return fallback; an exception here means a bug in the adapter",
+                            },
+                        )
+                        continue
+                    try:
+                        self._publish_snapshot(session, snapshot)
+                    except Exception:
+                        log.exception(
+                            "state_sync publish_snapshot raised; will retry next tick",
+                            extra={
+                                "phase": "state_sync_run",
+                                "reason": "publish_error",
+                                "slot_id": session.slot_id,
+                                "account_id": session.account_id,
+                                "duration_ms": int((time.monotonic() - t0) * 1000),
+                                "hint": "event publisher rejected payload or backend down; check control_plane.client",
+                            },
+                        )
+                        continue
+                    log.debug(
+                        "state_sync tick ok",
+                        extra={
+                            "phase": "state_sync_run",
+                            "slot_id": session.slot_id,
+                            "duration_ms": int((time.monotonic() - t0) * 1000),
+                        },
+                    )
+            try:
+                self._stop.wait(self._poll_sec)
+                consecutive_loop_errors = 0
+            except Exception:
+                consecutive_loop_errors += 1
+                log.warning(
+                    "state_sync wait raised; loop continuing",
+                    exc_info=True,
+                    extra={"phase": "state_sync_run", "consecutive_loop_errors": consecutive_loop_errors},
+                )
+        log.info("state_sync loop stopped", extra={"phase": "state_sync_run"})

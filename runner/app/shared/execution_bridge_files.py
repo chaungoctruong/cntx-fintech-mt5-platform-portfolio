@@ -13,11 +13,21 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+def read_json(path: Path, *, deadline: float | None = None, poll_sec: float = 0.05) -> dict[str, Any]:
+    while True:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (PermissionError, json.JSONDecodeError):
+            if deadline is None or time.time() >= deadline:
+                raise
+            time.sleep(max(0.01, float(poll_sec)))
+        except UnicodeDecodeError:
+            if deadline is None or time.time() >= deadline:
+                raise
+            time.sleep(max(0.01, float(poll_sec)))
 
 
-def claim_request(path: Path) -> Path | None:
+def move_request_to_processing(path: Path) -> Path | None:
     if path.suffix == ".processing":
         return path if path.is_file() else None
     processing = path.with_suffix(".processing")
@@ -46,7 +56,7 @@ def request_is_expired(request: dict[str, Any], *, now: float | None = None) -> 
     return float(now if now is not None else time.time()) >= expires_at
 
 
-def iter_claimed_requests(request_dir: Path, *, stale_processing_sec: float = 30.0) -> Iterator[Path]:
+def iter_requests_for_worker(request_dir: Path, *, stale_processing_sec: float = 30.0) -> Iterator[Path]:
     now = time.time()
     for path in sorted(request_dir.glob("*.processing")):
         try:
@@ -56,9 +66,9 @@ def iter_claimed_requests(request_dir: Path, *, stale_processing_sec: float = 30
         if age_sec >= max(1.0, float(stale_processing_sec)):
             yield path
     for path in sorted(request_dir.glob("*.json")):
-        claimed = claim_request(path)
-        if claimed is not None:
-            yield claimed
+        processing_path = move_request_to_processing(path)
+        if processing_path is not None:
+            yield processing_path
 
 
 def remove_request_artifact(path: Path) -> None:

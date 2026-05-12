@@ -16,12 +16,11 @@ if str(_app) not in sys.path:
 
 try:
     from shared.config import RunnerEnv, ensure_required_env, load_env
-    from shared.execution_bridge_files import iter_claimed_requests, read_json, remove_request_artifact, request_id_from_processing_path, request_is_expired, write_json_atomic
+    from shared.execution_bridge_files import iter_requests_for_worker, read_json, remove_request_artifact, request_id_from_processing_path, request_is_expired, write_json_atomic
     from shared.execution_bridge_logic import (
         ExecutionState,
         build_unavailable_snapshot,
         close_order,
-        modify_order,
         place_order,
         sync_state_payload,
     )
@@ -31,12 +30,11 @@ try:
     from runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
 except Exception:
     from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
-    from runner.app.shared.execution_bridge_files import iter_claimed_requests, read_json, remove_request_artifact, request_id_from_processing_path, request_is_expired, write_json_atomic
+    from runner.app.shared.execution_bridge_files import iter_requests_for_worker, read_json, remove_request_artifact, request_id_from_processing_path, request_is_expired, write_json_atomic
     from runner.app.shared.execution_bridge_logic import (
         ExecutionState,
         build_unavailable_snapshot,
         close_order,
-        modify_order,
         place_order,
         sync_state_payload,
     )
@@ -201,20 +199,18 @@ class SlotAdapterWorker:
         self._mock_positions.append(dict(order, position=ticket))
         return {"ticket": ticket, "retcode": "MOCK_DONE", "request": payload}
 
-    def _mock_modify_order(self, payload: dict[str, Any]) -> dict[str, Any]:
-        target = int(payload.get("position") or payload.get("ticket") or 0)
-        for bucket in (self._mock_orders, self._mock_positions):
-            for item in bucket:
-                if int(item.get("ticket") or item.get("position") or 0) != target:
-                    continue
-                if "sl" in payload:
-                    item["sl"] = float(payload.get("sl") or 0.0)
-                if "tp" in payload:
-                    item["tp"] = float(payload.get("tp") or 0.0)
-        return {"ticket": target, "retcode": "MOCK_MODIFIED"}
-
     def _mock_close_order(self, payload: dict[str, Any]) -> dict[str, Any]:
-        target = int(payload.get("position") or payload.get("ticket") or 0)
+        target = 0
+        for key in ("ticket", "position", "position_id"):
+            raw = payload.get(key)
+            if raw is None or not str(raw).strip():
+                continue
+            try:
+                target = int(str(raw).strip())
+            except Exception:
+                continue
+            if target > 0:
+                break
         self._mock_orders = [
             item for item in self._mock_orders if int(item.get("ticket") or 0) != target
         ]
@@ -262,15 +258,6 @@ class SlotAdapterWorker:
             self._state.record(request, accepted=accepted, reason=reason, result_payload=result_payload)
             self._write_snapshot(self._real_sync_state() if use_real else self._mock_sync_state())
             return accepted, reason, result_payload
-        if command_type == "MODIFY_ORDER":
-            if use_real:
-                accepted, reason, result_payload = modify_order(mt5, payload)
-            else:
-                result_payload = self._mock_modify_order(payload)
-                accepted, reason = True, ""
-            self._state.record(request, accepted=accepted, reason=reason, result_payload=result_payload)
-            self._write_snapshot(self._real_sync_state() if use_real else self._mock_sync_state())
-            return accepted, reason, result_payload
         if command_type == "CLOSE_ORDER":
             if use_real:
                 accepted, reason, result_payload = close_order(mt5, payload)
@@ -296,10 +283,10 @@ class SlotAdapterWorker:
         )
         while True:
             processed = False
-            for claimed in iter_claimed_requests(self.request_dir):
+            for processing_path in iter_requests_for_worker(self.request_dir):
                 processed = True
                 try:
-                    request = self._read_request(claimed)
+                    request = self._read_request(processing_path)
                     if request_is_expired(request):
                         self._state.record(request, accepted=False, reason="bridge_request_expired", result_payload={})
                         self._write_snapshot(self._unavailable_snapshot("bridge_request_expired"))
@@ -308,11 +295,11 @@ class SlotAdapterWorker:
                     accepted, reason, payload = self.handle(request)
                     self._write_response(request, accepted=accepted, reason=reason, payload=payload)
                 except Exception as exc:
-                    fallback = {"request_id": request_id_from_processing_path(claimed), "command_type": "UNKNOWN"}
+                    fallback = {"request_id": request_id_from_processing_path(processing_path), "command_type": "UNKNOWN"}
                     self._write_response(fallback, accepted=False, reason=str(exc), payload={})
-                    self.log.exception("[SLOT_ADAPTER] request failed slot_id=%s file=%s err=%s", self.slot_id, claimed.name, exc)
+                    self.log.exception("[SLOT_ADAPTER] request failed slot_id=%s file=%s err=%s", self.slot_id, processing_path.name, exc)
                 finally:
-                    remove_request_artifact(claimed)
+                    remove_request_artifact(processing_path)
             if not processed:
                 time.sleep(0.1)
 

@@ -2,7 +2,7 @@
   "version": 1,
   "kind": "runtime_slot_manifest",
   "root": "engineer/slots",
-  "slot_count": 15,
+  "slot_count": 10,
   "task_source": "backend",
   "accepted_tasks": [
     "START_BOT",
@@ -22,11 +22,6 @@
     { "id": "slot_07", "path": "engineer/slots/slot_07", "accepts_start_bot": true },
     { "id": "slot_08", "path": "engineer/slots/slot_08", "accepts_start_bot": true },
     { "id": "slot_09", "path": "engineer/slots/slot_09", "accepts_start_bot": true },
-    { "id": "slot_10", "path": "engineer/slots/slot_10", "accepts_start_bot": true },
-    { "id": "slot_11", "path": "engineer/slots/slot_11", "accepts_start_bot": true },
-    { "id": "slot_12", "path": "engineer/slots/slot_12", "accepts_start_bot": true },
-    { "id": "slot_13", "path": "engineer/slots/slot_13", "accepts_start_bot": true },
-    { "id": "slot_14", "path": "engineer/slots/slot_14", "accepts_start_bot": true },
-    { "id": "slot_15", "path": "engineer/slots/slot_15", "accepts_start_bot": true }
+    { "id": "slot_10", "path": "engineer/slots/slot_10", "accepts_start_bot": true }
   ]
 }

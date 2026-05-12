@@ -5,6 +5,7 @@ import os
 import multiprocessing as mp
 import queue
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,12 +17,16 @@ except ImportError:
 
 from runner.app.runner_live_status import _current_process_session_id, _policy_target_session_id, _session_is_allowed
 from runner.app.shared.mt5_credential_state import (
+    MT5_CREDENTIAL_DIRTY_RUNTIME_AUTOLOGIN_CREDENTIALS,
     MT5_CREDENTIAL_NEEDS_REVIEW,
     detect_dirty_mt5_credential_state,
 )
 
 from ._deps import mt5
 from .slot_health import _mark_slot_unhealthy
+
+
+_MT5_INITIALIZE_HARD_TIMEOUT = False
 
 
 @dataclass(slots=True)
@@ -83,6 +88,102 @@ def _terminal_running(terminal_path: str) -> bool:
     return False
 
 
+# FIX D [IPC_10003]: enumerate every terminal64.exe whose resolved exe path matches
+# the slot terminal. If two or more are alive simultaneously (Popen on retry while
+# the previous instance has not exited cleanly), MT5 Python IPC pipe lookup becomes
+# ambiguous and surfaces as -10003. Caller uses this to keep only the newest one.
+def _list_slot_terminal_processes(terminal_path: str):
+    if not terminal_path or not psutil:
+        return []
+    target = str(Path(terminal_path).resolve()).lower()
+    procs = []
+    for proc in psutil.process_iter(attrs=["pid", "exe", "create_time", "cmdline"]):
+        try:
+            exe = str(proc.info.get("exe") or "").lower()
+            if not exe or exe != target:
+                continue
+            procs.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return procs
+
+
+def _slot_terminal_owner_score(proc) -> int:
+    """Score how likely a terminal process was launched by the runner."""
+    try:
+        cmdline = proc.info.get("cmdline") or []
+    except Exception:
+        cmdline = []
+    text = " ".join(str(part) for part in cmdline).lower()
+    score = 0
+    if "/portable" in text:
+        score += 1
+    if "/config:" in text:
+        score += 2
+    if "/login:" in text:
+        score += 4
+    if "/password:" in text:
+        score += 4
+    if "/server:" in text:
+        score += 4
+    if "/nobanner" in text:
+        score += 1
+    return score
+
+
+def _enforce_single_slot_terminal(terminal_path: str, log) -> int:
+    """Kill duplicate terminal64.exe at the same slot path.
+
+    Returns the number of duplicate instances killed. Prefer the runner-owned
+    terminal, identified by /portable + /config + credential CLI flags. A manual
+    double-click from the same slot path opens the same terminal64.exe without
+    those flags and can otherwise steal focus/IPC from the real runner instance.
+    If multiple runner-owned processes exist, keep the newest runner-owned one.
+    """
+    if not psutil:
+        return 0
+    procs = _list_slot_terminal_processes(terminal_path)
+    if len(procs) <= 1:
+        return 0
+    try:
+        procs.sort(key=lambda p: (_slot_terminal_owner_score(p), p.info.get("create_time") or 0.0))
+    except Exception:
+        pass
+    keep = procs[-1]
+    stale = [proc for proc in procs if proc.pid != keep.pid]
+    if log:
+        log.warning(
+            "[MT5_INIT] slot_terminal_duplicate_resolution keep_pid=%s keep_score=%s duplicate_count=%s terminal_path=%s",
+            keep.pid,
+            _slot_terminal_owner_score(keep),
+            len(stale),
+            terminal_path,
+        )
+    killed = 0
+    for proc in stale:
+        try:
+            pid = proc.info.get("pid")
+            proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except psutil.TimeoutExpired:
+                pass
+            killed += 1
+            if log:
+                log.warning(
+                    "[MT5_INIT] slot_terminal_duplicate_killed pid=%s terminal_path=%s",
+                    pid,
+                    terminal_path,
+                )
+        except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
+            if log:
+                log.debug("[MT5_INIT] duplicate kill skipped: %s", exc)
+        except Exception as exc:
+            if log:
+                log.warning("[MT5_INIT] duplicate kill failed: %s", exc)
+    return killed
+
+
 def _slot_skipupdate_token(slot_dir: str) -> str:
     try:
         normalized = str(Path(slot_dir).resolve()).lower().replace("\\", "/")
@@ -101,6 +202,58 @@ def _coerce_login_value(login: object | None) -> int | None:
     return value if value > 0 else None
 
 
+def _reset_mt5_initialize_hard_timeout() -> None:
+    global _MT5_INITIALIZE_HARD_TIMEOUT
+    _MT5_INITIALIZE_HARD_TIMEOUT = False
+
+
+def _mt5_initialize_hard_timeout_seen() -> bool:
+    return bool(_MT5_INITIALIZE_HARD_TIMEOUT)
+
+
+def _mt5_initialize_hard_timeout_sec(timeout_ms: int) -> float:
+    default_sec = max(3.0, min((float(timeout_ms or 10000) / 1000.0) + 2.0, 15.0))
+    return max(1.0, float(os.getenv("MT5_INIT_HARD_TIMEOUT_SEC", str(default_sec)) or default_sec))
+
+
+def _mt5_initialize_native(kwargs: dict[str, object], *, hard_timeout_sec: float, log=None) -> bool:
+    if os.getenv("MT5_INIT_HARD_TIMEOUT_ENABLED", "1").strip().lower() not in ("1", "true", "yes", "on"):
+        return bool(mt5.initialize(**kwargs))
+
+    result_queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=1)
+
+    def _target() -> None:
+        try:
+            result_queue.put(("ok", bool(mt5.initialize(**kwargs))))
+        except BaseException as exc:
+            result_queue.put(("error", exc))
+
+    # MetaTrader5.initialize can ignore its own timeout while native IPC waits.
+    # Keep a process-local hard guard so one stuck terminal cannot freeze the
+    # worker until the outer manager kills it. A timed-out call is not retried in
+    # the same process because the native thread may still be inside the MT5 DLL.
+    thread = threading.Thread(target=_target, name="mt5_initialize_native", daemon=True)
+    thread.start()
+    thread.join(hard_timeout_sec)
+    if thread.is_alive():
+        global _MT5_INITIALIZE_HARD_TIMEOUT
+        _MT5_INITIALIZE_HARD_TIMEOUT = True
+        if log:
+            log.warning(
+                "[MT5_INIT] initialize_attempt_hard_timeout hard_timeout_sec=%s kwargs_keys=%s",
+                hard_timeout_sec,
+                sorted(kwargs.keys()),
+            )
+        return False
+    try:
+        status, value = result_queue.get_nowait()
+    except queue.Empty:
+        return False
+    if status == "error":
+        raise value
+    return bool(value)
+
+
 def _mt5_initialize_call(
     tp: str,
     *,
@@ -113,9 +266,15 @@ def _mt5_initialize_call(
     direct_login = _coerce_login_value(login)
     direct_password = str(password or "").strip()
     direct_server = str(server or "").strip()
+    # DBGMarkets/MT5 IPC guardrail: keep the MT5 Python API path in resolved
+    # forward-slash form. On this VPS the package has repeatedly failed IPC
+    # attach with -10003 when this was changed during popup debugging. This is
+    # separate from process ownership: the terminal is still launched by runner
+    # Popen with /login, /password, and /server to avoid the Open Account wizard.
+    mt5_api_path = Path(tp).resolve().as_posix()
 
     attempts: list[dict[str, object]] = []
-    direct_kwargs: dict[str, object] = {"path": tp, "portable": True, "timeout": timeout_ms}
+    direct_kwargs: dict[str, object] = {"path": mt5_api_path, "portable": True, "timeout": timeout_ms}
     if direct_login is not None:
         direct_kwargs["login"] = direct_login
     if direct_password:
@@ -145,11 +304,11 @@ def _mt5_initialize_call(
     # initialize/login with runtime credentials, then gate readiness on
     # terminal_info() and account_info().login. Never click through MT5 UI.
     if not has_direct_credentials:
-        fallback_kwargs = {"path": tp, "portable": True, "timeout": timeout_ms}
+        fallback_kwargs = {"path": mt5_api_path, "portable": True, "timeout": timeout_ms}
         if fallback_kwargs != direct_kwargs:
             attempts.append(dict(fallback_kwargs))
         if allow_no_timeout_fallback:
-            attempts.append({"path": tp, "portable": True})
+            attempts.append({"path": mt5_api_path, "portable": True})
     elif allow_no_timeout_fallback and log:
         log.info(
             "[MT5_INIT] path_only fallback skipped because credentials are present "
@@ -178,7 +337,11 @@ def _mt5_initialize_call(
                 kwargs.get("timeout", ""),
             )
         try:
-            ok = bool(mt5.initialize(**kwargs))
+            ok = _mt5_initialize_native(
+                kwargs,
+                hard_timeout_sec=_mt5_initialize_hard_timeout_sec(timeout_ms),
+                log=log,
+            )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             if log:
                 code, message = _mt5_last_error()
@@ -193,6 +356,8 @@ def _mt5_initialize_call(
                 )
             if ok:
                 return True
+            if _mt5_initialize_hard_timeout_seen():
+                return False
         except TypeError as exc:
             if log:
                 log.info(
@@ -260,6 +425,19 @@ def _safe_mt5_init(
     if initial_delay_sec > 0.0:
         time.sleep(initial_delay_sec)
 
+    # FIX D [IPC_10003]: collapse to a single live terminal64.exe per slot before
+    # the first initialize call. Duplicates make MT5 Python pipe lookup ambiguous.
+    if os.getenv("MT5_INIT_ENFORCE_SINGLE_TERMINAL", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        try:
+            _enforce_single_slot_terminal(tp, log)
+        except Exception as exc:
+            log.debug("[MT5_INIT] enforce_single_slot_terminal failed: %s", exc)
+
     while time.monotonic() < deadline:
         try:
             if _mt5_initialize_call(
@@ -271,8 +449,17 @@ def _safe_mt5_init(
                 log=log,
             ):
                 return True
+            if _mt5_initialize_hard_timeout_seen():
+                log.warning(
+                    "[MT5_INIT] hard_timeout_abort path=%s terminal_running=%s",
+                    tp,
+                    _terminal_running(tp),
+                )
+                return False
         except Exception as exc:
             log.debug("Temporary MT5 initialize failure: %s", exc)
+            if _mt5_initialize_hard_timeout_seen():
+                return False
 
         code, message = _mt5_last_error()
         if _is_ipc_error(code, message):
@@ -436,9 +623,34 @@ def prelaunch_mt5_with_runtime_credentials(
 
     tp = str(Path(terminal_path).resolve()) if terminal_path else ""
     if not tp or not Path(tp).is_file():
+        if log:
+            log.warning(
+                "mt5 prelaunch refused: terminal binary missing",
+                extra={
+                    "phase": "mt5_prelaunch",
+                    "reason": "terminal_missing",
+                    "terminal_path_input": str(terminal_path or ""),
+                    "terminal_path_resolved": tp,
+                    "hint": "verify the broker terminal64.exe path on this VPS; deployment package may be misconfigured",
+                },
+            )
         return False, "terminal_missing"
     expected_login = _coerce_login_value(login) or 0
     if expected_login <= 0 or not str(password or "").strip() or not str(server or "").strip():
+        if log:
+            log.warning(
+                "mt5 prelaunch refused: missing credentials",
+                extra={
+                    "phase": "mt5_prelaunch",
+                    "reason": "missing_credentials",
+                    "login_present": expected_login > 0,
+                    "password_present": bool(str(password or "").strip()),
+                    "server_present": bool(str(server or "").strip()),
+                    "login_masked": _mask_login_for_log(expected_login) if expected_login else "",
+                    "server": str(server or ""),
+                    "hint": "credentials were stripped or not hydrated by backend bundle; check active_jobs/<account>.json",
+                },
+            )
         return False, "missing_credentials"
     slot_dir = str(Path(tp).resolve().parent)
     clear_mql5_surface = os.getenv("MT5_PRELAUNCH_CLEAR_MQL5_RUNTIME_SURFACE", "0").strip().lower() in (
@@ -482,6 +694,20 @@ def prelaunch_mt5_with_runtime_credentials(
             enable_experts=False,
         )
         if not spawned:
+            if log:
+                log.error(
+                    "mt5 prelaunch failed: terminal subprocess spawn returned False",
+                    extra={
+                        "phase": "mt5_prelaunch",
+                        "reason": "terminal_spawn_failed",
+                        "terminal_path": tp,
+                        "slot_dir": slot_dir,
+                        "config_path": str(cfg_path),
+                        "login_masked": _mask_login_for_log(expected_login),
+                        "server": str(server or ""),
+                        "hint": "check Windows event log + permissions on terminal64.exe; antivirus may have killed the spawn",
+                    },
+                )
             return False, "terminal_spawn_failed"
         wait_for_log_ready = os.getenv("MT5_PRELAUNCH_WAIT_FOR_LOG_READY", "1").strip().lower() in (
             "1",
@@ -535,6 +761,10 @@ def _check_mt5_ipc_health_inprocess(
     tp = str(Path(terminal_path).resolve()) if terminal_path else ""
     if not tp or not Path(tp).is_file():
         return MT5IPCHealthResult(status="TERMINAL_MISSING", expected_login=expected_login, message="terminal64.exe missing")
+    # Keep the healthcheck path spelling identical to the production attach
+    # path. Mixing backslash and forward-slash forms has caused MT5 IPC to
+    # report -10003 even after the terminal is logged in and synchronized.
+    mt5_api_path = Path(tp).resolve().as_posix()
     if expected_login <= 0 or not str(password or "").strip() or not str(server or "").strip():
         return MT5IPCHealthResult(status="MISSING_CREDENTIALS", expected_login=expected_login, message="missing login/password/server")
 
@@ -558,7 +788,7 @@ def _check_mt5_ipc_health_inprocess(
         try:
             ok = bool(
                 mt5.initialize(
-                    path=tp,
+                    path=mt5_api_path,
                     login=int(expected_login),
                     password=str(password or ""),
                     server=str(server or ""),
@@ -812,15 +1042,32 @@ def _spawn_mt5_subprocess(
     server: str = "",
     allow_runtime_credential_config: bool = False,
     enable_experts: bool | None = None,
+    allow_dirty_runtime_autologin_config: bool = False,
 ) -> bool:
     cfg = str(Path(config_path).resolve())
     tp = str(Path(terminal_path).resolve())
     if not Path(tp).is_file():
         log.error("[MT5_INIT] terminal64.exe missing: %s", tp)
         return False
+    direct_login = _coerce_login_value(login)
+    direct_password = str(password or "").strip()
+    direct_server = str(server or "").strip()
+    has_direct_credentials = direct_login is not None or bool(direct_password) or bool(direct_server)
     credential_state = detect_dirty_mt5_credential_state(config_path or slot_dir)
     runtime_credential_config = Path(cfg).name.lower() == "provisioning_login.ini"
-    if credential_state.is_dirty and not (allow_runtime_credential_config and runtime_credential_config):
+    direct_runtime_credentials = (
+        has_direct_credentials
+        and credential_state.status == MT5_CREDENTIAL_DIRTY_RUNTIME_AUTOLOGIN_CREDENTIALS
+    )
+    runtime_autologin_config = (
+        allow_dirty_runtime_autologin_config
+        and credential_state.status == MT5_CREDENTIAL_DIRTY_RUNTIME_AUTOLOGIN_CREDENTIALS
+    )
+    if credential_state.is_dirty and not (
+        (allow_runtime_credential_config and runtime_credential_config)
+        or direct_runtime_credentials
+        or runtime_autologin_config
+    ):
         log.error(
             "[MT5_INIT] blocked path-only terminal spawn reason=mt5_dirty_credential_state status=%s detail=%s source=%s login=%s accounts_dat=%s servers_dat=%s",
             credential_state.status,
@@ -846,6 +1093,21 @@ def _spawn_mt5_subprocess(
         except Exception:
             pass
         return False
+    if direct_runtime_credentials:
+        log.info(
+            "[MT5_INIT] allowing direct-credential terminal spawn source=%s status=%s login=%s server=%s",
+            credential_state.source_path,
+            credential_state.status,
+            credential_state.login_masked or "",
+            direct_server,
+        )
+    if runtime_autologin_config:
+        log.info(
+            "[MT5_INIT] allowing portable autologin terminal spawn source=%s status=%s login=%s",
+            credential_state.source_path,
+            credential_state.status,
+            credential_state.login_masked or "",
+        )
     if credential_state.is_dirty and allow_runtime_credential_config and runtime_credential_config:
         log.info(
             "[MT5_INIT] allowing transient runtime credential config spawn source=%s status=%s login=%s",
@@ -872,9 +1134,6 @@ def _spawn_mt5_subprocess(
             target_session_id,
         )
         return False
-    direct_login = _coerce_login_value(login)
-    direct_password = str(password or "").strip()
-    direct_server = str(server or "").strip()
     cmd = [tp, f"/skipupdate:{_slot_skipupdate_token(slot_dir)}", "/portable", f"/config:{cfg}"]
     if direct_login is not None:
         cmd.append(f"/login:{direct_login}")
@@ -922,11 +1181,97 @@ def _spawn_mt5_subprocess(
         return False
 
 
+def _terminal_log_candidates(slot_dir: str) -> list[Path]:
+    slot_path = Path(slot_dir).resolve()
+    log_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+    for name in ("logs", "Logs"):
+        log_dir = slot_path / name
+        key = str(log_dir).lower()
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        log_dirs.append(log_dir)
+
+    candidates: list[Path] = []
+    seen_files: set[str] = set()
+    for log_dir in log_dirs:
+        if not log_dir.is_dir():
+            continue
+        for path in log_dir.glob("*.log"):
+            key = str(path).lower()
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            if not _is_terminal_readiness_log(path):
+                continue
+            candidates.append(path)
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime if path.exists() else 0.0
+        except OSError:
+            return 0.0
+
+    return sorted(candidates, key=_mtime)
+
+
+def _is_terminal_readiness_log(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        path = Path(path)
+    except TypeError:
+        return False
+    return path.suffix.lower() == ".log" and len(path.stem) == 8 and path.stem.isdigit()
+
+
+def _terminal_log_ignored_infos(slot_dir: str) -> list[dict[str, object]]:
+    slot_path = Path(slot_dir).resolve()
+    ignored: list[dict[str, object]] = []
+    seen_files: set[str] = set()
+    for name in ("logs", "Logs"):
+        log_dir = slot_path / name
+        if not log_dir.is_dir():
+            continue
+        for path in log_dir.glob("*.log"):
+            key = str(path).lower()
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            if _is_terminal_readiness_log(path):
+                continue
+            try:
+                ignored.append(
+                    {
+                        "path": str(path),
+                        "exists": path.exists(),
+                        "size": path.stat().st_size if path.exists() else 0,
+                        "reason": "not_yyyymmdd_terminal_log",
+                    }
+                )
+            except OSError:
+                ignored.append({"path": str(path), "exists": False, "size": 0, "reason": "not_yyyymmdd_terminal_log"})
+    return ignored
+
+
+def _terminal_log_candidate_infos(slot_dir: str) -> list[dict[str, object]]:
+    infos: list[dict[str, object]] = []
+    for candidate in _terminal_log_candidates(slot_dir):
+        try:
+            infos.append(
+                {
+                    "path": str(candidate),
+                    "exists": candidate.exists(),
+                    "size": candidate.stat().st_size if candidate.exists() else 0,
+                }
+            )
+        except OSError:
+            infos.append({"path": str(candidate), "exists": False, "size": 0})
+    return infos
+
+
 def _latest_terminal_log_cursor(slot_dir: str) -> tuple[Path | None, int]:
-    logs_dir = Path(slot_dir).resolve() / "logs"
-    if not logs_dir.is_dir():
-        return None, 0
-    logs = sorted(logs_dir.glob("*.log"), key=lambda item: item.stat().st_mtime if item.exists() else 0)
+    logs = _terminal_log_candidates(slot_dir)
     if not logs:
         return None, 0
     latest = logs[-1]
@@ -936,27 +1281,197 @@ def _latest_terminal_log_cursor(slot_dir: str) -> tuple[Path | None, int]:
         return latest, 0
 
 
-def _read_terminal_log_since(slot_dir: str, cursor: tuple[Path | None, int]) -> str:
-    cursor_path, cursor_size = cursor
-    path = cursor_path
-    if path is None or not path.exists():
-        path, cursor_size = _latest_terminal_log_cursor(slot_dir)
-    if path is None or not path.exists():
+def _decode_terminal_log_bytes(raw: bytes) -> str:
+    if not raw:
         return ""
+    # MT5 logs are usually UTF-8-ish on this host, but AppData/portable logs can
+    # show up as UTF-16LE. Score decodes instead of trusting any one encoding.
+    encodings = ("utf-8-sig", "utf-8", "cp1252", "utf-16le")
+    if raw.count(b"\x00") > max(2, len(raw) // 20):
+        encodings = ("utf-16le", "utf-8-sig", "utf-8", "cp1252")
+    best_text = ""
+    best_score = -1
+    for encoding in encodings:
+        try:
+            text = raw.decode(encoding, errors="ignore").replace("\x00", "")
+        except Exception:
+            continue
+        lower = text.lower()
+        score = text.count("\n")
+        for token in (
+            "network",
+            "terminal",
+            "compiler",
+            "authorized on",
+            "terminal synchronized",
+            "trading has been enabled",
+        ):
+            if token in lower:
+                score += 20
+        if score > best_score:
+            best_text = text
+            best_score = score
+    return best_text
+
+
+def _terminal_log_backtrack_bytes() -> int:
     try:
+        return max(1024, int(os.getenv("MT5_LOG_READY_BACKTRACK_BYTES", "65536") or 65536))
+    except Exception:
+        return 65536
+
+
+def _read_terminal_log_window(
+    slot_dir: str,
+    cursor: tuple[Path | None, int],
+    *,
+    backtrack_bytes: int,
+) -> dict[str, object]:
+    cursor_path, cursor_size = cursor
+    candidates = _terminal_log_candidates(slot_dir)
+    candidate_infos = _terminal_log_candidate_infos(slot_dir)
+    ignored_infos = _terminal_log_ignored_infos(slot_dir)
+
+    # Once the watcher starts on a daily MT5 terminal log, keep following that
+    # file. Do not switch to metaeditor.log or other sidecar logs just because
+    # their mtime changes while MetaEditor recompilation runs.
+    if _is_terminal_readiness_log(cursor_path) and cursor_path is not None and cursor_path.exists():
+        path = cursor_path
+    else:
+        path = candidates[-1] if candidates else None
+    if path is None or not path.exists():
+        return {
+            "path": path,
+            "exists": False,
+            "file_size": 0,
+            "initial_cursor": int(cursor_size or 0),
+            "read_start": 0,
+            "bytes_read": 0,
+            "text": "",
+            "candidate_infos": candidate_infos,
+            "ignored_log_infos": ignored_infos,
+        }
+
+    try:
+        current_size = path.stat().st_size
+        initial_cursor = int(cursor_size or 0)
+        same_cursor_path = cursor_path is not None and str(path).lower() == str(cursor_path).lower()
+        if not same_cursor_path:
+            read_start = max(0, current_size - backtrack_bytes)
+        else:
+            read_start = max(0, min(initial_cursor, current_size) - backtrack_bytes)
         with path.open("rb") as handle:
-            handle.seek(max(0, int(cursor_size or 0)))
+            handle.seek(read_start)
             raw = handle.read()
-        for encoding in ("utf-16le", "utf-8-sig", "utf-8"):
-            try:
-                text = raw.decode(encoding, errors="ignore")
-                if "Network" in text or "Terminal" in text or "Compiler" in text:
-                    return text
-            except Exception:
-                continue
-        return raw.decode("utf-8", errors="ignore")
+            if same_cursor_path:
+                new_start = 0 if current_size < initial_cursor else min(initial_cursor, current_size)
+            else:
+                new_start = read_start
+            if new_start == read_start:
+                new_raw = raw
+            else:
+                handle.seek(new_start)
+                new_raw = handle.read()
+        return {
+            "path": path,
+            "exists": True,
+            "file_size": current_size,
+            "initial_cursor": initial_cursor,
+            "read_start": read_start,
+            "bytes_read": len(raw),
+            "text": _decode_terminal_log_bytes(raw),
+            "new_start": new_start,
+            "new_bytes_read": len(new_raw),
+            "new_text": _decode_terminal_log_bytes(new_raw),
+            "candidate_infos": candidate_infos,
+            "ignored_log_infos": ignored_infos,
+        }
     except OSError:
-        return ""
+        return {
+            "path": path,
+            "exists": False,
+            "file_size": 0,
+            "initial_cursor": int(cursor_size or 0),
+            "read_start": 0,
+            "bytes_read": 0,
+            "text": "",
+            "candidate_infos": candidate_infos,
+            "ignored_log_infos": ignored_infos,
+        }
+
+
+def _read_terminal_log_since(slot_dir: str, cursor: tuple[Path | None, int]) -> str:
+    snapshot = _read_terminal_log_window(
+        slot_dir,
+        cursor,
+        backtrack_bytes=_terminal_log_backtrack_bytes(),
+    )
+    return str(snapshot.get("text") or "")
+
+
+def _redact_terminal_log_text(text: str, login_text: str) -> str:
+    redacted = str(text or "")
+    if login_text:
+        redacted = redacted.replace(login_text, _mask_login_for_log(login_text))
+    for marker in ("Password=", "password=", "/password:"):
+        marker_lower = marker.lower()
+        start = redacted.lower().find(marker_lower)
+        while start >= 0:
+            value_start = start + len(marker)
+            value_end = value_start
+            while value_end < len(redacted) and not redacted[value_end].isspace():
+                value_end += 1
+            redacted = redacted[:value_start] + "<redacted>" + redacted[value_end:]
+            start = redacted.lower().find(marker_lower, value_start + len("<redacted>"))
+    return redacted
+
+
+def _terminal_log_tail(text: str, login_text: str, *, limit: int = 10) -> str:
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    tail = lines[-max(1, limit) :]
+    return " || ".join(_redact_terminal_log_text(line, login_text) for line in tail)
+
+
+def _terminal_log_ready_flags(
+    text: str,
+    *,
+    login_text: str,
+    server_text: str,
+    allow_auth_only_ready: bool,
+) -> dict[str, bool]:
+    lower = str(text or "").lower()
+    login_lower = login_text.lower()
+    server_lower = server_text.lower()
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    auth_lines = [line for line in lines if "authorized on" in line.lower()]
+    ready_lines = [
+        line
+        for line in lines
+        if "terminal synchronized" in line.lower() or "trading has been enabled" in line.lower()
+    ]
+    authorized_seen = bool(auth_lines)
+    synchronized_seen = "terminal synchronized" in lower or "terminal synchronized with" in lower
+    trading_enabled_seen = "trading has been enabled" in lower
+    trading_disabled_seen = "trading has been disabled" in lower or "trading disabled" in lower
+    open_account_seen = "open an account" in lower
+    login_mismatch = bool(auth_lines) and login_lower not in "\n".join(line.lower() for line in auth_lines)
+    server_mismatch = bool(auth_lines) and bool(server_lower) and server_lower not in "\n".join(
+        line.lower() for line in auth_lines
+    )
+    sync_ready = synchronized_seen or trading_enabled_seen
+    ready_ok = sync_ready or (allow_auth_only_ready and authorized_seen)
+    return {
+        "authorized_seen": authorized_seen,
+        "synchronized_seen": synchronized_seen,
+        "trading_enabled_seen": trading_enabled_seen,
+        "trading_disabled_seen": trading_disabled_seen,
+        "open_account_seen": open_account_seen,
+        "login_mismatch": login_mismatch,
+        "server_mismatch": server_mismatch,
+        "sync_ready": sync_ready,
+        "ready_ok": ready_ok,
+        "ready_lines_seen": bool(ready_lines),
+    }
 
 
 def _wait_for_terminal_log_ready(
@@ -970,37 +1485,141 @@ def _wait_for_terminal_log_ready(
     if not login or not server:
         return False
     login_text = str(login)
+    login_log = _mask_login_for_log(login_text)
     server_text = str(server)
     timeout_sec = float(os.getenv("MT5_LOG_READY_TIMEOUT_SEC", "90"))
-    settle_sec = float(os.getenv("MT5_LOG_READY_SETTLE_SEC", "1.0"))
+    # FIX C [IPC_10003]: terminal log says "synchronized"/"authorized" before MT5's
+    # IPC server thread has finished publishing the named-pipe handler. With 1.0s
+    # settle, mt5.initialize() in parent races the pipe server thread and rolls back
+    # to -10003. 3.0s is empirically enough for live brokers (DBGMarkets-Live).
+    settle_sec = float(os.getenv("MT5_LOG_READY_SETTLE_SEC", "3.0"))
+    allow_auth_only_ready = os.getenv("MT5_LOG_READY_ALLOW_AUTH_ONLY", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    wait_started_at = time.time()
+    read_cursor = cursor
+    cursor_rewound_after_log_rewrite = False
+    backtrack_bytes = _terminal_log_backtrack_bytes()
+    log.info(
+        "[MT5_INIT] terminal_log_ready_watch_start slot_dir=%s login=%s server=%s timeout_sec=%s settle_sec=%s allow_auth_only=%s backtrack_bytes=%s initial_cursor_path=%s initial_cursor_size=%s candidates=%s ignored_log_paths=%s",
+        slot_dir,
+        login_log,
+        server_text,
+        timeout_sec,
+        settle_sec,
+        allow_auth_only_ready,
+        backtrack_bytes,
+        cursor[0],
+        cursor[1],
+        _terminal_log_candidate_infos(slot_dir),
+        _terminal_log_ignored_infos(slot_dir),
+    )
     deadline = time.monotonic() + max(1.0, timeout_sec)
+    poll_index = 0
+    last_tail = ""
     while time.monotonic() < deadline:
-        chunk = _read_terminal_log_since(slot_dir, cursor)
-        auth_ok = (
-            f"'{login_text}': authorized on {server_text}" in chunk
-            or f"'{login_text}': authorized on" in chunk
+        snapshot = _read_terminal_log_window(
+            slot_dir,
+            read_cursor,
+            backtrack_bytes=backtrack_bytes,
         )
-        sync_ok = f"'{login_text}': terminal synchronized" in chunk
-        compile_started = chunk.rfind("full recompilation has been started")
-        compile_finished = chunk.rfind("full recompilation has been finished")
+        chunk = str(snapshot.get("new_text") or "")
+        if not chunk and int(snapshot.get("file_size") or 0) <= int(snapshot.get("initial_cursor") or 0):
+            chunk = str(snapshot.get("text") or "")
+        flags = _terminal_log_ready_flags(
+            chunk,
+            login_text=login_text,
+            server_text=server_text,
+            allow_auth_only_ready=allow_auth_only_ready,
+        )
+        compile_started = chunk.lower().rfind("full recompilation has been started")
+        compile_finished = chunk.lower().rfind("full recompilation has been finished")
         compile_ok = compile_started < 0 or compile_finished > compile_started
-        if auth_ok and sync_ok and compile_ok:
+        # Product runner readiness is based on broker terminal sync, not compiler
+        # completion. Clean templates can start a recompilation that never emits a
+        # matching "finished" line even though login/sync/trading are already live.
+        ready_ok = bool(flags["ready_ok"])
+        tail = _terminal_log_tail(chunk, login_text)
+        poll_index += 1
+        log.info(
+            "[MT5_INIT] terminal_log_ready_poll poll=%s selected_terminal_log_path=%s exists=%s file_size=%s initial_cursor=%s read_start=%s bytes_read=%s new_start=%s new_bytes_read=%s authorized_seen=%s synchronized_seen=%s trading_enabled_seen=%s trading_disabled_seen=%s open_account_seen=%s login_mismatch=%s server_mismatch=%s compile_ok=%s ignored_log_paths=%s",
+            poll_index,
+            snapshot.get("path"),
+            snapshot.get("exists"),
+            snapshot.get("file_size"),
+            snapshot.get("initial_cursor"),
+            snapshot.get("read_start"),
+            snapshot.get("bytes_read"),
+            snapshot.get("new_start"),
+            snapshot.get("new_bytes_read"),
+            flags["authorized_seen"],
+            flags["synchronized_seen"],
+            flags["trading_enabled_seen"],
+            flags["trading_disabled_seen"],
+            flags["open_account_seen"],
+            flags["login_mismatch"],
+            flags["server_mismatch"],
+            compile_ok,
+            snapshot.get("ignored_log_infos"),
+        )
+        if tail and tail != last_tail:
+            log.info("[MT5_INIT] terminal_log_ready_tail lines=%s", tail)
+            last_tail = tail
+        if flags["trading_disabled_seen"]:
+            log.error(
+                "[MT5_INIT] terminal_log_trade_disabled login=%s server=%s reason=trading_disabled_on_server tail=%s",
+                login_log,
+                server_text,
+                tail,
+            )
+            return False
+        if not ready_ok and not cursor_rewound_after_log_rewrite:
+            cursor_path, previous_cursor_size = read_cursor
+            if cursor_path is None or not cursor_path.exists():
+                cursor_path, previous_cursor_size = _latest_terminal_log_cursor(slot_dir)
+            if cursor_path is not None and cursor_path.exists():
+                try:
+                    stat = cursor_path.stat()
+                    if stat.st_size > 0 and stat.st_mtime >= wait_started_at:
+                        # MT5 can truncate/rewrite the daily log after launch, then grow it past
+                        # the old cursor before this loop reads it. Rewind once so ready lines
+                        # written near the top of the new log are not skipped.
+                        read_cursor = (cursor_path, 0)
+                        cursor_rewound_after_log_rewrite = True
+                        log.info(
+                            "[MT5_INIT] terminal_log_cursor_rewound path=%s old_cursor=%s current_size=%s",
+                            cursor_path,
+                            previous_cursor_size,
+                            stat.st_size,
+                        )
+                        continue
+                except OSError:
+                    pass
+        if ready_ok:
             if settle_sec > 0:
                 time.sleep(min(settle_sec, 5.0))
             log.info(
-                "[MT5_INIT] terminal_log_ready login=%s server=%s compile_ok=%s sync_ok=%s",
-                login_text,
+                "[MT5_INIT] terminal_log_ready login=%s server=%s compile_ok=%s sync_ok=%s trading_enabled_seen=%s ready_source=%s",
+                login_log,
                 server_text,
                 compile_ok,
-                sync_ok,
+                flags["sync_ready"],
+                flags["trading_enabled_seen"],
+                "trading_enabled"
+                if flags["trading_enabled_seen"]
+                else ("synchronized" if flags["synchronized_seen"] else "authorized"),
             )
             return True
         time.sleep(0.5)
     log.warning(
-        "[MT5_INIT] terminal_log_ready_timeout login=%s server=%s timeout_sec=%s",
-        login_text,
+        "[MT5_INIT] terminal_log_ready_timeout login=%s server=%s timeout_sec=%s last_tail=%s",
+        login_log,
         server_text,
         timeout_sec,
+        last_tail,
     )
     return False
 
@@ -1032,7 +1651,12 @@ def _cleanup_mt5_retry_state(slot_dir: str, log) -> None:
         except Exception as exc:
             log.debug("[MT5_INIT] stale artifact cleanup failed slot_dir=%s err=%s", slot_dir, exc)
 
-
+# Startup guardrail for DBGMarkets portable slots:
+# the production path is runner Popen with /login, /password, /server, then
+# wait for terminal synchronization before attaching Python IPC. Do not enable
+# MT5_SKIP_SUBPROCESS_SPAWN on this VPS unless testing an isolated slot; it lets
+# MetaTrader5.initialize spawn terminal without runtime CLI credentials and can
+# show the white "Open an Account" wizard.
 def _safe_mt5_init_with_retry(
     terminal_path: str,
     slot_dir: str,
@@ -1051,12 +1675,30 @@ def _safe_mt5_init_with_retry(
     log_ready_login: object | None = None,
     log_ready_server: str = "",
 ) -> bool:
+    _reset_mt5_initialize_hard_timeout()
     skip_subprocess = os.getenv("MT5_SKIP_SUBPROCESS_SPAWN", "0").strip().lower() in (
         "1",
         "true",
         "yes",
         "on",
     )
+    allow_unsafe_skip_subprocess = os.getenv(
+        "MT5_ALLOW_UNSAFE_SKIP_SUBPROCESS_SPAWN",
+        "0",
+    ).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if skip_subprocess and not allow_unsafe_skip_subprocess:
+        log.warning(
+            "[MT5_INIT] MT5_SKIP_SUBPROCESS_SPAWN=1 ignored; unsafe for DBGMarkets portable "
+            "slots because it can open terminal without /login,/password,/server and show "
+            "the Open an Account wizard. Set MT5_ALLOW_UNSAFE_SKIP_SUBPROCESS_SPAWN=1 only "
+            "for isolated diagnostics."
+        )
+        skip_subprocess = False
     spawn_on_retry = os.getenv("MT5_SPAWN_ON_RETRY", "0").strip().lower() in (
         "1",
         "true",
@@ -1086,6 +1728,7 @@ def _safe_mt5_init_with_retry(
                 and not skip_subprocess
             )
         )
+        terminal_log_ready = False
         log_cursor = _latest_terminal_log_cursor(slot_dir) if should_spawn else (None, 0)
         if should_spawn:
             spawned = _spawn_mt5_subprocess(
@@ -1101,7 +1744,7 @@ def _safe_mt5_init_with_retry(
                 if log_ready_login and log_ready_server:
                     log.info(
                         "[MT5_INIT] terminal_log_ready_wait_requested login=%s server=%s",
-                        str(log_ready_login),
+                        _mask_login_for_log(log_ready_login),
                         str(log_ready_server),
                     )
                     terminal_log_ready = _wait_for_terminal_log_ready(
@@ -1127,15 +1770,153 @@ def _safe_mt5_init_with_retry(
                 else:
                     time.sleep(boot_wait_sec)
 
+        init_login = login
+        init_password = password
+        init_server = server
+        path_only_after_log_ready = os.getenv(
+            "MT5_INIT_ATTACH_PATH_ONLY_AFTER_LOG_READY",
+            "0",
+        ).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        allow_unsafe_path_only = os.getenv(
+            "MT5_ALLOW_UNSAFE_PATH_ONLY_ATTACH",
+            "0",
+        ).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if path_only_after_log_ready and not allow_unsafe_path_only:
+            log.warning(
+                "[MT5_INIT] MT5_INIT_ATTACH_PATH_ONLY_AFTER_LOG_READY=1 ignored; "
+                "path-only attach repeatedly hit -10003 after DBGMarkets synchronized. "
+                "Set MT5_ALLOW_UNSAFE_PATH_ONLY_ATTACH=1 only for isolated diagnostics."
+            )
+            path_only_after_log_ready = False
+        if terminal_log_ready and path_only_after_log_ready:
+            # MT5 already authenticated through the command-line launch above.
+            # Passing credentials again into MetaTrader5.initialize can hang IPC on
+            # some builds; attach path-only, then the normal mt5.login step verifies.
+            # Keep this opt-in only. In production slots, path-only attach has been
+            # observed to hang after a successful broker login/sync, leaving the
+            # worker stuck in bootstrapping until the manager kills the slot.
+            init_login = None
+            init_password = ""
+            init_server = ""
+            log.info(
+                "[MT5_INIT] attach_path_only_after_log_ready login=%s server=%s",
+                str(log_ready_login or ""),
+                str(log_ready_server or ""),
+            )
+        elif terminal_log_ready:
+            # MT5 is already logged in from the worker-owned command-line launch,
+            # but Python IPC still needs an initialize call. Use the documented
+            # credential form by default and let the following mt5.login/verify
+            # step prove the account, instead of forcing a fragile path-only attach.
+            log.info(
+                "[MT5_INIT] direct_credentials_after_log_ready login=%s server=%s",
+                str(log_ready_login or ""),
+                str(log_ready_server or ""),
+            )
+
+        # FIX A [IPC_10003]: subprocess probe before parent initialize.
+        # Native mt5.initialize() can block 60s+ inside the MT5 DLL when the IPC
+        # pipe handshake fails. The thread-based hard-timeout wrapper cannot kill
+        # that native code; the daemon thread keeps running and poisons the parent
+        # process state, so subsequent retries in the same process keep returning
+        # -10003. Mirror the healthcheck pattern: prove the IPC pipe is alive in a
+        # disposable child process (which we can mp.terminate() cleanly), then let
+        # the parent attach. After a successful probe, the parent's initialize
+        # races against a known-ready pipe server and completes fast.
+        probe_enabled = os.getenv("MT5_INIT_SUBPROCESS_PROBE", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        probe_required_credentials = (
+            _coerce_login_value(login) is not None
+            and bool(str(password or "").strip())
+            and bool(str(server or "").strip())
+        )
+        if probe_enabled and terminal_log_ready and probe_required_credentials:
+            try:
+                probe_timeout_sec = max(
+                    3.0,
+                    float(os.getenv("MT5_INIT_SUBPROCESS_PROBE_TIMEOUT_SEC", "8") or 8.0),
+                )
+            except Exception:
+                probe_timeout_sec = 8.0
+            log.info(
+                "[MT5_INIT] subprocess_probe_begin slot_dir=%s timeout_sec=%s",
+                slot_dir,
+                probe_timeout_sec,
+            )
+            probe_result = check_mt5_ipc_health(
+                terminal_path=terminal_path,
+                login=login,
+                password=password,
+                server=server,
+                timeout_sec=probe_timeout_sec,
+                max_retries=0,
+                log=log,
+            )
+            log.info(
+                "[MT5_INIT] subprocess_probe_end slot_dir=%s status=%s ok=%s account_login=%s",
+                slot_dir,
+                probe_result.status,
+                probe_result.ok,
+                probe_result.account_login,
+            )
+            if not probe_result.ok:
+                # Subprocess probe could not attach IPC. Cleanup and retry from spawn.
+                # Parent process is untouched, so retry actually has a fresh shot.
+                if attempt < max_retries:
+                    if cleanup_on_ipc_retry or kill_terminal_on_retry:
+                        _cleanup_mt5_retry_state(slot_dir, log)
+                        retry_spawn_needed = bool(spawn_terminal and not skip_subprocess)
+                    log.warning(
+                        "[IPC_1003_RECOVERY_BEGIN] subprocess_probe_failed slot_dir=%s attempt=%s/%s status=%s probe_err=%s",
+                        slot_dir,
+                        attempt + 1,
+                        max_retries + 1,
+                        probe_result.status,
+                        probe_result.message,
+                    )
+                    continue
+                log.error(
+                    "[IPC_1003_RECOVERY_FAILED] subprocess_probe_exhausted slot_dir=%s status=%s probe_err=%s",
+                    slot_dir,
+                    probe_result.status,
+                    probe_result.message,
+                )
+                return False
+            # Probe succeeded: IPC pipe is responsive. Drop any stale parent-side
+            # MT5 state before the real attach so we don't race against a shutdown
+            # the probe just did inside the child process.
+            _shutdown_mt5(log)
+
         if _safe_mt5_init(
             terminal_path,
             timeout_sec,
             log,
-            login=login,
-            password=password,
-            server=server,
+            login=init_login,
+            password=init_password,
+            server=init_server,
         ):
             return True
+        if _mt5_initialize_hard_timeout_seen():
+            log.warning(
+                "[MT5_INIT] initialize_hard_timeout_no_retry slot_dir=%s terminal_path=%s",
+                slot_dir,
+                terminal_path,
+            )
+            return False
 
         code, message = _mt5_last_error()
         retry_needs_cleanup = bool(kill_terminal_on_retry or (cleanup_on_ipc_retry and _is_ipc_error(code, message)))
@@ -1178,6 +1959,141 @@ def _safe_mt5_init_with_retry(
         return False
 
     return False
+
+
+def _spawn_mt5_for_ea_bridge_and_wait(
+    terminal_path: str,
+    slot_dir: str,
+    timeout_sec: float,
+    config_path: str,
+    log,
+    *,
+    login: object | None = None,
+    password: str = "",
+    server: str = "",
+    log_ready_login: object | None = None,
+    log_ready_server: str = "",
+) -> bool:
+    """Launch MT5 and wait for native log readiness only.
+
+    EA Bridge mode deliberately avoids MetaTrader5.initialize(), because the MT5
+    Python IPC pipe is the failing component on this Windows node. This helper
+    keeps runner-owned Popen but lets MT5 consume credentials from the prepared
+    portable config/common.ini by default. Passing /login during EA startup can
+    make MT5 load the expert and then disable its runtime on the account switch,
+    leaving no heartbeat even though native login/sync succeeds.
+    """
+    def _wait_log_ready(cursor):
+        previous_timeout = os.environ.get("MT5_TERMINAL_LOG_READY_TIMEOUT_SEC")
+        os.environ["MT5_TERMINAL_LOG_READY_TIMEOUT_SEC"] = str(max(3.0, float(timeout_sec)))
+        try:
+            log.info(
+                "[EA_BRIDGE] terminal_log_ready_wait_requested login=%s server=%s",
+                _mask_login_for_log(log_ready_login),
+                str(log_ready_server),
+            )
+            return _wait_for_terminal_log_ready(
+                slot_dir,
+                log,
+                login=log_ready_login,
+                server=log_ready_server,
+                cursor=cursor,
+            )
+        finally:
+            if previous_timeout is None:
+                os.environ.pop("MT5_TERMINAL_LOG_READY_TIMEOUT_SEC", None)
+            else:
+                os.environ["MT5_TERMINAL_LOG_READY_TIMEOUT_SEC"] = previous_timeout
+
+    two_phase_attach = os.getenv("RUNNER_EA_BRIDGE_TWO_PHASE_ATTACH", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if two_phase_attach and login is not None and str(password or "").strip() and str(server or "").strip():
+        login_config = _write_transient_credential_config(
+            slot_dir=slot_dir,
+            login=login,
+            password=password,
+            server=server,
+        )
+        try:
+            log.info("[EA_BRIDGE] phase=login_only_boot_start config=%s", login_config)
+            login_cursor = _latest_terminal_log_cursor(slot_dir)
+            if not _spawn_mt5_subprocess(
+                terminal_path,
+                slot_dir,
+                str(login_config),
+                log,
+                enable_experts=False,
+                allow_runtime_credential_config=True,
+            ):
+                return False
+            if log_ready_login and log_ready_server and not _wait_log_ready(login_cursor):
+                return False
+            log.info("[EA_BRIDGE] phase=login_only_boot_ready login=%s server=%s", _mask_login_for_log(log_ready_login or login), str(log_ready_server or server or ""))
+            try:
+                from runner.app.shared.terminal_process import assert_no_terminal_for_path, kill_exact_terminal_path
+            except Exception:
+                from shared.terminal_process import assert_no_terminal_for_path, kill_exact_terminal_path
+            killed_pids = kill_exact_terminal_path(terminal_path, timeout_sec=5.0)
+            terminal_gone = assert_no_terminal_for_path(terminal_path)
+            log.info("[EA_BRIDGE] phase=login_only_terminal_closed terminal=%s killed_pids=%s terminal_gone=%s", terminal_path, killed_pids, terminal_gone)
+            if not terminal_gone:
+                return False
+        finally:
+            _cleanup_transient_credential_config(login_config, log)
+        log_cursor = _latest_terminal_log_cursor(slot_dir)
+        log.info("[EA_BRIDGE] phase=ea_attach_config_written config=%s", config_path)
+        log.info("[EA_BRIDGE] phase=ea_attach_boot_start config=%s", config_path)
+        if not _spawn_mt5_subprocess(
+            terminal_path,
+            slot_dir,
+            config_path,
+            log,
+            enable_experts=True,
+            allow_dirty_runtime_autologin_config=True,
+        ):
+            return False
+        return True if not (log_ready_login and log_ready_server) else _wait_log_ready(log_cursor)
+
+    log_cursor = _latest_terminal_log_cursor(slot_dir)
+    use_cli_credentials = os.getenv("RUNNER_EA_BRIDGE_CLI_CREDENTIALS", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    spawn_login = login if use_cli_credentials else None
+    spawn_password = password if use_cli_credentials else ""
+    spawn_server = server if use_cli_credentials else ""
+    if not use_cli_credentials:
+        log.info(
+            "[EA_BRIDGE] launching terminal with portable autologin config; cli_credentials=disabled login=%s server=%s",
+            _mask_login_for_log(log_ready_login or login),
+            str(log_ready_server or server or ""),
+        )
+    log.info("[EA_BRIDGE] phase=ea_attach_boot_start config=%s", config_path)
+    if not _spawn_mt5_subprocess(
+        terminal_path,
+        slot_dir,
+        config_path,
+        log,
+        login=spawn_login,
+        password=spawn_password,
+        server=spawn_server,
+        enable_experts=True,
+        allow_dirty_runtime_autologin_config=True,
+    ):
+        return False
+    if not (log_ready_login and log_ready_server):
+        try:
+            time.sleep(max(0.0, float(timeout_sec)))
+        except Exception:
+            pass
+        return True
+    return _wait_log_ready(log_cursor)
 
 
 def _wait_for_broker_connection(

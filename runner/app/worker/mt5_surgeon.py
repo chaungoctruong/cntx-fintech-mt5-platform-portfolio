@@ -28,6 +28,7 @@ _TEMPLATE_BINARY_SKIP_OVERWRITE = {
     "metatester64.exe",
     "terminal.ico",
 }
+_TEMPLATE_COPY_EXCLUDE_NAMES = frozenset({"accounts.dat", "terminal.lic"})
 _TEMPLATE_RUNTIME_RESET_DIRS = ("config", "Config", "MQL5", "Profiles", "Sounds")
 
 _STALE_SLOT_RUNTIME_SUFFIXES = frozenset({".tmp", ".lock", ".lck", ".pid", ".ipc", ".bak"})
@@ -392,14 +393,43 @@ def cleanup_mt5_runtime_state(slot_dir: str | Path) -> list[str]:
     return removed
 
 
+def _configured_slot_roots(slot_dir: Path) -> list[Path]:
+    roots: list[Path] = []
+    for env_name in ("RUNNER_SLOTS_ROOT", "MT5_INSTANCES_DIR"):
+        raw = str(os.getenv(env_name) or "").strip()
+        if not raw:
+            continue
+        try:
+            candidate = Path(raw).expanduser().resolve()
+        except Exception:
+            continue
+        if candidate not in roots:
+            roots.append(candidate)
+
+    # Fallback for local tools/tests that construct RunnerEnv later than this
+    # module import: only accept the repo's conventional engineer/slots layout.
+    try:
+        if slot_dir.name.lower().replace("-", "_").startswith("slot_") and slot_dir.parent.name.lower() == "slots":
+            fallback = slot_dir.parent.resolve()
+            if fallback not in roots:
+                roots.append(fallback)
+    except Exception:
+        pass
+    return roots
+
+
+def _slot_dir_is_allowed(slot_dir: Path) -> bool:
+    return any(_path_is_within(root, slot_dir) for root in _configured_slot_roots(slot_dir))
+
+
 def purge_appdata_hashes_for_slot(slot_dir: str | Path) -> list[str]:
     root = Path(slot_dir).resolve() if slot_dir else Path()
     if not root.is_dir():
         return []
 
     slot_text = str(root).replace("/", "\\").casefold()
-    if "\\hatang\\engineer\\slots\\" not in slot_text:
-        log.warning("Refusing AppData MT5 hash purge outside runner slots: %s", root)
+    if not _slot_dir_is_allowed(root):
+        log.warning("Refusing AppData MT5 hash purge outside configured runner slots: %s", root)
         return []
 
     appdata = os.getenv("APPDATA")
@@ -424,14 +454,22 @@ def purge_appdata_hashes_for_slot(slot_dir: str | Path) -> list[str]:
             continue
 
         origin_text = ""
-        for encoding in ("utf-8-sig", "utf-16le", "utf-16", "utf-8"):
+        encodings = (
+            ("utf-16le", "utf-16", "utf-8-sig", "utf-8")
+            if b"\x00" in raw[:256]
+            else ("utf-8-sig", "utf-8", "utf-16le", "utf-16")
+        )
+        for encoding in encodings:
             try:
-                origin_text = raw.decode(encoding, errors="ignore")
+                decoded = raw.decode(encoding, errors="ignore")
+                if decoded.count("\x00") > max(1, len(decoded) // 10):
+                    continue
+                origin_text = decoded
                 break
             except Exception:
                 continue
-        origin_text = origin_text.strip().replace("/", "\\").casefold()
-        if slot_text not in origin_text or "\\hatang\\engineer\\slots\\" not in origin_text:
+        origin_text = origin_text.replace("\x00", "").strip().replace("/", "\\").casefold()
+        if slot_text not in origin_text:
             continue
 
         try:
@@ -981,6 +1019,8 @@ def _copy_template_tree(templates_root: Path, slot_dir: Path) -> None:
     for src_path in src_root.rglob("*"):
         relative = src_path.relative_to(src_root)
         if relative.parts and relative.parts[0].lower() == "logs":
+            continue
+        if src_path.is_file() and src_path.name.lower() in _TEMPLATE_COPY_EXCLUDE_NAMES:
             continue
         dst_path = dst_root / relative
         if src_path.is_dir():
@@ -1838,7 +1878,13 @@ def prepare_files(
 
             def _kill_and_wait() -> None:
                 kill_existing_terminal(sp)
-                time.sleep(0.5)
+                wait_timeout = max(
+                    1.0,
+                    float(os.getenv("MT5_SLOT_PROCESS_STOP_TIMEOUT_SEC", "8") or 8.0),
+                )
+                stopped = wait_for_slot_processes_stopped(sp, timeout_sec=wait_timeout)
+                if not stopped:
+                    raise RuntimeError("slot_processes_still_running_before_clone: %s" % sp)
 
             _prepare_files_timed_block(
                 runtime_log,
@@ -1859,19 +1905,27 @@ def prepare_files(
                 raise RuntimeError("Missing servers.dat → MT5 wizard will break automation")
 
             def _copy_and_trim() -> None:
+                if hard_reset_template:
+                    purged_before = purge_appdata_hashes_for_slot(sp)
+                    _prepare_files_runtime_log(
+                        runtime_log,
+                        "appdata_hash_purge_before_clone",
+                        profile_id,
+                        slot_id,
+                        step="removed=%d" % len(purged_before),
+                    )
                 _sync_templates(sp, tr, hard_reset=hard_reset_template)
                 if hard_reset_template:
                     cleanup_mt5_runtime_state(sp)
                     cleanup_stale_mt5_ipc_artifacts(sp)
                     purged = purge_appdata_hashes_for_slot(sp)
-                    if purged:
-                        _prepare_files_runtime_log(
-                            runtime_log,
-                            "appdata_hash_purge",
-                            profile_id,
-                            slot_id,
-                            step="removed=%d" % len(purged),
-                        )
+                    _prepare_files_runtime_log(
+                        runtime_log,
+                        "appdata_hash_purge_after_clone",
+                        profile_id,
+                        slot_id,
+                        step="removed=%d" % len(purged),
+                    )
                 _clear_slot_mql5_defaults(sp)
 
             _prepare_files_timed_block(

@@ -1,5 +1,7 @@
 # runner/monitoring - Nhiệm vụ và giám sát vận hành
 
+Telemetry heartbeat / liveness / metrics — bổ sung quan sát cho node đã nhận lệnh qua **Redis** (chính sách [`../../AGENTS.md`](../../AGENTS.md)).
+
 ## 1) Mục tiêu của module
 `runner/monitoring` là lớp giám sát sức khỏe runtime của runner, giúp:
 - Phát heartbeat định kỳ để backend biết node còn sống.

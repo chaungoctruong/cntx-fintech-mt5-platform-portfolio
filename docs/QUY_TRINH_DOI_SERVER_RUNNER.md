@@ -47,16 +47,17 @@ BOT_COMMAND_QUEUE_REDIS_URL=redis://<user>:<pass>@<ip-redis-mới>:6379/0
 Chạy lần lượt:
 
 ```powershell
-cd C:\Users\Administrator\Desktop\hatang\hethongwindownsmt5
+cd C:\hatang\hethongwindownsmt5
 .\.venv\Scripts\python.exe -m runner.app.check_connectivity
 .\.venv\Scripts\python.exe -m runner.app.runner_live_status
 ```
 
-Kỳ vọng:
-- backend reachable,
-- Redis reachable/PING ok,
-- runner có `runner_id` đúng,
-- cổng local API/bridge lắng nghe bình thường.
+Kỳ vọng sau khi chạy hai lệnh trên:
+
+- **Backend:** trạng thái reachable.  
+- **Redis:** trạng thái reachable / PING OK.  
+- **Runner:** `runner_id` khớp cấu hình.  
+- **Cổng nội bộ:** API / bridge localhost lắng nghe bình thường (nếu áp dụng).
 
 ---
 

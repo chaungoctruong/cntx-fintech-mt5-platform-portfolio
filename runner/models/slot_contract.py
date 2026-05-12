@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from runner.app.shared.terminal_process import terminal_pids_for_path
 from runner.models.slot_runtime import SlotFailureCategory, SlotRuntimeRecord, SlotState
 
 
@@ -69,11 +70,15 @@ def slot_control_plane_state(state: SlotState | str | None) -> str:
         SlotState.ACTIVE.value,
         SlotState.RUNNING.value,
         SlotState.STOPPING.value,
+        SlotState.EXECUTOR_PREPARING.value,
+        SlotState.EXECUTOR_READY.value,
+        SlotState.LISTENING.value,
+        SlotState.EXECUTOR_STOPPING.value,
     }:
         return "allocated"
     if raw in {SlotState.DEGRADED.value, SlotState.REBUILDING.value}:
         return "degraded"
-    if raw in {SlotState.BROKEN.value, SlotState.REJECTED.value}:
+    if raw in {SlotState.BROKEN.value, SlotState.REJECTED.value, SlotState.EXECUTOR_BROKEN.value}:
         return "broken"
     return raw.lower() or "unknown"
 
@@ -87,6 +92,29 @@ def _safe_float(value: Any) -> float:
 
 def _truthy(value: Any) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _terminal_preserved(record: SlotRuntimeRecord) -> bool:
+    return _truthy(record.metadata.get("terminal_preserved")) or _safe_float(
+        record.metadata.get("terminal_preserved_at")
+    ) > 0.0
+
+
+def _terminal_pid(record: SlotRuntimeRecord) -> int:
+    try:
+        metadata_pid = int(record.metadata.get("terminal_pid") or 0)
+    except Exception:
+        metadata_pid = 0
+    if metadata_pid > 0:
+        return metadata_pid
+    terminal_path = str(record.terminal_path or "").strip()
+    if not terminal_path:
+        return 0
+    try:
+        pids = terminal_pids_for_path(terminal_path)
+    except Exception:
+        return 0
+    return int(pids[0]) if pids else 0
 
 
 def _legacy_standby_ready(record: SlotRuntimeRecord) -> bool:
@@ -144,6 +172,8 @@ def _available_for_new_account(
     if slot_control_plane_state(record.state) != "ready":
         return False
     if record.binding:
+        return False
+    if _terminal_preserved(record):
         return False
     # PRODUCT LOCK: sticky_account_id is only historical affinity. A new
     # customer may replace the previous customer on the same warm MT5 slot as
@@ -249,7 +279,18 @@ def slot_inventory_entry(
         liveness_reason = str(record.last_reason or "").strip()
     retry_pending = retry_after > observed_at
     recently_recovered = last_recovered_at > 0.0 and (observed_at - last_recovered_at) <= max(30.0, float(recent_recovery_window_sec))
-    mt5_observed = bool(record.binding or liveness or recovery_status or retry_after or last_recovered_at or record.failure_category == SlotFailureCategory.MT5)
+    terminal_preserved = _terminal_preserved(record)
+    terminal_pid = _terminal_pid(record)
+    mt5_observed = bool(
+        record.binding
+        or terminal_preserved
+        or terminal_pid
+        or liveness
+        or recovery_status
+        or retry_after
+        or last_recovered_at
+        or record.failure_category == SlotFailureCategory.MT5
+    )
     ipc_ready = bool(record.metadata.get("ipc_ready", False))
     ipc_health_at = _safe_float(record.metadata.get("last_ipc_healthcheck_at"))
     ipc_health_result = str(record.metadata.get("last_ipc_healthcheck_result") or "").strip()
@@ -308,7 +349,10 @@ def slot_inventory_entry(
         "resident_worker_pid": resident_worker_pid,
         "resident_worker_status": str(record.metadata.get("resident_worker_status") or "").strip(),
         "resident_worker_heartbeat_at": resident_worker_heartbeat_at,
-        "terminal_pid": int(record.metadata.get("terminal_pid") or 0),
+        "terminal_pid": terminal_pid,
+        "terminal_preserved": terminal_preserved,
+        "terminal_preserved_account_id": str(record.metadata.get("terminal_preserved_account_id") or "").strip(),
+        "terminal_preserved_deployment_id": str(record.metadata.get("terminal_preserved_deployment_id") or "").strip(),
         "verification_job_id": verification_job_id,
         "verification_account_id": verification_account_id,
         "verification_trace_id": verification_trace_id,

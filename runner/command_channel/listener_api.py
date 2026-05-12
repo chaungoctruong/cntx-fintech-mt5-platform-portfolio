@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import http.server
 import json
+import logging
 import os
 import threading
 import time
+import uuid
 from typing import Callable
 
+from runner.app.shared.logger import LogContext, redact_for_log
 from runner.command_channel.message_bridge import TCPMessageBridgeClient
 from runner.schemas.commands import RunnerCommand
+
+
+log = logging.getLogger("runner.command_channel.listener_api")
+audit_log = logging.getLogger("runner.audit.commands")
 
 
 class _CommandHTTPServer(http.server.ThreadingHTTPServer):
@@ -86,24 +93,77 @@ class _CommandRequestHandler(http.server.BaseHTTPRequestHandler):
         if self.path.rstrip("/") != "/commands":
             self.send_error(404)
             return
+
+        request_id = uuid.uuid4().hex
         content_length = int(self.headers.get("Content-Length", "0") or 0)
         raw = self.rfile.read(content_length).decode("utf-8")
-        try:
-            payload = json.loads(raw or "{}")
-            command = RunnerCommand.model_validate(payload)
-            if self.server.bridge_client is not None:
-                result = self.server.bridge_client.submit(command)
-            elif self.server.sink is not None:
-                self.server.sink(command)
-                result = {"ok": True, "command_id": command.command_id}
-            else:
-                raise RuntimeError("listener has no sink configured")
-            self._send_json(202, result)
-        except Exception as exc:
-            self._send_json(400, {"ok": False, "error": str(exc)})
+        t0 = time.monotonic()
+
+        with LogContext.bind(request_id=request_id):
+            try:
+                payload = json.loads(raw or "{}")
+                command = RunnerCommand.model_validate(payload)
+            except Exception:
+                log.warning(
+                    "command listener rejected payload",
+                    exc_info=True,
+                    extra={"raw_size": content_length, "client": self.client_address[0]},
+                )
+                self._send_json(400, {"ok": False, "error": "invalid payload"})
+                return
+
+            cmd_type = str(getattr(command, "command_type", "") or getattr(command, "cmd_type", ""))
+            account_login = str(getattr(command, "account_login", "") or "")
+            slot_id = str(getattr(command, "slot_id", "") or "")
+            trace_id = str(getattr(command, "trace_id", "") or "")
+
+            with LogContext.bind(
+                command_id=str(command.command_id or ""),
+                cmd_type=cmd_type,
+                account_login=account_login,
+                slot_id=slot_id,
+                trace_id=trace_id,
+            ):
+                audit_log.info(
+                    "command received",
+                    extra={
+                        "client": self.client_address[0],
+                        "raw_size": content_length,
+                        "payload": redact_for_log(payload),
+                    },
+                )
+                try:
+                    if self.server.bridge_client is not None:
+                        result = self.server.bridge_client.submit(command)
+                    elif self.server.sink is not None:
+                        self.server.sink(command)
+                        result = {"ok": True, "command_id": command.command_id}
+                    else:
+                        raise RuntimeError("listener has no sink configured")
+                    duration_ms = int((time.monotonic() - t0) * 1000)
+                    log.info(
+                        "command accepted",
+                        extra={"duration_ms": duration_ms, "result": _truncate_for_log(result)},
+                    )
+                    self._send_json(202, result)
+                except Exception as exc:
+                    log.exception(
+                        "command dispatch failed",
+                        extra={"duration_ms": int((time.monotonic() - t0) * 1000)},
+                    )
+                    self._send_json(400, {"ok": False, "error": str(exc)})
 
     def log_message(self, fmt: str, *args) -> None:
+        # Suppress BaseHTTPRequestHandler's default stderr access log; we have
+        # explicit info logs above for accepted/rejected commands. Without this
+        # override, every GET /metrics 200 ends up captured as ERROR by the
+        # stdio redirector installed by bootstrap_logging.
         return
+
+
+def _truncate_for_log(value: object, limit: int = 512) -> object:
+    text = json.dumps(value, ensure_ascii=False, default=str) if not isinstance(value, str) else value
+    return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
 class CommandListenerAPI:

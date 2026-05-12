@@ -429,6 +429,12 @@ class AccountVerifier:
         if bool(getattr(self._env, "verification_use_template", False)):
             template_slot = str(getattr(self._env, "verification_template_slot_id", "template") or "template").strip()
             if str(slot_id or "").strip() == template_slot:
+                verification_terminal = str(os.getenv("RUNNER_VERIFICATION_TEMPLATE_TERMINAL_PATH") or "").strip()
+                if verification_terminal:
+                    return str(Path(verification_terminal).expanduser().resolve())
+                verification_root = str(os.getenv("RUNNER_VERIFICATION_TEMPLATE_ROOT") or "").strip()
+                if verification_root:
+                    return str((Path(verification_root).expanduser().resolve() / "terminal64.exe").resolve())
                 configured = str(getattr(self._env, "template_terminal_path", "") or "").strip()
                 if configured:
                     return str(Path(configured).expanduser().resolve())
@@ -491,14 +497,57 @@ class AccountVerifier:
         else:
             self._record_step(payload, step, "end", started_at=started_at)
 
+    _FAILURE_PHASE_NEEDLES: tuple[str, ...] = (
+        "_failed",
+        "_timeout",
+        "_invalid",
+        "_unavailable",
+        "_error",
+        "exception",
+        "dirty",
+        "mismatch",
+    )
+
     def _set_phase(self, payload: dict[str, Any], phase: str, **extra: Any) -> None:
-        payload["phase"] = str(phase or "").strip()
+        phase_norm = str(phase or "").strip()
+        payload["phase"] = phase_norm
         payload["updated_at"] = time.time()
         for key, value in extra.items():
             if value is None:
                 continue
             payload[key] = value
         self._write_trace(payload)
+
+        # Mirror the phase to the logger so operators can correlate log + trace
+        # without opening trace files. Failure-shaped phases are surfaced at
+        # WARNING level; everything else is INFO.
+        log_extra: dict[str, Any] = {
+            "phase": phase_norm,
+            "verification_id": payload.get("verification_id") or payload.get("request_id"),
+            "account_id": payload.get("account_id"),
+            "account_login": payload.get("account_login"),
+            "broker": payload.get("broker"),
+            "server": payload.get("server"),
+            "slot_id": payload.get("slot_id"),
+            "reason": payload.get("reason"),
+        }
+        for key in (
+            "credential_state",
+            "credential_state_reason",
+            "verification_remaining_sec",
+            "mt5_last_error",
+            "terminal_template_error",
+            "duration_ms",
+        ):
+            value = extra.get(key) if key in extra else payload.get(key)
+            if value not in (None, ""):
+                log_extra[key] = value
+        log_extra = {k: v for k, v in log_extra.items() if v not in (None, "")}
+        is_failure = any(needle in phase_norm.lower() for needle in self._FAILURE_PHASE_NEEDLES)
+        if is_failure:
+            log.warning("verification phase failure", extra=log_extra)
+        else:
+            log.info("verification phase", extra=log_extra)
 
     def _subprocess_enabled(self) -> bool:
         if self._interactive_consumer:
@@ -734,10 +783,7 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
         return str(slot_id or "").strip().lower() == template_slot
 
     def _template_no_kill_enabled(self) -> bool:
-        raw = str(os.getenv("RUNNER_TEMPLATE_VERIFICATION_NO_KILL") or "").strip().lower()
-        if raw:
-            return raw in {"1", "true", "yes", "on"}
-        return bool(getattr(self._env, "template_verification_no_kill", True))
+        return True
 
     def _verify_template_no_kill(
         self,
@@ -807,7 +853,7 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
 
         lock_context = None
         try:
-            lock_timeout_default = max(0.2, float(getattr(self._env, "template_terminal_lock_timeout_sec", 7.0) or 7.0))
+            lock_timeout_default = min(1.0, max(0.2, float(getattr(self._env, "template_terminal_lock_timeout_sec", 7.0) or 7.0)))
             lock_timeout_value = remaining(
                 lock_timeout_default,
                 min_required_sec=0.2,
@@ -828,9 +874,9 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
             terminal_was_running = _terminal_running(terminal_path)
             payload["terminal_running_before"] = terminal_was_running
             init_default_sec = (
-                float(getattr(self._env, "verification_warm_attach_timeout_sec", 3.0) or 3.0)
+                min(2.0, float(getattr(self._env, "verification_warm_attach_timeout_sec", 3.0) or 3.0))
                 if terminal_was_running
-                else float(getattr(self._env, "verification_mt5_init_timeout_sec", self._env.mt5_boot_timeout_sec) or self._env.mt5_boot_timeout_sec)
+                else min(5.0, float(getattr(self._env, "verification_mt5_init_timeout_sec", self._env.mt5_boot_timeout_sec) or self._env.mt5_boot_timeout_sec))
             )
             init_timeout_value = remaining(init_default_sec, min_required_sec=0.5, phase="verification_hard_timeout_before_template_init")
             if init_timeout_value is None:
@@ -869,7 +915,7 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                 self._set_phase(payload, "mt5_initialize_failed", mt5_last_error=last_error)
                 return payload
 
-            configured_login_timeout_sec = max(1.0, float(getattr(self._env, "mt5_login_timeout_sec", self._env.mt5_boot_timeout_sec)))
+            configured_login_timeout_sec = min(3.0, max(1.0, float(getattr(self._env, "mt5_login_timeout_sec", self._env.mt5_boot_timeout_sec))))
             login_timeout_value = remaining(configured_login_timeout_sec, min_required_sec=1.0, phase="verification_hard_timeout_before_template_login")
             if login_timeout_value is None:
                 return payload

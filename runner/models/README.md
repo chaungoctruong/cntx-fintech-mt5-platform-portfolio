@@ -1,5 +1,7 @@
 # runner/models - Nhiệm vụ và chuẩn dữ liệu lõi
 
+Xem chính sách lệnh tổng thể: [`../../AGENTS.md`](../../AGENTS.md) (Redis-only cho intake lệnh; HTTP là API phụ trợ).
+
 ## 1) Mục tiêu của module
 `runner/models` chứa các model lõi cho runtime slot của runner:
 - Chuẩn hóa trạng thái slot và vòng đời slot.

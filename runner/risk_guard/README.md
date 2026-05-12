@@ -5,11 +5,12 @@
 
 Nhiệm vụ chính:
 - Giới hạn tần suất đặt lệnh trong 1 phút.
-- Giới hạn tần suất sửa lệnh trong 1 phút.
 - Giới hạn số lệnh trong basket theo policy.
 - Chống lệnh trùng bằng `idempotency_key`.
 
 Nói ngắn gọn: đây là “van an toàn” ở runner trước khi cho lệnh chạm MT5 runtime.
+
+Guard áp dụng cho lệnh execution đi qua **`RunnerCommand`** / `route_execution_command` (control plane). Luồng file `pending_jobs` của gateway **không** đi qua module này trực tiếp.
 
 ## 2) File và vai trò
 
@@ -23,7 +24,6 @@ Chứa toàn bộ logic guard:
   - Nhận `RiskPolicy` làm cấu hình guard.
   - Theo dõi cửa sổ 60 giây cho:
     - số lần `PLACE_ORDER`
-    - số lần `MODIFY_ORDER`
   - Theo dõi `idempotency_key` trong 1 giờ để chống duplicate command.
   - Có thể persist idempotency ra file để không mất trạng thái khi process restart.
 
@@ -46,13 +46,8 @@ Export API công khai:
 - Nếu số `PLACE_ORDER` trong 60 giây vượt ngưỡng thì chặn:
   - `order_rate_limit_exceeded`
 
-### Modify rate limit
-- Dựa trên `policy.max_modify_per_minute`.
-- Nếu số `MODIFY_ORDER` trong 60 giây vượt ngưỡng thì chặn:
-  - `modify_rate_limit_exceeded`
-
 ### Idempotency guard
-- Áp dụng cho `PLACE_ORDER`, `MODIFY_ORDER`, `CLOSE_ORDER`.
+- Áp dụng cho `PLACE_ORDER`, `CLOSE_ORDER`.
 - Nếu thiếu key:
   - `missing_idempotency_key`
 - Nếu key trùng trong cửa sổ lưu:
@@ -69,7 +64,7 @@ Export API công khai:
 
 ## 5) Luồng xử lý điển hình
 1. Module phía trên gọi `validate_command(command_type, basket_count, idempotency_key)`.
-2. Guard kiểm tra idempotency (với lệnh order/modify/close).
+2. Guard kiểm tra idempotency (với lệnh order/close).
 3. Guard kiểm tra rate/basket tùy loại command.
 4. Trả `GuardDecision`:
    - `allowed=True` => cho đi tiếp.
@@ -80,11 +75,10 @@ Export API công khai:
    - basket
    - rate limit
    - idempotency
-2. Luôn truyền `idempotency_key` cho lệnh order/modify/close.
+2. Luôn truyền `idempotency_key` cho lệnh order/close.
 3. Khi bị chặn, đọc `reason` để biết nguyên nhân đúng:
    - `duplicate_idempotency_key`
    - `order_rate_limit_exceeded`
-   - `modify_rate_limit_exceeded`
    - `basket_limit_exceeded`
 4. Nếu cần giữ trạng thái chống duplicate qua restart, phải cấu hình `idempotency_path`.
 

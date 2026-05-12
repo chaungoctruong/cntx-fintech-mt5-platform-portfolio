@@ -8,24 +8,22 @@ from typing import Any
 
 try:
     from shared.config import RunnerEnv
-    from shared.execution_bridge_files import iter_claimed_requests, read_json, remove_request_artifact, request_id_from_processing_path, request_is_expired, write_json_atomic
+    from shared.execution_bridge_files import iter_requests_for_worker, read_json, remove_request_artifact, request_id_from_processing_path, request_is_expired, write_json_atomic
     from shared.execution_bridge_logic import (
         ExecutionState,
         build_unavailable_snapshot,
         close_order,
-        modify_order,
         place_order,
         sync_state_payload,
     )
     from shared.event_contract import normalize_slot_id
 except Exception:
     from runner.app.shared.config import RunnerEnv
-    from runner.app.shared.execution_bridge_files import iter_claimed_requests, read_json, remove_request_artifact, request_id_from_processing_path, request_is_expired, write_json_atomic
+    from runner.app.shared.execution_bridge_files import iter_requests_for_worker, read_json, remove_request_artifact, request_id_from_processing_path, request_is_expired, write_json_atomic
     from runner.app.shared.execution_bridge_logic import (
         ExecutionState,
         build_unavailable_snapshot,
         close_order,
-        modify_order,
         place_order,
         sync_state_payload,
     )
@@ -194,8 +192,6 @@ class WorkerExecutionBridge:
             return False, reason, {}
         if command_type == "PLACE_ORDER":
             accepted, reason, result_payload = place_order(mt5, payload)
-        elif command_type == "MODIFY_ORDER":
-            accepted, reason, result_payload = modify_order(mt5, payload)
         elif command_type == "CLOSE_ORDER":
             accepted, reason, result_payload = close_order(mt5, payload)
         else:
@@ -206,10 +202,10 @@ class WorkerExecutionBridge:
 
     def process_once(self) -> int:
         processed = 0
-        for claimed in iter_claimed_requests(self.request_dir):
+        for processing_path in iter_requests_for_worker(self.request_dir):
             processed += 1
             try:
-                request = self._read_request(claimed)
+                request = self._read_request(processing_path)
                 if request_is_expired(request):
                     self._state.record(request, accepted=False, reason="bridge_request_expired", result_payload={})
                     self._write_snapshot(self._unavailable_snapshot("bridge_request_expired"))
@@ -218,11 +214,11 @@ class WorkerExecutionBridge:
                 accepted, reason, payload = self.handle(request)
                 self._write_response(request, accepted=accepted, reason=reason, payload=payload)
             except Exception as exc:
-                fallback = {"request_id": request_id_from_processing_path(claimed), "command_type": "UNKNOWN"}
+                fallback = {"request_id": request_id_from_processing_path(processing_path), "command_type": "UNKNOWN"}
                 self._write_response(fallback, accepted=False, reason=str(exc), payload={})
-                self.log.exception("[WORKER_EXEC_BRIDGE] request failed slot_id=%s file=%s err=%s", self.slot_id, claimed.name, exc)
+                self.log.exception("[WORKER_EXEC_BRIDGE] request failed slot_id=%s file=%s err=%s", self.slot_id, processing_path.name, exc)
             finally:
-                remove_request_artifact(claimed)
+                remove_request_artifact(processing_path)
         return processed
 
     def run(self, stop_event: threading.Event) -> None:

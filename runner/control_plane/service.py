@@ -36,6 +36,22 @@ log = logging.getLogger("runner.control_plane")
 _IN_FLIGHT_VERIFICATION_STATUSES = frozenset({"queued", "received", "slot_locked", "bundle_fetched", "running"})
 _QUEUE_STREAM_KEY_FIELD = "__runner_queue_stream_key__"
 _QUEUE_STREAM_ID_FIELD = "__runner_queue_stream_id__"
+_EVENT_RETRY_QUICK_SCAN_LIMIT = 500
+_EVENT_RETRY_FULL_SCAN_INTERVAL_SEC = 300.0
+_IMMEDIATE_BACKEND_EVENT_TYPES = frozenset(
+    {
+        EventType.BOT_STARTED,
+        EventType.BOT_STOPPED,
+        EventType.COMMAND_REJECTED,
+        EventType.ORDER_SENT,
+        EventType.ORDER_FILLED,
+        EventType.ORDER_REJECTED,
+        EventType.POSITION_UPDATED,
+        EventType.SLOT_BROKEN,
+        EventType.SLOT_DEGRADED,
+        EventType.SLOT_IPC_READY,
+    }
+)
 
 globals()["_" + "policy_target_session_id"] = policy_target_session_id
 
@@ -65,6 +81,7 @@ class BackendIntegratedEventPublisher:
         self._stop = threading.Event()
         self._retry_wake = threading.Event()
         self._retry_thread: threading.Thread | None = None
+        self._last_full_retry_scan_at = time.time()
 
     def start(self) -> None:
         if self._retry_thread and self._retry_thread.is_alive():
@@ -115,8 +132,12 @@ class BackendIntegratedEventPublisher:
             try:
                 self._stream_publisher.publish(event)
                 stream_published = True
-            except Exception as exc:
-                log.warning("stream publish failed event_id=%s type=%s err=%s", event.event_id, event.event_type, exc)
+            except Exception:
+                log.warning(
+                    "stream publish failed",
+                    exc_info=True,
+                    extra={"event_id": event.event_id, "event_type": str(event.event_type)},
+                )
 
         if self._backend_client.enabled and not backend_published:
             try:
@@ -125,7 +146,11 @@ class BackendIntegratedEventPublisher:
             except Exception as exc:
                 last_error = str(exc)
                 self._alert_notifier.notify_backend_delivery_failure(event, exc)
-                log.warning("backend event post failed event_id=%s type=%s err=%s", event.event_id, event.event_type, exc)
+                log.warning(
+                    "backend event post failed",
+                    exc_info=True,
+                    extra={"event_id": event.event_id, "event_type": str(event.event_type)},
+                )
 
         self._alert_notifier.notify_event(event)
 
@@ -153,8 +178,14 @@ class BackendIntegratedEventPublisher:
         if not bool(self._backend_client.enabled):
             return 0
         now = time.time()
+        full_scan = now - self._last_full_retry_scan_at >= _EVENT_RETRY_FULL_SCAN_INTERVAL_SEC
+        if full_scan:
+            self._last_full_retry_scan_at = now
         retried = 0
-        for event_id, record in self._event_store.iter_records():
+        for event_id, record in self._event_store.iter_records(
+            newest_first=not full_scan,
+            limit=None if full_scan else _EVENT_RETRY_QUICK_SCAN_LIMIT,
+        ):
             if bool(record.get("published")):
                 continue
             next_retry_at = float(record.get("next_retry_at") or 0.0)
@@ -166,6 +197,15 @@ class BackendIntegratedEventPublisher:
             self._publish_attempt(event, existing=record)
             retried += 1
         return retried
+
+    def _publish_immediate_async(self, event: RunnerEvent, existing: dict[str, Any]) -> None:
+        thread = threading.Thread(
+            target=self._publish_attempt,
+            kwargs={"event": event, "existing": existing},
+            daemon=True,
+            name=f"runner_backend_event_{event.event_type.value.lower()}",
+        )
+        thread.start()
 
     def _retry_loop(self) -> None:
         while not self._stop.is_set():
@@ -204,6 +244,9 @@ class BackendIntegratedEventPublisher:
             "updated_at": time.time(),
         }
         self._event_store.put(event.event_id, updated)
+        if event.event_type in _IMMEDIATE_BACKEND_EVENT_TYPES:
+            self._publish_immediate_async(event, updated)
+            return
         self._retry_wake.set()
 
 
@@ -247,8 +290,14 @@ class RunnerControlPlaneService:
         self._redis = None
         if redis_lib is not None:
             try:
-                self._redis = redis_lib.from_url(self._env.redis_url, decode_responses=True)
-            except Exception:
+                self._redis = redis_lib.from_url(
+                    self._env.redis_url,
+                    decode_responses=True,
+                    socket_connect_timeout=2,
+                    socket_timeout=2,
+                )
+            except Exception as exc:
+                log.warning("control plane redis client init failed err=%s", exc)
                 self._redis = None
 
     @staticmethod
@@ -279,6 +328,7 @@ class RunnerControlPlaneService:
         for thread in self._threads:
             thread.start()
         self._restore_pending_verifications()
+        log.info("control plane command transport=redis_queue consumers=%s", worker_count)
 
     def stop(self) -> None:
         self._stop.set()

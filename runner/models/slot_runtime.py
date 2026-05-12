@@ -41,6 +41,11 @@ class SlotState(StrEnum):
     STOPPING = "STOPPING"
     STOPPED = "STOPPED"
     REBUILDING = "REBUILDING"
+    EXECUTOR_PREPARING = "EXECUTOR_PREPARING"
+    EXECUTOR_READY = "EXECUTOR_READY"
+    LISTENING = "LISTENING"
+    EXECUTOR_STOPPING = "EXECUTOR_STOPPING"
+    EXECUTOR_BROKEN = "EXECUTOR_BROKEN"
 
 
 class SlotFailureCategory(StrEnum):
@@ -279,27 +284,32 @@ class SlotRuntimeRecord:
 
 class SlotStateMachine:
     _ALLOWED: dict[SlotState, set[SlotState]] = {
-        SlotState.EMPTY: {SlotState.CREATED, SlotState.SEEDED, SlotState.PREPARING, SlotState.VERIFYING},
+        SlotState.EMPTY: {SlotState.CREATED, SlotState.SEEDED, SlotState.PREPARING, SlotState.VERIFYING, SlotState.EXECUTOR_PREPARING},
         SlotState.CREATED: {SlotState.SEEDED, SlotState.REBUILDING, SlotState.EMPTY},
         SlotState.SEEDED: {SlotState.PROVISIONING, SlotState.RESIDENT_STARTING, SlotState.REBUILDING, SlotState.DEGRADED, SlotState.REJECTED, SlotState.EMPTY},
         SlotState.PROVISIONING: {SlotState.RESIDENT_STARTING, SlotState.IPC_READY, SlotState.DEGRADED, SlotState.REJECTED, SlotState.BROKEN, SlotState.STOPPING},
         SlotState.RESIDENT_STARTING: {SlotState.TERMINAL_LAUNCHED, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING},
         SlotState.TERMINAL_LAUNCHED: {SlotState.IPC_CHECKING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING},
         SlotState.IPC_CHECKING: {SlotState.IPC_READY, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING},
-        SlotState.IPC_READY: {SlotState.WARM_IDLE, SlotState.IPC_CHECKING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING, SlotState.BROKEN},
-        SlotState.WARM_IDLE: {SlotState.RESERVED, SlotState.PREPARING, SlotState.IPC_CHECKING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING, SlotState.BROKEN},
+        SlotState.IPC_READY: {SlotState.WARM_IDLE, SlotState.IPC_CHECKING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING, SlotState.BROKEN, SlotState.EXECUTOR_PREPARING},
+        SlotState.WARM_IDLE: {SlotState.RESERVED, SlotState.PREPARING, SlotState.IPC_CHECKING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING, SlotState.BROKEN, SlotState.EXECUTOR_PREPARING},
         SlotState.RESERVED: {SlotState.RUNNING, SlotState.PREPARING, SlotState.STOPPING, SlotState.DEGRADED},
         SlotState.PREPARING: {SlotState.READY, SlotState.IPC_READY, SlotState.BROKEN, SlotState.STOPPING},
         SlotState.VERIFYING: {SlotState.READY, SlotState.DEGRADED, SlotState.BROKEN, SlotState.STOPPING},
-        SlotState.READY: {SlotState.PREPARING, SlotState.ACTIVE, SlotState.RUNNING, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.STOPPING, SlotState.BROKEN, SlotState.VERIFYING, SlotState.DEGRADED},
+        SlotState.READY: {SlotState.PREPARING, SlotState.ACTIVE, SlotState.RUNNING, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.STOPPING, SlotState.BROKEN, SlotState.VERIFYING, SlotState.DEGRADED, SlotState.EXECUTOR_PREPARING},
         SlotState.ACTIVE: {SlotState.DEGRADED, SlotState.STOPPING, SlotState.BROKEN},
         SlotState.RUNNING: {SlotState.STOPPING, SlotState.DEGRADED, SlotState.BROKEN},
         SlotState.DEGRADED: {SlotState.ACTIVE, SlotState.BROKEN, SlotState.STOPPING, SlotState.READY, SlotState.REBUILDING, SlotState.PROVISIONING, SlotState.RESIDENT_STARTING, SlotState.IPC_READY, SlotState.REJECTED},
         SlotState.BROKEN: {SlotState.REBUILDING, SlotState.STOPPING},
         SlotState.REJECTED: {SlotState.REBUILDING, SlotState.PROVISIONING, SlotState.STOPPING},
         SlotState.STOPPING: {SlotState.READY, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.STOPPED, SlotState.BROKEN},
-        SlotState.STOPPED: {SlotState.READY, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.REBUILDING, SlotState.EMPTY, SlotState.PREPARING, SlotState.VERIFYING},
+        SlotState.STOPPED: {SlotState.READY, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.REBUILDING, SlotState.EMPTY, SlotState.PREPARING, SlotState.VERIFYING, SlotState.EXECUTOR_PREPARING},
         SlotState.REBUILDING: {SlotState.SEEDED, SlotState.READY, SlotState.IPC_READY, SlotState.PROVISIONING, SlotState.RESIDENT_STARTING, SlotState.BROKEN},
+        SlotState.EXECUTOR_PREPARING: {SlotState.EXECUTOR_READY, SlotState.EXECUTOR_STOPPING, SlotState.EXECUTOR_BROKEN, SlotState.READY},
+        SlotState.EXECUTOR_READY: {SlotState.LISTENING, SlotState.EXECUTOR_STOPPING, SlotState.EXECUTOR_BROKEN},
+        SlotState.LISTENING: {SlotState.EXECUTOR_STOPPING, SlotState.EXECUTOR_BROKEN},
+        SlotState.EXECUTOR_STOPPING: {SlotState.READY, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.STOPPED, SlotState.EXECUTOR_BROKEN},
+        SlotState.EXECUTOR_BROKEN: {SlotState.REBUILDING, SlotState.READY, SlotState.STOPPED},
     }
 
     def __init__(

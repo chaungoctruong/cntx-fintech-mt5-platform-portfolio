@@ -227,20 +227,18 @@ else {
 $transport = (Get-EnvVal "RUNNER_COMMAND_TRANSPORT").Trim().ToLowerInvariant()
 if (-not $transport) { $transport = (Get-EnvVal "RUNNER_TRANSPORT").Trim().ToLowerInvariant() }
 if (-not $transport) { $transport = "redis_queue" }
+if ($transport -ne "redis_queue") {
+    Add-Result "WARN" ("Transport is " + $transport + " — runner only supports redis_queue; set RUNNER_TRANSPORT=redis_queue.")
+}
 
 $redisUrl = (Get-EnvVal "BOT_COMMAND_QUEUE_REDIS_URL").Trim()
 if (-not $redisUrl) { $redisUrl = (Get-EnvVal "REDIS_URL").Trim() }
 
-if ($transport -eq "http_poll") {
-    Add-Result "PASS" "Transport is http_poll - Redis URL not required for this check"
+if ($redisUrl -and -not (Test-PlaceholderValue $redisUrl)) {
+    Add-Result "PASS" "Redis URL key present (value not shown)"
 }
 else {
-    if ($redisUrl -and -not (Test-PlaceholderValue $redisUrl)) {
-        Add-Result "PASS" "Redis URL key present (value not shown)"
-    }
-    else {
-        Add-Result "FAIL" "Redis URL missing or placeholder (required for transport=$transport)"
-    }
+    Add-Result "FAIL" "Redis URL missing or placeholder (required for redis_queue transport)"
 }
 
 # --- Network ---
@@ -254,7 +252,7 @@ if (-not $SkipNetwork) {
             Add-Result "WARN" 'Backend base URL not reachable from this host (firewall/DNS/TLS); verify manually.'
         }
     }
-    if ($transport -ne "http_poll" -and $redisUrl -and -not (Test-PlaceholderValue $redisUrl)) {
+    if ($redisUrl -and -not (Test-PlaceholderValue $redisUrl)) {
         $ep = Get-RedisHostPort -Url $redisUrl
         if ($ep) {
             try {

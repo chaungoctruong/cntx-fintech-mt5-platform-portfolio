@@ -1,6 +1,8 @@
-# Scale / new Windows runner server — runbook
+# Scale / máy Windows runner mới — runbook
 
-Mục tiêu: bring-up node mới **giống** production đã freeze (tag + manifest + preflight), tránh lệch `.env`, path, hoặc identity queue.
+**Tiếng Việt:** runbook mở rộng / bring-up node Windows runner mới.
+
+**Mục tiêu:** bring-up node mới **giống** production đã freeze (tag + manifest + preflight), tránh lệch `.env`, path, hoặc identity queue.
 
 **Không** thay thế cho maintenance window khi cắt traffic — bước cuối vẫn cần backend đồng bộ `NODE_ID` / queue Redis.
 
@@ -53,7 +55,7 @@ py -3.12 -m venv .venv
 | `NODE_ID` / `RUNNER_ID` | Trùng policy backend; **duy nhất** trên fleet. |
 | `BACKEND_URL` / `RUNNER_CONTROL_PLANE_URL` | Base URL control plane. |
 | `BACKEND_API_KEY` | Từ kênh bảo mật. |
-| `REDIS_URL` / `BOT_COMMAND_QUEUE_REDIS_URL` | Writer endpoint; nếu `http_poll` thì xác nhận transport không bắt Redis. |
+| `REDIS_URL` / `BOT_COMMAND_QUEUE_REDIS_URL` | Writer endpoint — **bắt buộc**; runner chỉ nhận command qua Redis. |
 | `MT5_RUNNER_COMMAND_QUEUE` / `MT5_RUNNER_VERIFICATION_QUEUE` | Khớp `NODE_ID`. |
 | `RUNNER_TEMPLATES_ROOT`, `RUNNER_SLOTS_ROOT` | Path thật trên ổ mới nếu khác default. |
 
@@ -107,7 +109,7 @@ So khớp output với manifest (runner id, Redis, backend).
 
 | Triệu chứng | Nguyên nhân hay gặp |
 |-------------|---------------------|
-| Runner không nhận command | Sai `NODE_ID` vs queue `MT5_RUNNER_*`; sai `REDIS_URL`; transport `http_poll` nhưng backend vẫn push Redis. |
+| Runner không nhận command | Sai `NODE_ID` vs queue `MT5_RUNNER_*`; sai `REDIS_URL`; Redis down/firewall; backend không `XADD`/push vào đúng queue. |
 | 401 / invalid API key | `BACKEND_API_KEY` lệch với backend; header name sai. |
 | Redis timeout | Firewall/Tailscale; trỏ nhầm replica read-only thay vì writer. |
 | `[FATAL] TEMPLATES_ROOT` | Path template không có `terminal64.exe`; ổ chữ khác sau clone. |

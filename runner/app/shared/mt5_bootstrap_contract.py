@@ -150,7 +150,15 @@ def spawn_mt5_subprocess(
     slot_dir: str,
     config_path: str,
     log,
-    **_: Any,
+    **kwargs: Any,
 ) -> bool:
     """Compatibility wrapper for verification callers that pass login kwargs."""
-    return _core_spawn_mt5_subprocess(terminal_path, slot_dir, config_path, log)
+    return _core_spawn_mt5_subprocess(
+        terminal_path,
+        slot_dir,
+        config_path,
+        log,
+        login=kwargs.get("login"),
+        password=str(kwargs.get("password") or ""),
+        server=str(kwargs.get("server") or ""),
+    )

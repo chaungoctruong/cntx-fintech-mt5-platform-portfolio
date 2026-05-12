@@ -110,7 +110,7 @@ def _failed_result(request: dict[str, Any], env: RunnerEnv, reason: str) -> dict
 def main() -> int:
     started_at = time.monotonic()
     args = _parse_args()
-    load_env()
+    load_env(override=True)
     ensure_required_env()
     env = RunnerEnv()
     current_session_id = _current_process_session_id()

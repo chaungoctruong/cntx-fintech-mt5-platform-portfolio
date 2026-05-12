@@ -24,10 +24,30 @@ def _job_int(job: dict[str, Any], *keys: str) -> int | None:
 def hot_swap_precheck(mt5_mod, job: dict[str, Any], target_server: str, log, slot_id: str, profile_id: str) -> tuple[bool, str]:
     try:
         ai = mt5_mod.account_info()
-    except Exception as e:
-        log.warning("[HOT_SWAP_CHECK] account_info failed slot=%s err=%s", slot_id, e)
+    except Exception:
+        log.warning(
+            "hot swap precheck: mt5.account_info() raised",
+            exc_info=True,
+            extra={
+                "phase": "hot_swap_precheck",
+                "reason": "account_info_error",
+                "slot_id": slot_id,
+                "profile_id": profile_id,
+                "hint": "MT5 IPC likely degraded; expect cold fallback path",
+            },
+        )
         return False, "account_info_error"
     if not ai:
+        log.info(
+            "hot swap precheck: no account snapshot from MT5",
+            extra={
+                "phase": "hot_swap_precheck",
+                "reason": "no_account_snapshot",
+                "slot_id": slot_id,
+                "profile_id": profile_id,
+                "hint": "terminal not yet logged in; cold path will perform initial login",
+            },
+        )
         return False, "no_account_snapshot"
     current_srv = norm_server(getattr(ai, "server", "") or "")
     tgt_srv = norm_server(target_server)

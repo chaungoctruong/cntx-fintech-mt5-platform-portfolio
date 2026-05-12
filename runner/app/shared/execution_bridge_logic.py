@@ -1,8 +1,126 @@
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+
+_log = logging.getLogger("runner.app.shared.execution_bridge_logic")
+
+
+# MT5 trade server return codes — kept as constants so retry/diagnostic logic
+# does not depend on importing the MetaTrader5 module at module-import time
+# (the module is only available inside per-slot worker processes).
+# Source: https://www.mql5.com/en/docs/constants/errorswarnings/enum_trade_return_codes
+_TRADE_RETCODE_REQUOTE = 10004
+_TRADE_RETCODE_TRADE_CONTEXT_BUSY = 10027
+_TRADE_RETCODE_INVALID_FILL = 10030
+_TRADE_RETCODE_TIMEOUT = 10008
+_TRADE_RETCODE_PRICE_CHANGED = 10020
+_TRADE_RETCODE_PRICE_OFF = 10021
+
+# Retry-safe codes: the order was not placed at all, so a re-send cannot
+# create a duplicate position.
+_RETRYABLE_RETCODES: frozenset[int] = frozenset({
+    _TRADE_RETCODE_TRADE_CONTEXT_BUSY,
+    _TRADE_RETCODE_TIMEOUT,
+    _TRADE_RETCODE_REQUOTE,
+    _TRADE_RETCODE_PRICE_CHANGED,
+    _TRADE_RETCODE_PRICE_OFF,
+})
+
+_RETRY_BACKOFF_SEC: tuple[float, ...] = (0.5, 1.0, 2.0)
+
+
+def _pick_filling_mode(mt5_module, symbol: str, payload: dict[str, Any]) -> int:
+    """Pick a broker-supported order filling mode.
+
+    Reads ``symbol_info(symbol).filling_mode`` (a bitmask: 1=FOK, 2=IOC,
+    4=RETURN per MT5 docs) and returns the first supported value, preferring
+    IOC (most common). Falls back to IOC when symbol_info is unavailable —
+    mirrors prior hardcoded behaviour. Explicit ``payload['type_filling']``
+    always wins.
+    """
+    explicit = payload.get("type_filling")
+    if explicit not in (None, ""):
+        try:
+            return int(explicit)
+        except Exception:
+            pass
+
+    fok = int(getattr(mt5_module, "ORDER_FILLING_FOK", 0) or 0)
+    ioc = int(getattr(mt5_module, "ORDER_FILLING_IOC", 1) or 1)
+    ret = int(getattr(mt5_module, "ORDER_FILLING_RETURN", 2) or 2)
+
+    if not getattr(mt5_module, "symbol_info", None):
+        return ioc
+    try:
+        info = mt5_module.symbol_info(symbol)
+    except Exception:
+        info = None
+    mask = int(getattr(info, "filling_mode", 0) or 0) if info is not None else 0
+    if mask <= 0:
+        return ioc
+    # Bitmask: bit0=FOK(1), bit1=IOC(2), bit2=RETURN(4). Prefer IOC.
+    if mask & 2:
+        return ioc
+    if mask & 1:
+        return fok
+    if mask & 4:
+        return ret
+    return ioc
+
+
+def _send_order_with_retry(
+    mt5_module,
+    request: dict[str, Any],
+    *,
+    symbol: str,
+    command_id: str,
+    operation: str,
+) -> tuple[Any, dict[str, Any], int]:
+    """Send an order, retrying once per backoff slot on transient retcodes.
+
+    Returns ``(result, raw_dict, attempts)``. ``result`` may be ``None`` if
+    every attempt failed at the IPC layer; ``raw_dict`` is the last attempt's
+    decoded result (empty when ``result is None``).
+    """
+    last_result = None
+    last_raw: dict[str, Any] = {}
+    attempts = 0
+    for attempt in range(len(_RETRY_BACKOFF_SEC) + 1):
+        attempts = attempt + 1
+        last_result = mt5_module.order_send(request)
+        if last_result is None:
+            return None, {}, attempts
+        last_raw = last_result._asdict() if hasattr(last_result, "_asdict") else {"result": str(last_result)}
+        retcode = int(last_raw.get("retcode") or 0)
+        if retcode not in _RETRYABLE_RETCODES:
+            return last_result, last_raw, attempts
+        if attempt >= len(_RETRY_BACKOFF_SEC):
+            break
+        delay = _RETRY_BACKOFF_SEC[attempt]
+        _log.warning(
+            "order_send retryable retcode; backing off",
+            extra={
+                "phase": "order_send_retry",
+                "operation": operation,
+                "symbol": symbol,
+                "command_id": command_id,
+                "retcode": retcode,
+                "comment": str(last_raw.get("comment") or ""),
+                "attempt": attempts,
+                "max_attempts": len(_RETRY_BACKOFF_SEC) + 1,
+                "delay_sec": delay,
+                "hint": (
+                    "MT5 trade context busy or transient market state; safe to retry —"
+                    " order was not placed yet"
+                ),
+            },
+        )
+        time.sleep(delay)
+    return last_result, last_raw, attempts
 
 
 def success_codes(mt5_module) -> set[int]:
@@ -20,8 +138,6 @@ def event_type_for_execution(command_type: str, payload: dict[str, Any], accepte
     if not accepted:
         return "ORDER_REJECTED"
     upper = str(command_type or "").strip().upper()
-    if upper == "MODIFY_ORDER":
-        return "RUNTIME_LOG"
     if upper == "CLOSE_ORDER":
         return "ORDER_FILLED"
     if upper == "PLACE_ORDER":
@@ -38,8 +154,6 @@ def message_for_execution(command_type: str, accepted: bool, reason: str, *, acc
         return f"{upper} rejected: {reason or 'execution_failed'}".strip()
     if upper == "PLACE_ORDER":
         return f"Order execution accepted by {accepted_prefix}"
-    if upper == "MODIFY_ORDER":
-        return "Order modification applied"
     if upper == "CLOSE_ORDER":
         return "Position close executed"
     return f"{upper} processed"
@@ -157,6 +271,22 @@ def _payload_magic(payload: dict[str, Any]) -> int:
         return 0
 
 
+def _payload_close_target(payload: dict[str, Any]) -> tuple[int, str]:
+    saw_value = False
+    for key in ("ticket", "position", "position_id"):
+        raw = payload.get(key)
+        if raw is None or not str(raw).strip():
+            continue
+        saw_value = True
+        try:
+            target = int(str(raw).strip())
+        except Exception:
+            continue
+        if target > 0:
+            return target, ""
+    return 0, "invalid_position" if saw_value else "missing_position"
+
+
 def _validate_position_magic(position: Any, payload: dict[str, Any]) -> tuple[bool, str]:
     expected = _payload_magic(payload)
     try:
@@ -215,51 +345,44 @@ def place_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[st
         "magic": int(payload.get("magic") or 0),
         "comment": _trace_comment(payload, "cntx-runner"),
         "type_time": int(payload.get("type_time") or getattr(mt5_module, "ORDER_TIME_GTC", 0)),
-        "type_filling": int(payload.get("type_filling") or getattr(mt5_module, "ORDER_FILLING_IOC", 1)),
+        "type_filling": _pick_filling_mode(mt5_module, symbol, payload),
     }
-    result = mt5_module.order_send(request)
+    command_id_str = str(payload.get("command_id") or payload.get("idempotency_key") or "")
+    result, raw, attempts = _send_order_with_retry(
+        mt5_module,
+        request,
+        symbol=symbol,
+        command_id=command_id_str,
+        operation="PLACE_ORDER",
+    )
     if result is None:
-        return False, str(mt5_module.last_error() if mt5_module else "order_send_failed"), {"request": request}
-    raw = result._asdict() if hasattr(result, "_asdict") else {"result": str(result)}
+        last_err = str(mt5_module.last_error() if mt5_module else "order_send_failed")
+        _log.error(
+            "order_send returned None",
+            extra={
+                "phase": "place_order",
+                "reason": "ipc_no_result",
+                "symbol": symbol,
+                "command_id": command_id_str,
+                "attempts": attempts,
+                "last_error": last_err,
+                "hint": "MT5 IPC dropped the request; check terminal liveness + restart slot if recurring",
+            },
+        )
+        return False, last_err, {"request": request, "attempts": attempts}
     accepted = int(raw.get("retcode") or 0) in success_codes(mt5_module)
-    return accepted, str(raw.get("comment") or raw.get("retcode") or ""), {"request": request, "result": raw}
-
-
-def modify_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
-    ok, reason = _require_command_id(payload)
-    if not ok:
-        return False, reason, {}
-    ok, reason = _validate_magic(payload)
-    if not ok:
-        return False, reason, {}
-    target = int(payload.get("position") or payload.get("ticket") or 0)
-    if target <= 0:
-        return False, "missing_ticket", {}
-    positions = list(mt5_module.positions_get(ticket=target) or [])
-    if not positions:
-        return False, "position_not_found", {}
-    position = positions[0]
-    symbol = str(getattr(position, "symbol", "") or payload.get("symbol") or "").strip()
-    ok, reason = _validate_symbol_policy(symbol, payload)
-    if not ok:
-        return False, reason, {}
-    ok, reason = _validate_position_magic(position, payload)
-    if not ok:
-        return False, reason, {}
-    request = {
-        "action": getattr(mt5_module, "TRADE_ACTION_SLTP", 6),
-        "position": target,
-        "sl": float(payload.get("sl") or 0.0),
-        "tp": float(payload.get("tp") or 0.0),
-        "magic": int(payload.get("magic") or 0),
-        "comment": _trace_comment(payload, "cntx-modify"),
-    }
-    result = mt5_module.order_send(request)
-    if result is None:
-        return False, str(mt5_module.last_error() if mt5_module else "modify_failed"), {"request": request}
-    raw = result._asdict() if hasattr(result, "_asdict") else {"result": str(result)}
-    accepted = int(raw.get("retcode") or 0) in success_codes(mt5_module)
-    return accepted, str(raw.get("comment") or raw.get("retcode") or ""), {"request": request, "result": raw}
+    if accepted and attempts > 1:
+        _log.info(
+            "order_send succeeded after retry",
+            extra={
+                "phase": "place_order",
+                "symbol": symbol,
+                "command_id": command_id_str,
+                "attempts": attempts,
+                "retcode": int(raw.get("retcode") or 0),
+            },
+        )
+    return accepted, str(raw.get("comment") or raw.get("retcode") or ""), {"request": request, "result": raw, "attempts": attempts}
 
 
 def close_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -269,9 +392,9 @@ def close_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[st
     ok, reason = _validate_magic(payload)
     if not ok:
         return False, reason, {}
-    target = int(payload.get("position") or payload.get("ticket") or 0)
+    target, reason = _payload_close_target(payload)
     if target <= 0:
-        return False, "missing_position", {}
+        return False, reason, {}
     positions = list(mt5_module.positions_get(ticket=target) or [])
     if not positions:
         return False, "position_not_found", {}
@@ -304,14 +427,45 @@ def close_order(mt5_module, payload: dict[str, Any]) -> tuple[bool, str, dict[st
         "magic": int(payload.get("magic") or 0),
         "comment": _trace_comment(payload, "cntx-close"),
         "type_time": getattr(mt5_module, "ORDER_TIME_GTC", 0),
-        "type_filling": getattr(mt5_module, "ORDER_FILLING_IOC", 1),
+        "type_filling": _pick_filling_mode(mt5_module, symbol, payload),
     }
-    result = mt5_module.order_send(request)
+    command_id_str = str(payload.get("command_id") or payload.get("idempotency_key") or "")
+    result, raw, attempts = _send_order_with_retry(
+        mt5_module,
+        request,
+        symbol=symbol,
+        command_id=command_id_str,
+        operation="CLOSE_ORDER",
+    )
     if result is None:
-        return False, str(mt5_module.last_error() if mt5_module else "close_failed"), {"request": request}
-    raw = result._asdict() if hasattr(result, "_asdict") else {"result": str(result)}
+        last_err = str(mt5_module.last_error() if mt5_module else "close_failed")
+        _log.error(
+            "close_order returned None",
+            extra={
+                "phase": "close_order",
+                "reason": "ipc_no_result",
+                "symbol": symbol,
+                "ticket": target,
+                "command_id": command_id_str,
+                "attempts": attempts,
+                "last_error": last_err,
+                "hint": "position may still be open in MT5; verify via positions_get on next sync",
+            },
+        )
+        return False, last_err, {"request": request, "attempts": attempts}
     accepted = int(raw.get("retcode") or 0) in success_codes(mt5_module)
-    return accepted, str(raw.get("comment") or raw.get("retcode") or ""), {"request": request, "result": raw}
+    if accepted and attempts > 1:
+        _log.info(
+            "close_order succeeded after retry",
+            extra={
+                "phase": "close_order",
+                "symbol": symbol,
+                "ticket": target,
+                "command_id": command_id_str,
+                "attempts": attempts,
+            },
+        )
+    return accepted, str(raw.get("comment") or raw.get("retcode") or ""), {"request": request, "result": raw, "attempts": attempts}
 
 
 @dataclass(slots=True)

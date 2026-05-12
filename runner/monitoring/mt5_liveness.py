@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 try:
@@ -15,6 +16,9 @@ except ImportError:  # Python 3.10 compatibility.
             return str(self.value)
 from pathlib import Path
 from typing import Any, Callable, Protocol
+
+
+_log = logging.getLogger("runner.monitoring.mt5_liveness")
 
 try:
     import psutil
@@ -200,6 +204,10 @@ class MT5TerminalLivenessWatchdog:
             float(getattr(env, "mt5_recovery_boot_timeout_sec", self._boot_grace_sec) or self._boot_grace_sec),
         )
         self._recover_fatal_runtime_state = bool(getattr(env, "mt5_recover_fatal_runtime_state", False))
+        # Per-slot last-logged signature so we only log on real transitions.
+        # Watchdog inspects each slot every poll; without this dedupe a slot
+        # stuck DEGRADED would write the same log every 5s.
+        self._last_logged_signature: dict[str, tuple[str, str]] = {}
 
     def inspect_record(self, record: SlotRuntimeRecord) -> MT5LivenessReport:
         account_id = record.binding.account_id if record.binding else ""
@@ -349,6 +357,47 @@ class MT5TerminalLivenessWatchdog:
 
         state = self._resolve_state(reasons, recycle)
         reason = reasons[0] if reasons else "mt5_terminal_healthy"
+
+        # Log transitions only — same (state, reason) pair repeating across ticks
+        # would spam journals while the slot is stuck. Recovery into HEALTHY also
+        # produces a single info line so the operator can see the heal moment.
+        signature = (state.value, reason)
+        previous = self._last_logged_signature.get(public_slot_id)
+        if signature != previous:
+            self._last_logged_signature[public_slot_id] = signature
+            base_extra = {
+                "phase": "mt5_liveness",
+                "slot_id": public_slot_id,
+                "storage_slot_id": storage_slot_id,
+                "account_id": account_id or observed_account_id,
+                "deployment_id": deployment_id or observed_deployment_id,
+                "reason": reason,
+                "reasons": list(reasons),
+                "recycle_required": recycle.required,
+                "recycle_scope": recycle.scope,
+                "runtime_state": runtime_state,
+                "worker_alive": worker_alive,
+                "terminal_running": terminal_running,
+                "snapshot_age_sec": snapshot_age_sec,
+                "active_job_age_sec": active_job_age_sec,
+                "previous_state": previous[0] if previous else None,
+                "previous_reason": previous[1] if previous else None,
+            }
+            if state == MT5LivenessState.BROKEN:
+                _log.warning(
+                    "mt5 liveness transition: slot BROKEN; recycle plan ready",
+                    extra={
+                        **base_extra,
+                        "hint": (
+                            "watchdog will recycle scope=" + recycle.scope + "; if recurring, check recovery coordinator log"
+                        ),
+                    },
+                )
+            elif state == MT5LivenessState.DEGRADED:
+                _log.info("mt5 liveness transition: slot DEGRADED", extra=base_extra)
+            elif previous is not None and previous[0] != MT5LivenessState.HEALTHY.value:
+                # Recovery into HEALTHY from a non-healthy state — worth one info.
+                _log.info("mt5 liveness transition: slot HEALTHY (recovered)", extra=base_extra)
 
         return MT5LivenessReport(
             state=state,

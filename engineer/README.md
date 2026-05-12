@@ -1,70 +1,51 @@
-# Engineer Runtime Wrappers
+# Engineer runtime wrappers
 
-Status: ACTIVE RUNTIME SURFACE
+**Trạng thái:** bề mặt runtime **đang dùng** — thư mục này được worker Windows load trực tiếp. Không coi mọi thư mục con là dữ liệu thử nghiệm có thể xóa tùy tiện.
 
-This folder is consumed directly by the Windows worker strategy loader.
+## Thuộc về sản phẩm gì
 
-Do not treat every folder here as disposable test residue.
+Mỗi bot production cần một **wrapper** nhỏ dưới `engineer/<bot_code>/` để `START_BOT` resolve `strategy_id` hoặc `bot_code`. Logic chiến lược thật nằm ở package bot ngoài repo runner (đường dẫn triển khai do tổ chức quy định).
 
-## What Belongs Here
-
-Each production bot needs a small wrapper:
+Cấu trúc wrapper tối thiểu:
 
 ```text
-engineer\<bot_code>\src\app\bootstrap.py
-engineer\<bot_code>\src\app\runner_impl.py
+engineer/<bot_code>/src/app/bootstrap.py
+engineer/<bot_code>/src/app/runner_impl.py
 ```
 
-The wrapper lets START_BOT resolve `strategy_id` or `bot_code`.
+## Quy tắc bắt buộc
 
-The real strategy package should live under:
+- **Không** xóa các file wrapper đang được liệt kê inventory khi “dọn dẹp”.  
+- **Không** nhét logic chiến lược đầy đủ vào wrapper — chỉ bootstrap / định tuyến.  
+- **Không** đặt mật khẩu, token, API key, `.env`, hay vật liệu DPAPI trong `engineer/`.  
+- **Không** clone `templates/verify-*` làm wrapper bot runtime.  
+- **Không** dùng thư mục này để bypass slot lock, khớp login account, hay guard START.
 
-```text
-C:\hatang\bot-trading\<BotName>
-```
-
-## What Must Not Happen
-
-Do not delete these wrapper files during cleanup:
-
-```text
-src/app/bootstrap.py
-src/app/runner_impl.py
-```
-
-Do not put real strategy logic directly into wrappers.
-
-Do not put passwords, tokens, API keys, `.env`, or DPAPI material here.
-
-Do not clone `templates\verify-*` as runtime bot wrappers.
-
-Do not use this folder to bypass slot locks, account login match, or START guards.
-
-## Current Wrapper Inventory
+## Inventory hiện tại (ví dụ)
 
 ```text
 gsalgo_mt5_bot
-  real bot package: C:\hatang\bot-trading\GsAlgo
-  required by: START_BOT for GsAlgo
+  package bot thật: do triển khai cấu hình (thường dưới thư mục bot-trading riêng)
+  required by: START_BOT cho GsAlgo
 ```
 
-## Technician Checklist
+Cập nhật inventory khi thêm/bớt bot wrapper.
 
-Before deleting or moving anything here:
+## Kiểm tra trước khi xóa / di chuyển
+
+Từ thư mục gốc repo (có venv đã cài dependency runner):
 
 ```powershell
-cd C:\hatang
-@'
-from runner.app.engine_loader import get_available_bot_codes
-print(get_available_bot_codes())
-'@ | C:\hatang\.venv\Scripts\python.exe -
+.\.venv\Scripts\python.exe -c "from runner.app.engine_loader import get_available_bot_codes; print(get_available_bot_codes())"
 ```
 
-If a bot is used by Linux/backend, its `bot_code` must remain visible in that list.
+Nếu bot còn được Linux/backend gọi, `bot_code` tương ứng phải còn xuất hiện trong danh sách.
 
-Read:
+## Đọc thêm (trong repo này)
 
-```text
-C:\hatang\docs\BOT_PACKAGE_RUNTIME_WRAPPER_CONTRACT.md
-C:\hatang\docs\CURRENT_WINDOWS_RUNNER_PRODUCT_ARCHITECTURE.md
-```
+- [README.md](../README.md) — tổng quan sản phẩm Windows runner.  
+- [runner/README.md](../runner/README.md) — luồng lệnh và module `runner/`.  
+- [docs/DOCS_INDEX.md](../docs/DOCS_INDEX.md) — mục lục runbook và kiến trúc.  
+- [runner/app/worker/bot_runner/run_main_flow/README.md](../runner/app/worker/bot_runner/run_main_flow/README.md) — map luồng START_BOT.
+
+*Tài liệu contract wrapper từng có thể nằm ở path khác trong monorepo; nếu không thấy file trong `docs/` của repo này, làm theo quy trình nội bộ tổ chức.*

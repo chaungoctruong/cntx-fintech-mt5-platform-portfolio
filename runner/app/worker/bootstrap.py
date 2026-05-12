@@ -142,7 +142,7 @@ def _release_active_job_if_our_pid(profile_id: str, slot_id: str, env: RunnerEnv
 
 
 
-def _claim_active_job_if_unclaimed(profile_id: str, slot_id: str, env: RunnerEnv, log, cmd_type: str) -> None:
+def _acquire_active_job_ownership_if_eligible(profile_id: str, slot_id: str, env: RunnerEnv, log, cmd_type: str) -> None:
     my_pid = os.getpid()
     path = env.active_jobs_dir().resolve() / f"{profile_id}.json"
     if not path.exists():
@@ -150,7 +150,7 @@ def _claim_active_job_if_unclaimed(profile_id: str, slot_id: str, env: RunnerEnv
     try:
         data = _read_job(path)
     except Exception as e:
-        log.debug("ownership_claim read check profile_id=%s err=%s", profile_id, e)
+        log.debug("ownership_acquire read check profile_id=%s err=%s", profile_id, e)
         return
     rec = data.get("pid")
     try:
@@ -161,7 +161,7 @@ def _claim_active_job_if_unclaimed(profile_id: str, slot_id: str, env: RunnerEnv
     my_token = str(os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or "").strip()
     if recorded_token and recorded_token != my_token:
         log.debug(
-            "[RUNTIME] phase=ownership_claim result=skip reason=owner_token_mismatch profile_id=%s slot_id=%s pid=%s",
+            "[RUNTIME] phase=ownership_acquire result=skip reason=owner_token_mismatch profile_id=%s slot_id=%s pid=%s",
             profile_id,
             slot_id,
             my_pid,
@@ -171,7 +171,7 @@ def _claim_active_job_if_unclaimed(profile_id: str, slot_id: str, env: RunnerEnv
     my_generation = str(os.getenv("RUNNER_RUNTIME_GENERATION") or "").strip()
     if recorded_generation and recorded_generation != my_generation:
         log.debug(
-            "[RUNTIME] phase=ownership_claim result=skip reason=runtime_generation_mismatch profile_id=%s slot_id=%s pid=%s",
+            "[RUNTIME] phase=ownership_acquire result=skip reason=runtime_generation_mismatch profile_id=%s slot_id=%s pid=%s",
             profile_id,
             slot_id,
             my_pid,
@@ -198,14 +198,14 @@ def _claim_active_job_if_unclaimed(profile_id: str, slot_id: str, env: RunnerEnv
             json.dump(data, f, ensure_ascii=False)
         os.replace(str(tmp), str(path))
         log.debug(
-            "[RUNTIME] phase=ownership_claim result=success profile_id=%s slot_id=%s pid=%s recorded_pid=%s",
+            "[RUNTIME] phase=ownership_acquire result=success profile_id=%s slot_id=%s pid=%s recorded_pid=%s",
             profile_id,
             slot_id,
             my_pid,
             rec,
         )
     except Exception as e:
-        log.debug("ownership_claim write failed profile_id=%s err=%s", profile_id, e)
+        log.debug("ownership_acquire write failed profile_id=%s err=%s", profile_id, e)
         try:
             tmp.unlink(missing_ok=True)
         except Exception:
@@ -440,7 +440,7 @@ def main() -> None:
             t0,
             result="ok",
         )
-        _claim_active_job_if_unclaimed(profile_id, slot_id, env, log, cmd_type_preview)
+        _acquire_active_job_ownership_if_eligible(profile_id, slot_id, env, log, cmd_type_preview)
 
         log.info(
             "[Slot-%s] Worker starting profile_id=%s cmd_type=%s pid=%s",

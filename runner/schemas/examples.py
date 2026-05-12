@@ -38,7 +38,6 @@ def sample_start_bot_command() -> RunnerCommand:
         risk_policy=RiskPolicy(
             max_orders=20,
             max_basket=6,
-            max_modify_per_minute=80,
             max_order_per_minute=30,
             reject_on_violation=True,
         ),
@@ -86,24 +85,6 @@ def sample_place_order_command() -> RunnerCommand:
             "sl": 3298.0,
             "tp": 3312.0,
             "comment": "linux-backend-order-request",
-        },
-    )
-
-
-def sample_modify_order_command() -> RunnerCommand:
-    base = sample_start_bot_command()
-    return RunnerCommand(
-        command_type=CommandType.MODIFY_ORDER,
-        account=base.account,
-        deployment_id=base.deployment_id,
-        risk_policy=base.risk_policy,
-        runner_profile=base.runner_profile,
-        runner_id=base.runner_id,
-        payload={
-            "position": 123456789,
-            "sl": 3300.0,
-            "tp": 3315.0,
-            "comment": "linux-backend-modify-request",
         },
     )
 
@@ -242,13 +223,13 @@ def sample_runtime_log_event() -> RunnerEvent:
         deployment_id="deploy-20260422-0001",
         runner_id="runner-node-win-01",
         slot_id="slot-01",
-        command_type=CommandType.MODIFY_ORDER.value,
-        message="Order modification applied",
+        command_type=CommandType.SYNC_STATE.value,
+        message="Runtime log emitted",
         payload={
             "execution_seq": 3,
             "event_type": "RUNTIME_LOG",
             "accepted": True,
-            "payload": {"ticket": 123456789, "retcode": "MOCK_MODIFIED"},
+            "payload": {"state_sync": "ok"},
         },
     )
 
@@ -259,7 +240,6 @@ def contract_examples() -> dict[str, Any]:
             "START_BOT": sample_start_bot_command().to_payload(),
             "STOP_BOT": sample_stop_bot_command().to_payload(),
             "PLACE_ORDER": sample_place_order_command().to_payload(),
-            "MODIFY_ORDER": sample_modify_order_command().to_payload(),
             "CLOSE_ORDER": sample_close_order_command().to_payload(),
             "SYNC_STATE": sample_sync_state_command().to_payload(),
         },

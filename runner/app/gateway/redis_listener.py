@@ -48,11 +48,13 @@ if str(_app) not in sys.path:
 try:
     from shared.config import load_env, ensure_required_env, RunnerEnv
     from shared.event_contract import build_event, normalize_slot_id as _normalize_slot_id
-    from shared.logger import get_gateway_logger
+    from shared.logger import get_gateway_logger, LogContext, redact_for_log
 except Exception:
     from runner.app.shared.config import load_env, ensure_required_env, RunnerEnv
     from runner.app.shared.event_contract import build_event, normalize_slot_id as _normalize_slot_id
-    from runner.app.shared.logger import get_gateway_logger
+    from runner.app.shared.logger import get_gateway_logger, LogContext, redact_for_log
+
+import logging as _logging
 
 load_env()
 ensure_required_env()
@@ -60,6 +62,7 @@ _env = RunnerEnv()
 _env.logs_dir.mkdir(parents=True, exist_ok=True)
 _env.pending_jobs_dir().mkdir(parents=True, exist_ok=True)
 log = get_gateway_logger(_env.logs_dir)
+audit_log = _logging.getLogger("runner.audit.commands")
 
 _writer_ctx: dict[str, Any] | None = None
 
@@ -255,7 +258,7 @@ async def _redis_ack(
     stream_key: str,
     message_id: str,
     *,
-    reclaimed: bool,
+    from_idle_pending: bool,
     normalized: str,
     incoming: str,
     profile_id: str,
@@ -267,10 +270,10 @@ async def _redis_ack(
     try:
         await r.xack(stream_key, cg, message_id)
         log.debug(
-            "[REDIS_ACK] stream=%s msg_id=%s acked=yes reclaimed=%s incoming_cmd=%s normalized=%s profile_id=%s slot_id=%s target_node=%s",
+            "[REDIS_ACK] stream=%s msg_id=%s acked=yes from_idle_pending=%s incoming_cmd=%s normalized=%s profile_id=%s slot_id=%s target_node=%s",
             stream_key,
             message_id,
-            reclaimed,
+            from_idle_pending,
             incoming or "-",
             normalized or "-",
             profile_id or "-",
@@ -298,10 +301,10 @@ async def _redis_ack(
                     r2 = _live_redis(redis)
                     await r2.xack(stream_key, cg, message_id)
                     log.debug(
-                        "[REDIS_ACK] stream=%s msg_id=%s acked=yes reclaimed=%s incoming_cmd=%s normalized=%s profile_id=%s slot_id=%s target_node=%s",
+                        "[REDIS_ACK] stream=%s msg_id=%s acked=yes from_idle_pending=%s incoming_cmd=%s normalized=%s profile_id=%s slot_id=%s target_node=%s",
                         stream_key,
                         message_id,
-                        reclaimed,
+                        from_idle_pending,
                         incoming or "-",
                         normalized or "-",
                         profile_id or "-",
@@ -355,7 +358,7 @@ async def _dispatch_redis_command(
     message_id: str,
     fields: dict[str, Any],
     *,
-    reclaimed: bool,
+    from_idle_pending: bool,
 ) -> str:
     """
     Returns 'ack' if the message should be acknowledged (success or intentional discard),
@@ -381,16 +384,87 @@ async def _dispatch_redis_command(
     target_node = str(cmd.get("target_node") or cmd.get("target_node_id") or "").strip()
 
     log.info(
-        "[REDIS_ACCEPT] stream=%s msg_id=%s reclaimed=%s incoming_cmd=%s normalized=%s profile_id=%s slot_id=%s target_node=%s",
+        "[REDIS_ACCEPT] stream=%s msg_id=%s from_idle_pending=%s incoming_cmd=%s normalized=%s profile_id=%s slot_id=%s target_node=%s",
         stream_key,
         message_id,
-        reclaimed,
+        from_idle_pending,
         incoming_lc or "-",
         canon or "-",
         profile_id or "-",
         slot_hint or "-",
         target_node or "-",
     )
+
+    # Audit every accepted Redis command to runner.audit.commands.log so we have
+    # a 90-day trail of what backend instructed each runner to do — independent
+    # of the listener_api HTTP path which has its own audit hook.
+    if not parse_err and incoming_lc:
+        audit_log.info(
+            "command received via redis stream",
+            extra={
+                "source": "redis_stream",
+                "stream_key": stream_key,
+                "message_id": message_id,
+                "from_idle_pending": from_idle_pending,
+                "incoming_cmd_type": incoming_lc,
+                "normalized_cmd_type": canon,
+                "profile_id": profile_id,
+                "slot_id": slot_hint,
+                "target_node": target_node,
+                "command_id": cmd.get("cmd_id"),
+                "trace_id": cmd.get("trace_id"),
+                "deployment_id": cmd.get("deployment_id"),
+                "payload": redact_for_log(cmd),
+            },
+        )
+
+    # Bind correlation IDs for every subsequent log line in this dispatch.
+    ctx_token = LogContext.set(
+        command_id=str(cmd.get("cmd_id") or ""),
+        trace_id=str(cmd.get("trace_id") or ""),
+        cmd_type=canon or incoming_lc or "",
+        account_login=str(cmd.get("account_login") or cmd.get("login") or ""),
+        slot_id=slot_hint,
+        profile_id=profile_id,
+    )
+    try:
+        return await _dispatch_after_audit(
+            redis,
+            cfg,
+            stream_key,
+            message_id,
+            from_idle_pending=from_idle_pending,
+            cmd=cmd,
+            raw_payload=raw_payload,
+            parse_err=parse_err,
+            field_keys=field_keys,
+            incoming_lc=incoming_lc,
+            canon=canon,
+            profile_id=profile_id,
+            slot_hint=slot_hint,
+            target_node=target_node,
+        )
+    finally:
+        LogContext.reset(ctx_token)
+
+
+async def _dispatch_after_audit(
+    redis,
+    cfg: RunnerEnv,
+    stream_key: str,
+    message_id: str,
+    *,
+    from_idle_pending: bool,
+    cmd: dict[str, Any],
+    raw_payload: str,
+    parse_err: str | None,
+    field_keys: list[str],
+    incoming_lc: str,
+    canon: str,
+    profile_id: str,
+    slot_hint: str,
+    target_node: str,
+) -> str:
 
     if parse_err:
         log.warning(
@@ -725,17 +799,17 @@ async def _dispatch_redis_command(
 
 
 async def _process_message(
-    redis, cfg: RunnerEnv, message_id: str, fields: dict[str, Any], stream_key: str, *, reclaimed: bool = False
+    redis, cfg: RunnerEnv, message_id: str, fields: dict[str, Any], stream_key: str, *, from_idle_pending: bool = False
 ) -> None:
     decision = await _dispatch_redis_command(
-        redis, cfg, stream_key, message_id, fields, reclaimed=reclaimed
+        redis, cfg, stream_key, message_id, fields, from_idle_pending=from_idle_pending
     )
     if decision != "ack":
         log.info(
-            "[REDIS_ACK] skipped stream=%s msg_id=%s reason=no_ack_pending_retry reclaimed=%s",
+            "[REDIS_ACK] skipped stream=%s msg_id=%s reason=no_ack_pending_retry from_idle_pending=%s",
             stream_key,
             message_id,
-            reclaimed,
+            from_idle_pending,
         )
         return
 
@@ -760,7 +834,7 @@ async def _process_message(
         cfg,
         stream_key,
         message_id,
-        reclaimed=reclaimed,
+        from_idle_pending=from_idle_pending,
         normalized=canon or "-",
         incoming=incoming_lc or incoming_raw or "-",
         profile_id=profile_id or "-",
@@ -862,7 +936,7 @@ async def run_gateway() -> None:
                     for _, messages in rows:
                         for mid, flds in messages:
                             await _process_message(
-                                r, cfg, str(mid), dict(flds or {}), stream_key, reclaimed=False
+                                r, cfg, str(mid), dict(flds or {}), stream_key, from_idle_pending=False
                             )
 
                 except Exception as e:
@@ -894,21 +968,21 @@ async def run_gateway() -> None:
                         log.error("Read error %s: %s", stream_key, e)
                         await asyncio.sleep(3)
 
-        async def reclaim_stream(stream_key: str, group_name: str) -> None:
-            poll = float(getattr(cfg, "redis_reclaim_poll_sec", 5) or 5)
-            min_idle = int(getattr(cfg, "redis_reclaim_min_idle_ms", 60000) or 60000)
-            batch = int(getattr(cfg, "redis_reclaim_batch", 25) or 25)
+        async def xautoclaim_idle_pending_loop(stream_key: str, group_name: str) -> None:
+            poll = float(getattr(cfg, "redis_xautoclaim_poll_sec", 5) or 5)
+            min_idle = int(getattr(cfg, "redis_xautoclaim_min_idle_ms", 60000) or 60000)
+            batch = int(getattr(cfg, "redis_xautoclaim_batch", 25) or 25)
             while True:
                 if ctx.get("aborted"):
                     log.critical(
-                        "[REDIS_STREAM_ABORT] stream=%s node_id=%s reconnect_attempt=%s listener_resumed=no reason=reclaim_stopped",
+                        "[REDIS_STREAM_ABORT] stream=%s node_id=%s reconnect_attempt=%s listener_resumed=no reason=xautoclaim_loop_stopped",
                         stream_key,
                         cfg.node_id,
                         ctx.get("reconnect_count", 0),
                     )
                     return
                 try:
-                    if not getattr(cfg, "redis_reclaim_enabled", True):
+                    if not getattr(cfg, "redis_xautoclaim_enabled", True):
                         await asyncio.sleep(poll)
                         continue
                     r = ctx["client"]
@@ -925,14 +999,18 @@ async def run_gateway() -> None:
                     entries = _decode_xautoclaim_entries(raw)
                     if entries:
                         log.info(
-                            "[REDIS_RECLAIM] stream=%s claimed=%s msg(s) min_idle_ms=%s",
+                            "[REDIS_XAUTOCLAIM] stream=%s pending_msgs=%s min_idle_ms=%s",
                             stream_key,
                             len(entries),
                             min_idle,
                         )
                     for mid, flds in entries:
-                        log.info("[REDIS_RECLAIM] stream=%s msg_id=%s delivering=reclaimed", stream_key, mid)
-                        await _process_message(r, cfg, mid, flds, stream_key, reclaimed=True)
+                        log.info(
+                            "[REDIS_XAUTOCLAIM] stream=%s msg_id=%s delivering=from_idle_pending",
+                            stream_key,
+                            mid,
+                        )
+                        await _process_message(r, cfg, mid, flds, stream_key, from_idle_pending=True)
                 except Exception as e:
                     if is_readonly_error(e, _ReadOnlyError) or is_unblocked_role_change(e):
                         ok = await recover_writer_master(
@@ -947,25 +1025,25 @@ async def run_gateway() -> None:
                         )
                         if not ok or ctx.get("aborted"):
                             log.critical(
-                                "[REDIS_STREAM_ABORT] stream=%s node_id=%s reconnect_attempt=%s listener_resumed=no reason=reclaim_recover_failed",
+                                "[REDIS_STREAM_ABORT] stream=%s node_id=%s reconnect_attempt=%s listener_resumed=no reason=xautoclaim_recover_failed",
                                 stream_key,
                                 cfg.node_id,
                                 ctx.get("reconnect_count", 0),
                             )
                             return
                     else:
-                        log.warning("[REDIS_RECLAIM] stream=%s error=%s", stream_key, e)
+                        log.warning("[REDIS_XAUTOCLAIM] stream=%s error=%s", stream_key, e)
                 await asyncio.sleep(poll)
 
         tasks = [
             read_stream(cfg.command_stream_key, cfg.consumer_group_global),
             read_stream(cfg.node_command_stream, cfg.consumer_group_node),
         ]
-        if getattr(cfg, "redis_reclaim_enabled", True):
+        if getattr(cfg, "redis_xautoclaim_enabled", True):
             tasks.extend(
                 [
-                    reclaim_stream(cfg.command_stream_key, cfg.consumer_group_global),
-                    reclaim_stream(cfg.node_command_stream, cfg.consumer_group_node),
+                    xautoclaim_idle_pending_loop(cfg.command_stream_key, cfg.consumer_group_global),
+                    xautoclaim_idle_pending_loop(cfg.node_command_stream, cfg.consumer_group_node),
                 ]
             )
         await asyncio.gather(*tasks)

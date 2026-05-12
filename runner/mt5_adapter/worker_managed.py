@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -11,10 +12,14 @@ except ImportError:
     psutil = None
 
 from runner.app.shared.config import RunnerEnv
+from runner.app.shared.logger import LogContext
 from runner.mt5_adapter.base import MT5OrderResult, MT5SlotSession
 from runner.mt5_adapter.file_bridge import FileBridgeClient
 from runner.models.slot_contract import slot_storage_id
 from runner.models.slot_runtime import SlotRuntimeRecord
+
+
+log = logging.getLogger("runner.mt5_adapter.worker_managed")
 
 
 class WorkerManagedMT5Adapter:
@@ -54,6 +59,17 @@ class WorkerManagedMT5Adapter:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except Exception:
+            log.warning(
+                "persisted snapshot unreadable; falling back to empty",
+                exc_info=True,
+                extra={
+                    "phase": "snapshot_load",
+                    "reason": "snapshot_json_invalid",
+                    "slot_id": slot_id,
+                    "path": str(path),
+                    "hint": "snapshot writer crashed mid-write or disk error; bridge_available will be reported False",
+                },
+            )
             return {}
 
     def _fallback_snapshot(self, session: MT5SlotSession, *, bridge_error: str = "") -> dict[str, Any]:
@@ -73,40 +89,120 @@ class WorkerManagedMT5Adapter:
             payload["bridge_error"] = str(bridge_error)
         return payload
 
+    @staticmethod
+    def _snapshot_matches_session(snapshot: dict[str, Any], session: MT5SlotSession) -> bool:
+        deployment_id = str(snapshot.get("deployment_id") or "").strip()
+        if deployment_id and deployment_id != str(session.deployment_id or "").strip():
+            return False
+        try:
+            snapshot_generation = int(snapshot.get("runtime_generation") or 0)
+        except Exception:
+            snapshot_generation = 0
+        if snapshot_generation and session.runtime_generation and snapshot_generation != int(session.runtime_generation):
+            return False
+        return True
+
+    def _enrich_snapshot(self, session: MT5SlotSession, snapshot: dict[str, Any]) -> dict[str, Any]:
+        payload = dict(snapshot or {})
+        persisted = dict(self._load_persisted_snapshot(session.slot_id) or {})
+        persisted_usable = self._snapshot_matches_session(persisted, session)
+        if persisted_usable:
+            for key in ("positions", "orders", "account_info", "terminal_info", "bridge_available", "slot_adapter_ready"):
+                if key not in payload and key in persisted:
+                    payload[key] = persisted[key]
+        process_running = self._terminal_running(session.terminal_path)
+        if process_running:
+            payload["terminal_running"] = True
+        elif "terminal_running" not in payload and persisted_usable:
+            payload["terminal_running"] = bool(persisted.get("terminal_running"))
+        payload.setdefault("terminal_running", False)
+        payload.setdefault("worker_pid", session.worker_pid)
+        payload.setdefault("runtime_generation", session.runtime_generation)
+        return payload
+
     def start_or_attach(self, record: SlotRuntimeRecord, timeout_sec: float) -> MT5SlotSession:
         profile_id = record.account_id
         path = self._active_job_path(profile_id)
         deadline = time.time() + max(0.5, timeout_sec)
         last_state = ""
-        while time.time() < deadline:
-            if path.is_file():
-                try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                except Exception:
-                    data = {}
-                last_state = str(data.get("runtime_state") or "").strip()
-                pid = data.get("pid")
-                pid_int = int(pid) if pid not in (None, "") else record.worker_pid
-                terminal_path = str(data.get("terminal_path") or record.terminal_path or "").strip()
-                if last_state == "running":
+        t0 = time.monotonic()
+        log_extra = {
+            "phase": "slot_start_or_attach",
+            "slot_id": record.slot_id,
+            "account_id": record.account_id,
+            "deployment_id": record.deployment_id,
+            "active_job_path": str(path),
+            "timeout_sec": float(timeout_sec),
+        }
+        with LogContext.bind(slot_id=record.slot_id, account_login=record.account_id):
+            log.info("slot start_or_attach polling active_job", extra=log_extra)
+            while time.time() < deadline:
+                if path.is_file():
                     try:
-                        runtime_generation = int(data.get("runtime_generation") or 0)
+                        data = json.loads(path.read_text(encoding="utf-8"))
                     except Exception:
-                        runtime_generation = 0
-                    return MT5SlotSession(
-                        slot_id=record.slot_id,
-                        terminal_path=terminal_path,
-                        worker_pid=pid_int,
-                        account_id=record.account_id,
-                        deployment_id=record.deployment_id,
-                        binding_snapshot=record.binding.to_dict() if record.binding else {},
-                        runtime_owner_token=str(data.get("runtime_owner_token") or "").strip(),
-                        runtime_generation=runtime_generation,
-                    )
-                if last_state.startswith("fatal_"):
-                    raise RuntimeError(f"slot_bootstrap_failed:{last_state}")
-            time.sleep(0.5)
-        raise TimeoutError("MT5 worker-managed slot did not become ready slot=%s state=%s" % (record.slot_id, last_state))
+                        log.warning(
+                            "active_job json invalid; treating as empty for this poll",
+                            exc_info=True,
+                            extra={
+                                **log_extra,
+                                "reason": "active_job_json_invalid",
+                                "hint": "writer crashed or partial write; will retry until timeout",
+                            },
+                        )
+                        data = {}
+                    last_state = str(data.get("runtime_state") or "").strip()
+                    pid = data.get("pid")
+                    pid_int = int(pid) if pid not in (None, "") else record.worker_pid
+                    terminal_path = str(data.get("terminal_path") or record.terminal_path or "").strip()
+                    if last_state == "running":
+                        try:
+                            runtime_generation = int(data.get("runtime_generation") or 0)
+                        except Exception:
+                            runtime_generation = 0
+                        log.info(
+                            "slot ready (running)",
+                            extra={
+                                **log_extra,
+                                "duration_ms": int((time.monotonic() - t0) * 1000),
+                                "worker_pid": pid_int,
+                                "runtime_generation": runtime_generation,
+                                "terminal_path": terminal_path,
+                            },
+                        )
+                        return MT5SlotSession(
+                            slot_id=record.slot_id,
+                            terminal_path=terminal_path,
+                            worker_pid=pid_int,
+                            account_id=record.account_id,
+                            deployment_id=record.deployment_id,
+                            binding_snapshot=record.binding.to_dict() if record.binding else {},
+                            runtime_owner_token=str(data.get("runtime_owner_token") or "").strip(),
+                            runtime_generation=runtime_generation,
+                        )
+                    if last_state.startswith("fatal_"):
+                        log.error(
+                            "slot bootstrap reported fatal state",
+                            extra={
+                                **log_extra,
+                                "reason": last_state,
+                                "duration_ms": int((time.monotonic() - t0) * 1000),
+                                "hint": "worker wrote fatal_* state; check resident_slot_worker.log for the underlying cause",
+                            },
+                        )
+                        raise RuntimeError(f"slot_bootstrap_failed:{last_state}")
+                time.sleep(0.5)
+            log.error(
+                "slot start_or_attach timed out",
+                extra={
+                    **log_extra,
+                    "reason": "slot_attach_timeout",
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "last_state_seen": last_state,
+                    "hint": "worker never wrote runtime_state=running; verify resident_slot_worker is alive and IPC is healthy",
+                },
+            )
+            raise TimeoutError("MT5 worker-managed slot did not become ready slot=%s state=%s" % (record.slot_id, last_state))
 
     def sync_state(self, session: MT5SlotSession) -> dict[str, Any]:
         try:
@@ -117,8 +213,29 @@ class WorkerManagedMT5Adapter:
                 request_payload={},
             )
             if bridge.payload is not None:
-                return dict(bridge.payload)
+                return self._enrich_snapshot(session, dict(bridge.payload))
+            log.debug(
+                "sync_state bridge returned no payload; using fallback snapshot",
+                extra={
+                    "phase": "sync_state",
+                    "slot_id": session.slot_id,
+                    "account_id": session.account_id,
+                    "reason": "bridge_payload_empty",
+                },
+            )
         except Exception as exc:
+            log.warning(
+                "sync_state bridge failed; using fallback snapshot",
+                exc_info=True,
+                extra={
+                    "phase": "sync_state",
+                    "reason": "bridge_error",
+                    "slot_id": session.slot_id,
+                    "account_id": session.account_id,
+                    "deployment_id": session.deployment_id,
+                    "hint": "MT5 IPC degraded; positions/orders shown will be from last persisted snapshot",
+                },
+            )
             return self._fallback_snapshot(session, bridge_error=str(exc))
         return self._fallback_snapshot(session)
 
@@ -137,20 +254,21 @@ class WorkerManagedMT5Adapter:
             )
             return MT5OrderResult(result.accepted, reason=result.reason, payload=dict(result.payload or {}))
         except Exception as exc:
-            return self._unsupported(str(exc))
-
-    def modify_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
-        try:
-            result = self._bridge.request(
-                session.slot_id,
-                "MODIFY_ORDER",
-                session=session,
-                request_payload=request,
-                trace_id=str(request.get("trace_id") or ""),
-                command_id=str(request.get("command_id") or ""),
+            log.error(
+                "place_order bridge call failed",
+                exc_info=True,
+                extra={
+                    "phase": "place_order",
+                    "reason": "bridge_error",
+                    "slot_id": session.slot_id,
+                    "account_id": session.account_id,
+                    "deployment_id": session.deployment_id,
+                    "trace_id": str(request.get("trace_id") or ""),
+                    "command_id": str(request.get("command_id") or ""),
+                    "symbol": str(request.get("symbol") or ""),
+                    "hint": "IPC bridge raised before PLACE_ORDER ack; client receives accepted=False with the exception text as reason",
+                },
             )
-            return MT5OrderResult(result.accepted, reason=result.reason, payload=dict(result.payload or {}))
-        except Exception as exc:
             return self._unsupported(str(exc))
 
     def close_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
@@ -165,6 +283,21 @@ class WorkerManagedMT5Adapter:
             )
             return MT5OrderResult(result.accepted, reason=result.reason, payload=dict(result.payload or {}))
         except Exception as exc:
+            log.error(
+                "close_order bridge call failed",
+                exc_info=True,
+                extra={
+                    "phase": "close_order",
+                    "reason": "bridge_error",
+                    "slot_id": session.slot_id,
+                    "account_id": session.account_id,
+                    "deployment_id": session.deployment_id,
+                    "trace_id": str(request.get("trace_id") or ""),
+                    "command_id": str(request.get("command_id") or ""),
+                    "ticket": request.get("ticket"),
+                    "hint": "IPC bridge raised before CLOSE_ORDER ack; position may still be open in MT5",
+                },
+            )
             return self._unsupported(str(exc))
 
 
@@ -193,9 +326,6 @@ class MockExecutionAdapter:
         return dict(self.snapshots.get(session.slot_id, {"positions": [], "orders": [], "terminal_running": True}))
 
     def place_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
-        return MT5OrderResult(True, payload={"session": session.slot_id, "request": request})
-
-    def modify_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
         return MT5OrderResult(True, payload={"session": session.slot_id, "request": request})
 
     def close_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:

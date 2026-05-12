@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from typing import Any
 
 from .events import _push_event
+
+
+_log = logging.getLogger("runner.app.worker.bot_runner.heartbeat")
 
 
 def _heartbeat_extra_from_job(
@@ -42,6 +46,7 @@ def _heartbeat_loop(
     interval: float = 5.0,
     extra: dict[str, Any] | None = None,
 ) -> None:
+    consecutive_failures = 0
     while not stop_event.wait(interval):
         payload: dict[str, Any] = {
             "event": "heartbeat",
@@ -53,4 +58,35 @@ def _heartbeat_loop(
         }
         if extra:
             payload.update(extra)
-        _push_event(payload)
+        try:
+            _push_event(payload)
+            if consecutive_failures > 0:
+                _log.info(
+                    "heartbeat publish recovered",
+                    extra={
+                        "phase": "heartbeat",
+                        "slot_id": slot_id,
+                        "profile_id": profile_id,
+                        "previous_failures": consecutive_failures,
+                    },
+                )
+            consecutive_failures = 0
+        except Exception:
+            consecutive_failures += 1
+            level = logging.WARNING if consecutive_failures < 5 else logging.ERROR
+            _log.log(
+                level,
+                "heartbeat publish failed",
+                exc_info=True,
+                extra={
+                    "phase": "heartbeat",
+                    "reason": "event_publish_failed",
+                    "slot_id": slot_id,
+                    "profile_id": profile_id,
+                    "consecutive_failures": consecutive_failures,
+                    "hint": (
+                        "backend HTTP/Redis unavailable; loop continues so we don't tear down a healthy slot"
+                        " — investigate control_plane logs"
+                    ),
+                },
+            )

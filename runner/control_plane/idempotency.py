@@ -12,6 +12,13 @@ from typing import Any
 log = logging.getLogger("runner.control_plane.idempotency")
 
 
+def _path_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 class FileBackedIdempotencyStore:
     _REPLACE_RETRY_DELAYS_SEC = (0.01, 0.05, 0.1, 0.25, 0.5)
 
@@ -127,12 +134,19 @@ class FileBackedIdempotencyStore:
         with self._lock:
             return self._path(key).is_file()
 
-    def iter_records(self) -> list[tuple[str, dict[str, Any]]]:
+    def iter_records(self, *, newest_first: bool = False, limit: int | None = None) -> list[tuple[str, dict[str, Any]]]:
         items: list[tuple[str, dict[str, Any]]] = []
         with self._lock:
-            for path in sorted(self._base_dir.glob("*.json")):
-                record = self._read_locked(path)
-                if record is None:
-                    continue
-                items.append((path.stem, record))
+            paths = list(self._base_dir.glob("*.json"))
+        if newest_first:
+            paths.sort(key=_path_mtime, reverse=True)
+        else:
+            paths.sort()
+        if limit is not None:
+            paths = paths[: max(0, int(limit))]
+        for path in paths:
+            record = self._read_locked(path)
+            if record is None:
+                continue
+            items.append((path.stem, record))
         return items

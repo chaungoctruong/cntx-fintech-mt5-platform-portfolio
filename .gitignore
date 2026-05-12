@@ -23,18 +23,24 @@ venv/
 node_modules/
 
 # Secrets / env
+.env
+.env.*
 *.key
 *.pem
 secrets.json
 
 # Runtime artifacts
 *.log
+*.zip
 *.sqlite
 *.db
 *.bak
 *.dump
 logs/
 runner/logs/
+!runner/logs/README.md
+debug_logs/
+VERIFICATIONbackup/
 engineer/slots/
 runner/app/storage/
 runner/app/storage/**
@@ -52,6 +58,7 @@ runner/app/storage/control_plane/verifications/**
 *.ready
 interactive_verification_requests/
 runtime/
+runtime_backups/
 state/
 cache/
 downloads/
@@ -65,8 +72,11 @@ frontend-v2/out/
 
 # Generated MT5 runtime/slot copies. These can contain terminal binaries,
 # broker cache, account state, history, and local license/runtime files.
+engineer/canary_runs/
 engineer/bridge_demo/
 engineer/bridge_templates/
+engineer/templates/quarantine/
+engineer/verification/terminal/
 engineer/slot_recovery_lab/
 engineer/slots_quarantine/
 **/Config/accounts.dat
@@ -97,3 +107,6 @@ bot-trading/
 # Archived runner/logs evidence (operator history, not for git tracking)
 archive/runner_logs_evidence_*/*
 !archive/runner_logs_evidence_*/README.md
+
+# Local assistant/editor settings
+.claude/

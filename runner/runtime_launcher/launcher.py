@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -11,6 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+
+
+_module_log = logging.getLogger("runner.runtime_launcher.launcher")
 
 from runner.app.interactive_mt5_handoff import (
     clear_launch_request,
@@ -29,6 +33,7 @@ from runner.app.shared.runtime_secrets import (
     scrub_plaintext_password_fields,
     write_runtime_password_secret,
 )
+from runner.app.shared.terminal_ipc_lock import slot_terminal_lock_path
 from runner.app.shared.terminal_process import (
     assert_no_terminal_for_path,
     kill_exact_terminal_path,
@@ -110,6 +115,21 @@ class RuntimeLauncher:
             (self._env.warm_registry_dir().resolve() / f"{norm}.json").unlink(missing_ok=True)
         except Exception:
             pass
+
+    def _clear_slot_terminal_lock(self, slot_id: str, *, reason: str) -> None:
+        norm = normalize_slot_id(slot_id)
+        if not norm:
+            return
+        try:
+            slot_terminal_lock_path(self._env, norm).unlink(missing_ok=True)
+        except Exception as exc:
+            if self._log is not None:
+                self._log.debug(
+                    "[RUNTIME_LAUNCH] slot_terminal_lock_cleanup_failed slot_id=%s reason=%s err=%s",
+                    norm,
+                    reason,
+                    exc,
+                )
 
     def cleanup_account_slot(
         self,
@@ -258,18 +278,86 @@ class RuntimeLauncher:
             return bool(is_running(pid))
         return True
 
+    @staticmethod
+    def _slot_terminal_running(terminal_path: str) -> bool:
+        terminal_path = str(terminal_path or "").strip()
+        if not terminal_path:
+            return False
+        try:
+            return bool(terminal_pids_for_path(terminal_path))
+        except Exception:
+            return False
+
     def _write_json(self, path: Path, payload: dict[str, Any]) -> None:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = json.dumps(payload, ensure_ascii=False, indent=2)
+        last_exc: Exception | None = None
+        for attempt in range(8):
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+            try:
+                tmp.write_text(body, encoding="utf-8")
+                os.replace(str(tmp), str(path))
+                return
+            except PermissionError as exc:
+                last_exc = exc
+            except OSError as exc:
+                last_exc = exc
+                if getattr(exc, "winerror", None) not in {32, 33}:
+                    raise
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            time.sleep(min(0.05 * (attempt + 1), 0.4))
+        raise last_exc or RuntimeError(f"failed to write json state: {path}")
 
     @staticmethod
     def _read_json(path: Path) -> dict[str, Any]:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return {}
-        return dict(payload) if isinstance(payload, dict) else {}
+        except OSError:
+            _module_log.warning(
+                "active_job/snapshot read failed (OS error)",
+                exc_info=True,
+                extra={
+                    "phase": "launcher_read_json",
+                    "reason": "os_error",
+                    "path": str(path),
+                    "hint": "permission denied or disk error; downstream lookups will see empty payload",
+                },
+            )
+            return {}
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            _module_log.warning(
+                "active_job/snapshot json invalid; treating as empty",
+                exc_info=True,
+                extra={
+                    "phase": "launcher_read_json",
+                    "reason": "json_decode_error",
+                    "path": str(path),
+                    "size": len(raw or ""),
+                    "preview": (raw or "")[:200],
+                    "hint": "writer crashed mid-write or content corrupted; check writer process logs",
+                },
+            )
+            return {}
+        if not isinstance(payload, dict):
+            _module_log.warning(
+                "active_job/snapshot payload is not a dict",
+                extra={
+                    "phase": "launcher_read_json",
+                    "reason": "payload_not_dict",
+                    "path": str(path),
+                    "content_type": type(payload).__name__,
+                },
+            )
+            return {}
+        return dict(payload)
 
     def _prepare_active_job_payload(self, profile_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         prepared = dict(payload or {})
@@ -1618,13 +1706,19 @@ class RuntimeLauncher:
         self._clear_detach_artifacts(profile_id)
         self._pre_start_clean_slot(command, record)
         path = self._active_job_path(profile_id)
+        attach_existing_terminal = (not clean_slot_start) and self._slot_terminal_running(record.terminal_path)
         prepared_payload = self.build_job_payload(
             command,
             record,
-            attach_existing_terminal=not clean_slot_start,
+            attach_existing_terminal=attach_existing_terminal,
         )
         if clean_slot_start:
             prepared_payload["clean_slot_start"] = True
+            prepared_payload["force_spawn_terminal"] = True
+            prepared_payload["force_cleanup_on_ipc_retry"] = True
+            prepared_payload["attach_existing_terminal"] = False
+            prepared_payload["already_initialized"] = False
+        elif not attach_existing_terminal:
             prepared_payload["force_spawn_terminal"] = True
             prepared_payload["force_cleanup_on_ipc_retry"] = True
             prepared_payload["attach_existing_terminal"] = False
@@ -1653,8 +1747,7 @@ class RuntimeLauncher:
                 target_session_id=target_session_id,
             )
 
-        # Clean-slot mode starts a fresh terminal owned by this runtime. Legacy
-        # attach remains available when RUNNER_KILL_SLOT_TERMINAL_BEFORE_START=0.
+        # Start fresh when no exact slot terminal is already running; otherwise attach.
         payload = prepared_payload
         self._write_json(path, payload)
         try:
@@ -1662,7 +1755,7 @@ class RuntimeLauncher:
                 payload=payload,
                 record=record,
                 path=path,
-                attached_terminal=not clean_slot_start,
+                attached_terminal=attach_existing_terminal,
             )
         except Exception:
             cleanup_runtime_secret_ref(self._env, payload.get("credential_ref"))
@@ -1720,12 +1813,16 @@ class RuntimeLauncher:
         runtime_state = str(payload.get("runtime_state") or "").strip().lower()
         if runtime_state.startswith("fatal_"):
             raise RuntimeError(f"slot_bootstrap_failed:{runtime_state}")
+        attach_existing_terminal = bool(
+            (payload.get("attach_existing_terminal") or payload.get("already_initialized"))
+            and not payload.get("force_spawn_terminal")
+        )
         if runtime_state != "running":
-            payload["runtime_state"] = "bootstrapping_attached_terminal"
+            payload["runtime_state"] = "bootstrapping_attached_terminal" if attach_existing_terminal else "bootstrapping"
         payload["pid"] = worker_pid
         payload["spawn_pending"] = False
-        payload["attach_existing_terminal"] = True
-        payload["already_initialized"] = True
+        payload["attach_existing_terminal"] = attach_existing_terminal
+        payload["already_initialized"] = attach_existing_terminal
         payload["execution_bridge_owner"] = "worker_inline"
         payload["interactive_worker_spawned"] = True
         payload["interactive_worker_pid"] = worker_pid
@@ -1740,8 +1837,16 @@ class RuntimeLauncher:
                 str(payload.get("deployment_id") or record.deployment_id or "").strip(),
                 record.slot_id,
                 worker_pid,
-                True,
+                attach_existing_terminal,
             )
+        try:
+            ready_timeout_sec = (
+                self._attached_ready_timeout()
+                if attach_existing_terminal
+                else float(getattr(self._env, "mt5_boot_timeout_sec", 30.0) or 30.0)
+            )
+        except Exception:
+            ready_timeout_sec = 30.0
         return RuntimeLaunchResult(
             slot_id=record.slot_id,
             worker_pid=worker_pid,
@@ -1749,9 +1854,9 @@ class RuntimeLauncher:
             terminal_path=str(payload.get("terminal_path") or record.terminal_path or "").strip(),
             active_job_path=path,
             handoff_pending=False,
-            attach_existing_terminal=True,
+            attach_existing_terminal=attach_existing_terminal,
             target_session_id=response.get("target_session_id"),
-            ready_timeout_sec=self._attached_ready_timeout() or 30.0,
+            ready_timeout_sec=ready_timeout_sec,
         )
 
     def resume_interactive_start(self, record: SlotRuntimeRecord) -> RuntimeLaunchResult:
@@ -1761,7 +1866,12 @@ class RuntimeLauncher:
             return from_response
         raise RuntimeError("interactive_start_worker_missing")
 
-    def _request_soft_stop(self, record: SlotRuntimeRecord) -> dict[str, Any] | bool | None:
+    def _request_soft_stop(
+        self,
+        record: SlotRuntimeRecord,
+        *,
+        stop_command: RunnerCommand | None = None,
+    ) -> dict[str, Any] | bool | None:
         if not bool(getattr(self._env, "stop_bot_use_soft_detach", True)):
             return None
         profile_id = str(record.account_id or "").strip()
@@ -1784,6 +1894,17 @@ class RuntimeLauncher:
         except Exception:
             pass
         binding = record.binding.to_dict() if record.binding else {}
+        if stop_command is not None:
+            binding.update(
+                {
+                    "cmd_id": stop_command.command_id,
+                    "command_id": stop_command.command_id,
+                    "trace_id": stop_command.trace_id,
+                    "command_type": stop_command.command_type.value,
+                    "deployment_id": stop_command.deployment_id or binding.get("deployment_id"),
+                    "account_id": stop_command.account_id or profile_id,
+                }
+            )
         payload = {
             **binding,
             "profile_id": profile_id,
@@ -1794,6 +1915,8 @@ class RuntimeLauncher:
             "cmd_type": "stop_bot",
             "requested_cmd_type": "stop_bot",
             "keep_prepared_session": bool(getattr(self._env, "stop_bot_keep_prepared_session", False)),
+            "kill_terminal_on_stop": bool(getattr(self._env, "kill_terminal_on_stop", False)),
+            "kill_terminal_on_detach": bool(getattr(self._env, "kill_terminal_on_detach", False)),
             "strategy_join_timeout_sec": float(getattr(self._env, "stop_bot_strategy_join_timeout_sec", 1.0) or 1.0),
             "requested_at": time.time(),
         }
@@ -1826,8 +1949,14 @@ class RuntimeLauncher:
             )
         return False
 
-    def stop(self, record: SlotRuntimeRecord, *, keep_sticky: bool = True) -> bool:
-        soft_result = self._request_soft_stop(record)
+    def stop(
+        self,
+        record: SlotRuntimeRecord,
+        *,
+        keep_sticky: bool = True,
+        stop_command: RunnerCommand | None = None,
+    ) -> bool:
+        soft_result = self._request_soft_stop(record, stop_command=stop_command)
         if isinstance(soft_result, dict):
             clear_launch_request(self._env, record.slot_id)
             clear_launch_response(self._env, record.slot_id)
@@ -1838,7 +1967,7 @@ class RuntimeLauncher:
                     forget_profile(record.account_id)
                 self.cleanup_slot(record)
                 if slot_mode in {"free", "terminal_killed"}:
-                    self._stop_slot_terminal_if_configured(record)
+                    self._stop_slot_terminal_if_configured(record, stop_command=stop_command)
             return True
         if soft_result:
             clear_launch_request(self._env, record.slot_id)
@@ -1858,15 +1987,23 @@ class RuntimeLauncher:
                 self._process_manager.stop_pid(adapter_pid)
             except Exception:
                 pass
-        self._stop_slot_terminal_if_configured(record)
+        self._stop_slot_terminal_if_configured(record, stop_command=stop_command)
         self.cleanup_slot(record)
         return stopped
 
-    def _stop_slot_terminal_if_configured(self, record: SlotRuntimeRecord) -> None:
-        if not bool(getattr(self._env, "kill_terminal_on_stop", False)):
+    def _stop_slot_terminal_if_configured(
+        self,
+        record: SlotRuntimeRecord,
+        *,
+        force: bool = False,
+        reason: str = "stop_bot",
+        stop_command: RunnerCommand | None = None,
+    ) -> None:
+        reason = str(reason or "stop_bot").strip() or "stop_bot"
+        if not force and not bool(getattr(self._env, "kill_terminal_on_stop", False)):
             return
         checker = getattr(self._env, "slot_is_always_on", None)
-        if callable(checker):
+        if callable(checker) and not force:
             try:
                 if bool(checker(record.slot_id)):
                     if self._log is not None:
@@ -1879,9 +2016,15 @@ class RuntimeLauncher:
                 pass
         terminal_path = str(record.terminal_path or "").strip()
         binding = record.binding
-        command_id = str(getattr(binding, "command_id", "") or "").strip() if binding else ""
-        trace_id = str(getattr(binding, "trace_id", "") or "").strip() if binding else ""
-        command_type = str(getattr(binding, "command_type", "") or "STOP_BOT").strip() if binding else "STOP_BOT"
+        command_id = str(
+            getattr(stop_command, "command_id", "") or getattr(binding, "command_id", "") or ""
+        ).strip()
+        trace_id = str(getattr(stop_command, "trace_id", "") or getattr(binding, "trace_id", "") or "").strip()
+        command_type = str(
+            getattr(getattr(stop_command, "command_type", None), "value", "")
+            or getattr(binding, "command_type", "")
+            or "STOP_BOT"
+        ).strip()
         base_event = {
             "trace_id": trace_id,
             "command_id": command_id,
@@ -1896,18 +2039,19 @@ class RuntimeLauncher:
         self._publish_event(
             RunnerEvent(
                 event_type=EventType.SLOT_TERMINAL_KILL_BEGIN,
-                payload={"terminal_path": terminal_path, "reason": "stop_bot"},
+                payload={"terminal_path": terminal_path, "reason": reason},
                 **base_event,
             )
         )
         if self._log is not None:
             self._log.info(
-                "[SLOT_TERMINAL_KILL_BEGIN] runner_id=%s slot_id=%s account_id=%s deployment_id=%s terminal_path=%s reason=stop_bot",
+                "[SLOT_TERMINAL_KILL_BEGIN] runner_id=%s slot_id=%s account_id=%s deployment_id=%s terminal_path=%s reason=%s",
                 self._runner_id(),
                 record.slot_id,
                 record.account_id,
                 record.deployment_id,
                 terminal_path,
+                reason,
             )
         killed_pids = kill_exact_terminal_path(terminal_path) if terminal_path else []
         remaining_pids = terminal_pids_for_path(terminal_path) if terminal_path else []
@@ -1921,7 +2065,7 @@ class RuntimeLauncher:
                     "killed_pids": killed_pids,
                     "remaining_pids": remaining_pids,
                     "duration_ms": duration_ms,
-                    "reason": "stop_bot",
+                    "reason": reason,
                 },
                 **base_event,
             )
@@ -1929,7 +2073,7 @@ class RuntimeLauncher:
         if self._log is not None:
             level = self._log.info if not remaining_pids else self._log.error
             level(
-                "[SLOT_TERMINAL_KILL_DONE] runner_id=%s slot_id=%s account_id=%s deployment_id=%s terminal_path=%s killed_pids=%s remaining_pids=%s duration_ms=%s reason=stop_bot",
+                "[SLOT_TERMINAL_KILL_DONE] runner_id=%s slot_id=%s account_id=%s deployment_id=%s terminal_path=%s killed_pids=%s remaining_pids=%s duration_ms=%s reason=%s",
                 self._runner_id(),
                 record.slot_id,
                 record.account_id,
@@ -1938,11 +2082,12 @@ class RuntimeLauncher:
                 killed_pids,
                 remaining_pids,
                 duration_ms,
+                reason,
             )
         if remaining_pids:
             if self._log is not None:
                 self._log.error(
-                    "[SLOT_TERMINAL_KILL_FAILED] runner_id=%s slot_id=%s account_id=%s deployment_id=%s terminal_path=%s remaining_pids=%s duration_ms=%s reason=stop_bot",
+                    "[SLOT_TERMINAL_KILL_FAILED] runner_id=%s slot_id=%s account_id=%s deployment_id=%s terminal_path=%s remaining_pids=%s duration_ms=%s reason=%s",
                     self._runner_id(),
                     record.slot_id,
                     record.account_id,
@@ -1950,8 +2095,16 @@ class RuntimeLauncher:
                     terminal_path,
                     remaining_pids,
                     duration_ms,
+                    reason,
                 )
             raise RuntimeError("slot_terminal_kill_failed")
+        self._clear_slot_terminal_lock(record.slot_id, reason=reason)
+
+    def cleanup_failed_start_slot(self, record: SlotRuntimeRecord, *, reason: str = "start_bot_failed") -> None:
+        try:
+            self._stop_slot_terminal_if_configured(record, force=True, reason=reason)
+        finally:
+            self.cleanup_slot(record, clear_runtime_snapshot=True)
 
     def cleanup_slot(self, record: SlotRuntimeRecord, *, clear_runtime_snapshot: bool = False) -> None:
         binding = record.binding

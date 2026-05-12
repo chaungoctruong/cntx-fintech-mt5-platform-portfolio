@@ -223,6 +223,23 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _env_int_preferred(primary: str, legacy: str, default: int) -> int:
+    """Prefer ``primary`` env; if unset, use ``legacy``; if both unset, ``default``."""
+    if os.getenv(primary) is not None:
+        return _env_int(primary, default)
+    if os.getenv(legacy) is not None:
+        return _env_int(legacy, default)
+    return default
+
+
+def _env_bool_preferred(primary: str, legacy: str, default: bool) -> bool:
+    if os.getenv(primary) is not None:
+        return _env_bool(primary, default)
+    if os.getenv(legacy) is not None:
+        return _env_bool(legacy, default)
+    return default
+
+
 def _env_list(name: str, default: str = "") -> list[str]:
     raw = os.getenv(name)
     text = str(default if raw is None else raw or "").strip()
@@ -295,6 +312,13 @@ class RunnerEnv:
         self.backend_api_header_name = _env("BACKEND_API_HEADER_NAME", "X-Backend-Api-Key")
         self.backend_auth_bearer_enabled = _env_bool("BACKEND_AUTH_BEARER_ENABLED", True)
         self.publish_backend_stream_mirror = _env_bool("RUNNER_PUBLISH_BACKEND_STREAM_MIRROR", False)
+        _transport_raw = _env("RUNNER_COMMAND_TRANSPORT", _env("RUNNER_TRANSPORT", "redis_queue")).lower()
+        if _transport_raw and _transport_raw != "redis_queue":
+            logging.getLogger(__name__).warning(
+                "RUNNER_COMMAND_TRANSPORT/RUNNER_TRANSPORT=%s is ignored; runner only supports redis_queue.",
+                _transport_raw,
+            )
+        self.runner_transport = "redis_queue"
         self.runner_event_retry_sec = max(1.0, _env_float("RUNNER_EVENT_RETRY_SEC", 5.0))
         self.runner_registration_enabled = _env_bool("RUNNER_REGISTRATION_ENABLED", True)
         self.runner_registration_interval_sec = max(10.0, _env_float("RUNNER_REGISTRATION_INTERVAL_SEC", 30.0))
@@ -427,15 +451,54 @@ class RunnerEnv:
                 _env_float("SLOT_RESPAWN_COOLDOWN_SEC", _env_float("WARM_POOL_COOLDOWN_SEC", 120.0)),
             ),
         )
-        # Stale pending entries (crash before ACK) are reclaimed via XAUTOCLAIM in the gateway.
-        self.redis_reclaim_min_idle_ms = max(1000, _env_int("MT5_RECLAIM_MIN_IDLE_MS", 60000))
-        self.redis_reclaim_poll_sec = max(1, _env_int("MT5_RECLAIM_POLL_SEC", 5))
-        self.redis_reclaim_batch = max(1, _env_int("MT5_RECLAIM_BATCH", 25))
-        self.redis_reclaim_enabled = _env_bool("MT5_RECLAIM_ENABLED", True)
+        # Stale pending entries (crash before ACK) are recovered via XAUTOCLAIM in the gateway.
+        # Prefer MT5_XAUTOCLAIM_*; MT5_RECLAIM_* remains supported as legacy alias.
+        self.redis_xautoclaim_min_idle_ms = max(
+            1000,
+            _env_int_preferred("MT5_XAUTOCLAIM_MIN_IDLE_MS", "MT5_RECLAIM_MIN_IDLE_MS", 60000),
+        )
+        self.redis_xautoclaim_poll_sec = max(
+            1,
+            _env_int_preferred("MT5_XAUTOCLAIM_POLL_SEC", "MT5_RECLAIM_POLL_SEC", 5),
+        )
+        self.redis_xautoclaim_batch = max(
+            1,
+            _env_int_preferred("MT5_XAUTOCLAIM_BATCH", "MT5_RECLAIM_BATCH", 25),
+        )
+        self.redis_xautoclaim_enabled = _env_bool_preferred(
+            "MT5_XAUTOCLAIM_ENABLED",
+            "MT5_RECLAIM_ENABLED",
+            True,
+        )
+        # Back-compat: old RunnerEnv attribute names (same values as redis_xautoclaim_*).
+        self.redis_reclaim_min_idle_ms = self.redis_xautoclaim_min_idle_ms
+        self.redis_reclaim_poll_sec = self.redis_xautoclaim_poll_sec
+        self.redis_reclaim_batch = self.redis_xautoclaim_batch
+        self.redis_reclaim_enabled = self.redis_xautoclaim_enabled
 
         self.runner_id = _env("RUNNER_ID", _env("NODE_ID", self.node_id))
         self.runner_broker = _env("RUNNER_BROKER")
-        self.max_slots = max(1, _env_int("RUNNER_MAX_SLOTS", _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", 15))))
+        # SaaS architectural constraint: 1 Windows runner node = max 10 MT5 slots.
+        # Scale horizontally (more nodes), never vertically (more slots/node) —
+        # enforced as a hard ceiling here so misconfigured env vars cannot push
+        # this VPS into broker rate-limit / IO-saturation territory.
+        # See docs/LOGGING_CONVENTION.md context + ``engineer/slot.json``.
+        _NODE_SLOT_CEILING = 10
+        _requested_max_slots = _env_int("RUNNER_MAX_SLOTS", _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", _NODE_SLOT_CEILING)))
+        self.max_slots = max(1, min(_NODE_SLOT_CEILING, _requested_max_slots))
+        if _requested_max_slots > _NODE_SLOT_CEILING:
+            import logging as _logging
+            _logging.getLogger("runner.app.shared.config").warning(
+                "RUNNER_MAX_SLOTS request exceeds per-node SaaS ceiling; clamping",
+                extra={
+                    "phase": "env_load",
+                    "reason": "max_slots_clamped",
+                    "requested": _requested_max_slots,
+                    "ceiling": _NODE_SLOT_CEILING,
+                    "applied": self.max_slots,
+                    "hint": "scale horizontally with more runner nodes; do not raise per-node slot count",
+                },
+            )
         self.scale_vps_redirect_at = max(1, min(self.max_slots, _env_int("RUNNER_SCALE_REDIRECT_AT", min(self.max_slots, 13))))
         self.scale_vps_hard_limit = max(
             self.scale_vps_redirect_at,

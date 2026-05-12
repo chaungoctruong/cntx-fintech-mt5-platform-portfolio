@@ -193,7 +193,7 @@ class TelegramErrorNotifier:
     def _send_text(self, *, text: str, fingerprint: str) -> bool:
         if not self.configured:
             return False
-        if not self._claim_fingerprint(fingerprint):
+        if not self._try_reserve_dedupe_slot(fingerprint):
             return False
         text = _short(text, self._max_text_chars)
         data = {
@@ -208,7 +208,7 @@ class TelegramErrorNotifier:
         except Exception:
             return False
 
-    def _claim_fingerprint(self, fingerprint: str) -> bool:
+    def _try_reserve_dedupe_slot(self, fingerprint: str) -> bool:
         if self._dedupe_sec <= 0:
             return True
         now = self._clock()

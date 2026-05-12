@@ -1,5 +1,7 @@
 # Release freeze — checklist (doc + config guardrail)
 
+**Tiếng Việt:** checklist đóng băng phát hành — tài liệu + rào chắn cấu hình.
+
 Dùng trước khi tag release hoặc trước khi **scale thêm** Windows runner. Mục tiêu: chốt artifact git + biên giới cấu hình; không “lệch một dòng env” giữa các node.
 
 ---

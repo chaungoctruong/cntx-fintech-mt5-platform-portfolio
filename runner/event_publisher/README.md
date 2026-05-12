@@ -6,7 +6,7 @@
 Nhiệm vụ chính:
 - Nhận `RunnerEvent` từ các thành phần runtime.
 - Chuẩn hóa payload event theo contract dùng chung.
-- Đẩy event vào Redis stream để backend/consumer phía sau xử lý.
+- Đẩy event vào Redis stream để backend hoặc bên tiêu thụ stream phía sau xử lý.
 - Bắn alert Telegram khi event có dấu hiệu lỗi/rủi ro.
 
 ## 2) Module này làm / không làm
@@ -20,6 +20,7 @@ Nhiệm vụ chính:
 - Không quyết định logic nghiệp vụ của bot.
 - Không xử lý retry/backoff phức tạp khi Redis lỗi.
 - Không thay thế control-plane event delivery lên backend HTTP.
+- **Không** nhận lệnh lifecycle miniapp từ stream gateway (`pending_jobs`) — đó là luồng `app/gateway` + file job.
 
 ## 3) Các class chính
 

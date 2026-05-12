@@ -29,7 +29,7 @@ Chứa class `TelegramErrorNotifier` và `TelegramLogHandler`.
     - Event runner (`notify_event`)
     - Lỗi gửi backend thất bại (`notify_backend_delivery_failure`)
     - Log record (`notify_log_record`)
-  - Tạo fingerprint và dedupe theo thời gian để tránh gửi trùng.
+  - Fingerprint + dedupe theo thời gian (`_try_reserve_dedupe_slot`) để tránh gửi trùng.
   - Gọi Telegram API `sendMessage`.
 
 - `TelegramLogHandler`:
