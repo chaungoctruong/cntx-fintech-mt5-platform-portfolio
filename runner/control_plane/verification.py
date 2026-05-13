@@ -783,7 +783,7 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
         return str(slot_id or "").strip().lower() == template_slot
 
     def _template_no_kill_enabled(self) -> bool:
-        return True
+        return bool(getattr(self._env, "template_verification_no_kill", True))
 
     def _verify_template_no_kill(
         self,
@@ -1082,8 +1082,9 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False))
                 with _verification_mt5_init_lock(self._env, timeout_sec=lock_timeout_sec) as lock_path:
                     self._set_phase(payload, "mt5_init_lock_acquired", mt5_init_lock_path=lock_path)
                     terminal_was_running = _terminal_running(terminal_path)
+                    template_reset_mode = self._template_verification_enabled(slot_id) and not self._template_no_kill_enabled()
                     log_fast_path = self._log_fast_path_enabled() and bool(login and password and server)
-                    warm_attach = terminal_was_running and self._warm_attach_enabled()
+                    warm_attach = terminal_was_running and self._warm_attach_enabled() and not template_reset_mode
                     initialized = False
                     warm_attach_timeout_sec = min(
                         init_timeout_sec,

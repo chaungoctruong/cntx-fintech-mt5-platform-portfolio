@@ -6,11 +6,22 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
+_ATOMIC_REPLACE_RETRIES = 8
+_ATOMIC_REPLACE_RETRY_DELAY_SEC = 0.05
+
+
 def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    for attempt in range(_ATOMIC_REPLACE_RETRIES + 1):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt >= _ATOMIC_REPLACE_RETRIES:
+                raise
+            time.sleep(_ATOMIC_REPLACE_RETRY_DELAY_SEC * (attempt + 1))
 
 
 def read_json(path: Path, *, deadline: float | None = None, poll_sec: float = 0.05) -> dict[str, Any]:
@@ -76,4 +87,3 @@ def remove_request_artifact(path: Path) -> None:
         path.unlink(missing_ok=True)
     except Exception:
         pass
-

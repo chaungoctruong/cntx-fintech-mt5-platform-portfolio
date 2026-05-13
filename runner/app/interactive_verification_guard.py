@@ -91,6 +91,8 @@ def _terminal_running(terminal_path: str) -> bool:
 def _preopen_template_terminal(env: RunnerEnv) -> str:
     if not _env_bool("RUNNER_TEMPLATE_VERIFICATION_PREOPEN", False):
         return "disabled"
+    if not bool(getattr(env, "template_verification_no_kill", True)):
+        return "disabled_reset_mode"
     terminal_path = ""
     if bool(getattr(env, "verification_use_template", False)):
         terminal_path = str(os.getenv("RUNNER_VERIFICATION_TEMPLATE_TERMINAL_PATH") or "").strip()

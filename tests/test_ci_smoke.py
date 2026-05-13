@@ -4,8 +4,12 @@ import json
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from runner._version import reset_cache_for_tests, runner_version_info
+from runner.app.shared.execution_bridge_files import write_json_atomic
 from runner.models.slot_contract import slot_contract_id, slot_storage_id
 from runner.scale_vps_bridge import evaluate_scale_vps
 from runner.tools.print_version import main as print_version_main
@@ -46,6 +50,28 @@ class RunnerCiSmokeTests(unittest.TestCase):
         with redirect_stdout(out):
             self.assertEqual(print_version_main(["--pretty"]), 0)
         self.assertIn("Windows runner build identity", out.getvalue())
+
+    def test_execution_bridge_atomic_write_retries_locked_replace(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            target = Path(tmp_dir) / "slot_06.json"
+            original_replace = Path.replace
+            calls = {"count": 0}
+
+            def flaky_replace(self: Path, target_path: Path) -> Path:
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise PermissionError("target briefly locked")
+                return original_replace(self, target_path)
+
+            with (
+                patch.object(Path, "replace", flaky_replace),
+                patch("runner.app.shared.execution_bridge_files.time.sleep", return_value=None) as sleep_mock,
+            ):
+                write_json_atomic(target, {"ok": True})
+
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
+            self.assertEqual(calls["count"], 2)
+            sleep_mock.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from runner.app.shared.execution_artifacts import clear_slot_execution_artifacts
+from runner.app.shared.verification_config_ini import write_verification_config_ini
 from runner.app.worker._mt5_warm_hot_swap_helpers import mt5_login_with_timeout, verify_login_session
 from runner.app.worker.bot_runner._deps import prepare_files
 from runner.app.worker.bot_runner.mt5_core import (
@@ -135,6 +136,7 @@ def prepare_terminal_log_verification_slot(
         if template_config.is_dir() and not slot_config.is_dir():
             shutil.copytree(template_config, slot_config, dirs_exist_ok=True)
     sanitize_slot_for_verification(terminal_path, server=server, templates_root=templates_root)
+    write_verification_config_ini(terminal_path, login=login, password=password, server=server)
     write_common_login_ini(
         terminal_path,
         login=login,
