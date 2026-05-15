@@ -134,7 +134,7 @@ Câu hỏi cho lập trình viên máy chủ:
 
 - Tệp mã nào xử lý móc nối TradingView?
 - Hiện đã đẩy gói tin vào luồng / danh sách Redis đúng khóa chưa? Có kênh phụ nào không dùng Redis không?
-- Mẫu khóa luồng khớp cấu hình runner: `mt5:runner:{NODE_ID}:commands` và `mt5:runner:{NODE_ID}:verification`?
+- Mẫu khóa luồng khớp cấu hình runner: `mt5:runner:{NODE_ID}:commands`?
 - Nhóm tiêu thụ + `XREADGROUP` / danh sách chờ (*PEL*) đã nối dây chưa?
 
 Nếu chưa nối đẩy Redis → cần lập trình viên máy chủ làm trước, sau đó runner Windows mới nhận được lệnh.
@@ -189,7 +189,6 @@ delivery:
     url: redis://runner_win:<password>@100.64.0.10:6379/0
     streams:
       command: mt5:runner:runner-win-test-01:commands
-      verification: mt5:runner:runner-win-test-01:verification
   backend_api_key: <KHÓA_MỚI_SAU_LUÂN_CHUYỂN>
   backend_url_for_event_publish: https://runner-api.cntxlabs.com  # hoặc vẫn Vercel nếu bỏ qua mục 5
   confirm:

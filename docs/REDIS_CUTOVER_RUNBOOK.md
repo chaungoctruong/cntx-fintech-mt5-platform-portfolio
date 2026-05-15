@@ -18,7 +18,6 @@ Backend team đã deliver:
 - [ ] Tailscale endpoint Linux backend (ví dụ `100.64.0.10`)
 - [ ] Redis URL cho runner: `redis://runner_win:<password>@<tailscale-ip>:6379/0`
 - [ ] Confirm: backend đã publish command vào `mt5:runner:{runner_id}:commands` stream
-- [ ] Confirm: backend đã publish verification vào `mt5:runner:{runner_id}:verification` stream
 - [ ] (Optional nhưng khuyến nghị) New `BACKEND_API_KEY` sau rotation
 
 Nếu thiếu bất kỳ mục nào → DỪNG. Quay lại backend team. Cutover khi thiếu prereq sẽ vỡ bot.
@@ -324,7 +323,7 @@ ACL SAVE
 ```
 
 Pattern cho phép:
-- Đọc + ack stream `mt5:runner:runner-win-test-01:commands` và `:verification`
+- Đọc + ack stream `mt5:runner:runner-win-test-01:commands`
 - Publish event lên `mt5:event:*`
 - Locks `mt5:lock:*` (nếu runner cần distributed lock per-account)
 - KHÔNG có `@dangerous` (FLUSHALL, CONFIG, SCRIPT...)

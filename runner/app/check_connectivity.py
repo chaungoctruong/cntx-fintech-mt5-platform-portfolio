@@ -223,7 +223,6 @@ def main() -> int:
     ok(f"RUNNER_TRANSPORT={getattr(env, 'runner_transport', 'redis_queue')}")
     ok(f"REDIS_URL={mask_url_secret(env.redis_url)}")
     ok(f"runner_command_queue={env.runner_command_queue_key}")
-    ok(f"runner_verification_queue={env.runner_verification_queue_key}")
     ok(f"execution_command_stream={env.execution_command_stream_key}")
     ok(f"execution_event_stream={env.execution_event_stream_key}")
 
@@ -259,7 +258,6 @@ def main() -> int:
             ok(f"Redis PING={pong}")
             for key in (
                 env.runner_command_queue_key,
-                env.runner_verification_queue_key,
                 env.execution_command_stream_key,
                 env.execution_event_stream_key,
             ):

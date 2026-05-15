@@ -40,12 +40,6 @@ function Test-TerminalUnderRoot([string]$RootPath) {
 }
 
 $RepoRoot = Resolve-StrictPath $RepoRoot
-$guardTaskName = "CntxInteractiveVerificationGuard"
-try {
-    schtasks /End /TN $guardTaskName | Out-Null
-    Start-Sleep -Seconds 2
-} catch {
-}
 
 if (-not $TemplateRoot) {
     $TemplateRoot = Join-Path $RepoRoot "engineer\templates\templates"

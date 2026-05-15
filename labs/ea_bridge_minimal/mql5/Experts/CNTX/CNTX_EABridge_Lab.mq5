@@ -246,6 +246,29 @@ bool TradeRetcodeAccepted(const uint retcode)
       || retcode == TRADE_RETCODE_DONE_PARTIAL;
 }
 
+ulong LatestPositionTicket(const string symbol, const long magic)
+{
+   ulong best = 0;
+   datetime best_time = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != symbol)
+         continue;
+      if(magic > 0 && PositionGetInteger(POSITION_MAGIC) != magic)
+         continue;
+      datetime t = (datetime)PositionGetInteger(POSITION_TIME);
+      if(t >= best_time)
+      {
+         best_time = t;
+         best = ticket;
+      }
+   }
+   return best;
+}
+
 bool WaitValidTick(const string symbol, MqlTick &tick)
 {
    SymbolSelect(symbol, true);
@@ -376,7 +399,14 @@ bool HandlePlaceOrder(const string json, string &reason, string &payload)
    if(tp > 0.0) request.tp = tp;
 
    bool sent = OrderSend(request, result);
-    payload = "{\"result\":" + TradeResultJson(result) + ",\"preflight\":" + TradePreflightJson(tick, point, digits, stops_level, freeze_level) + "}";
+   ulong position_id = 0;
+   if(TradeRetcodeAccepted(result.retcode))
+   {
+      position_id = LatestPositionTicket(symbol, magic);
+      if(position_id == 0 && result.order > 0)
+         position_id = (ulong)result.order;
+   }
+    payload = "{\"result\":" + TradeResultJson(result) + ",\"position_id\":" + IntegerToString((long)position_id) + ",\"position\":" + IntegerToString((long)position_id) + ",\"ticket\":" + IntegerToString((long)position_id) + ",\"preflight\":" + TradePreflightJson(tick, point, digits, stops_level, freeze_level) + "}";
    if(!sent)
    {
       reason = "order_send_failed";
@@ -388,7 +418,7 @@ bool HandlePlaceOrder(const string json, string &reason, string &payload)
 
 bool HandleCloseOrder(const string json, string &reason, string &payload)
 {
-   ulong ticket = (ulong)JsonLongValue(json, "ticket", JsonLongValue(json, "position", JsonLongValue(json, "position_id", 0)));
+   ulong ticket = (ulong)JsonLongValue(json, "ticket", JsonLongValue(json, "position", JsonLongValue(json, "position_id", JsonLongValue(json, "position_ticket", JsonLongValue(json, "mt5_position_id", 0)))));
    double volume_override = JsonNumberValue(json, "volume", 0.0);
    int deviation = (int)JsonLongValue(json, "deviation", 20);
    if(ticket == 0)

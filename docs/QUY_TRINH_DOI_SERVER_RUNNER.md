@@ -73,7 +73,6 @@ Kỳ vọng sau khi chạy hai lệnh trên:
 ### Bước 2: Sửa queue theo runner mới
 
 - `MT5_RUNNER_COMMAND_QUEUE`
-- `MT5_RUNNER_VERIFICATION_QUEUE`
 
 Ví dụ:
 
@@ -83,7 +82,6 @@ RUNNER_ID=runner-win-03
 RUNNER_LABEL=runner-win-03
 RUNNER_HOST=runner-win-03
 MT5_RUNNER_COMMAND_QUEUE=mt5:runner:runner-win-03:commands
-MT5_RUNNER_VERIFICATION_QUEUE=mt5:runner:runner-win-03:verification
 ```
 
 ### Bước 3: Khởi động lại runner và kiểm tra
@@ -144,4 +142,3 @@ Yêu cầu:
 - Không commit file `.env` chứa secret lên git công khai.
 - Mỗi lần đổi cấu hình phải lưu lại log thay đổi (ai đổi, đổi gì, lúc nào).
 - Ưu tiên test trên account staging trước khi chạy account thật.
-

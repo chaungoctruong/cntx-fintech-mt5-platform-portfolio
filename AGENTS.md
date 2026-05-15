@@ -4,7 +4,7 @@
 
 ## Cách gửi lệnh (chuẩn duy nhất)
 
-- **Lệnh điều khiển bot và việc xác minh (verification)** chỉ được runner **lấy từ Redis** (danh sách và/hoặc luồng — *stream* — theo biến môi trường `RunnerEnv`, ví dụ khóa `MT5_RUNNER_COMMAND_QUEUE`, `MT5_RUNNER_VERIFICATION_QUEUE`). Phải cấu hình **`REDIS_URL` hoặc `BOT_COMMAND_QUEUE_REDIS_URL`** (máy ghi — *writer*) và giữ **tên hàng đợi khớp** với **`NODE_ID` / `RUNNER_ID`**.
+- **Lệnh điều khiển bot** chỉ được runner **lấy từ Redis** (danh sách và/hoặc luồng — *stream* — theo biến môi trường `RunnerEnv`, ví dụ khóa `MT5_RUNNER_COMMAND_QUEUE`). Phải cấu hình **`REDIS_URL` hoặc `BOT_COMMAND_QUEUE_REDIS_URL`** (máy ghi — *writer*) và giữ **tên hàng đợi khớp** với **`NODE_ID` / `RUNNER_ID`**.
 - Trong file `.env` nên đặt rõ **`RUNNER_TRANSPORT=redis_queue`** và **`RUNNER_COMMAND_TRANSPORT=redis_queue`**. Mọi giá trị khác runner **bỏ qua** (ghi **một lần** cảnh báo trong log khi khởi động); **không** làm đổi quy tắc “chỉ Redis” cho lệnh.
 - **HTTPS tới máy chủ Linux (backend)** vẫn dùng cho các gọi API thông thường (đăng ký, nhịp tim — *heartbeat*, gói cấu hình — *bundle*, gửi sự kiện, gọi ngược — *callback*). Đường HTTPS **không** được coi là **hàng đợi lệnh thứ hai** cho runner.
 

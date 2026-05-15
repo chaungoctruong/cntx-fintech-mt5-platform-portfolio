@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import logging
 import hashlib
@@ -527,7 +527,7 @@ def _write_utf16_ini(path: Path, lines: list[str]) -> None:
     os.replace(tmp, path)
 
 
-def _verification_scan_server(server: str) -> str:
+def _scan_server_base(server: str) -> str:
     value = str(server or "").strip()
     return re.sub(r"\d+$", "", value) if value else ""
 
@@ -738,7 +738,7 @@ def _reset_slot_startup_profile(
         common_lines, terminal_lines = _build_minimal_startup_profile(
             environment=environment,
             server_hint=server_hint,
-            scan_server=_verification_scan_server(server_hint),
+            scan_server=_scan_server_base(server_hint),
             chart_max_bars=min(_chart_max_bars(), 1000),
             chart_history_enabled=False,
             chart_data_enabled=False,
@@ -829,26 +829,6 @@ def _write_active_login_common_profile(
             continue
     return touched
 
-
-def reset_verification_startup_profile(
-    terminal_path: str,
-    *,
-    server: str = "",
-    templates_root: str | Path | None = None,
-) -> list[str]:
-    """Replace mutated portable UI state with a minimal verification boot profile."""
-    return _reset_slot_startup_profile(
-        terminal_path,
-        server=server,
-        templates_root=templates_root,
-        experts_enabled=True,
-        window_right=800,
-        window_bottom=600,
-        preserve_environment=True,
-        include_metaquotes_bootstrap=False,
-    )
-
-
 def reset_warm_startup_profile(
     terminal_path: str,
     *,
@@ -891,7 +871,7 @@ def reset_warm_startup_profile(
         common_lines, terminal_lines = _build_minimal_startup_profile(
             environment=environment,
             server_hint=server_hint,
-            scan_server=_verification_scan_server(server_hint),
+            scan_server=_scan_server_base(server_hint),
             chart_max_bars=min(_warm_chart_max_bars(), 1000),
             chart_history_enabled=_chart_history_enabled(warm_mode=True),
             chart_data_enabled=_chart_data_enabled(warm_mode=True),
@@ -956,7 +936,7 @@ def reset_active_startup_profile(
         common_lines, terminal_lines = _build_minimal_startup_profile(
             environment=environment,
             server_hint=server_hint,
-            scan_server=_verification_scan_server(server_hint),
+            scan_server=_scan_server_base(server_hint),
             chart_max_bars=min(_chart_max_bars(), 1000),
             chart_history_enabled=_chart_history_enabled(warm_mode=False),
             chart_data_enabled=_chart_data_enabled(warm_mode=False),
@@ -1042,7 +1022,7 @@ def _copy_template_tree(templates_root: Path, slot_dir: Path) -> None:
 
 def _sync_templates(slot_dir: Path, templates_root: Path, *, hard_reset: bool = False) -> None:
     if not templates_root or not templates_root.exists():
-        log.warning("Templates root không tồn tại hoặc bị bỏ qua: %s", templates_root)
+        log.warning("Templates root khÃ´ng tá»“n táº¡i hoáº·c bá»‹ bá» qua: %s", templates_root)
         return
 
     slot_dir = Path(slot_dir).resolve()
@@ -1061,7 +1041,7 @@ def _sync_templates(slot_dir: Path, templates_root: Path, *, hard_reset: bool = 
     for attempt in range(2):
         try:
             _copy_template_tree(templates_root, slot_dir)
-            log.debug("Đã đồng bộ Template từ %s sang %s", templates_root, slot_dir)
+            log.debug("ÄÃ£ Ä‘á»“ng bá»™ Template tá»« %s sang %s", templates_root, slot_dir)
             break
         except OSError as e:
             if getattr(e, "errno", None) == 13 and attempt == 0:
@@ -1074,10 +1054,10 @@ def _sync_templates(slot_dir: Path, templates_root: Path, *, hard_reset: bool = 
                             pass
                 _clear_slot_terminal_ini_readonly(slot_dir)
                 continue
-            log.error("Lỗi khi đồng bộ Template sang slot %s: %s", slot_dir.name, e)
+            log.error("Lá»—i khi Ä‘á»“ng bá»™ Template sang slot %s: %s", slot_dir.name, e)
             break
         except Exception as e:
-            log.error("Lỗi khi đồng bộ Template sang slot %s: %s", slot_dir.name, e)
+            log.error("Lá»—i khi Ä‘á»“ng bá»™ Template sang slot %s: %s", slot_dir.name, e)
             break
 
 
@@ -1179,80 +1159,6 @@ def _trim_chart_profile_tree(charts_root: Path) -> None:
             order_path.write_text("", encoding="utf-16le")
         except OSError as e:
             log.debug("Could not trim chart profile %s: %s", entry, e)
-
-
-def _clear_slot_mql5_verification_noise(slot_dir: Path) -> None:
-    _clear_slot_mql5_defaults(slot_dir)
-
-
-def sanitize_slot_for_verification(
-    terminal_path: str,
-    *,
-    server: str = "",
-    templates_root: str | Path | None = None,
-) -> None:
-    slot_dir = _slot_dir(terminal_path)
-    if not slot_dir.is_dir():
-        return
-    _clear_slot_terminal_ini_readonly(slot_dir)
-    cleanup_mt5_runtime_state(slot_dir)
-    reset_verification_startup_profile(terminal_path, server=server, templates_root=templates_root)
-    cleanup_stale_mt5_ipc_artifacts(slot_dir)
-    _clear_slot_mql5_verification_noise(slot_dir)
-    _trim_chart_profile_tree(slot_dir / "Profiles" / "Charts")
-    _trim_chart_profile_tree(slot_dir / "MQL5" / "Profiles" / "Charts")
-    patch_terminal_ini(terminal_path)
-    set_experts_disabled_for_detach(terminal_path)
-
-
-def prepare_terminal_log_verification_slot(
-    terminal_path: str,
-    *,
-    login: int | str | None = None,
-    password: str | None = None,
-    server: str | None = None,
-    templates_root: str | Path | None = None,
-) -> list[str]:
-    """Prepare an existing portable slot for log-based MT5 login verification.
-
-    This path intentionally avoids a full template resync. Verification still
-    clears volatile MT5 network/session caches because stale bases/settings can
-    delay Exness authorization beyond the UI timeout.
-    """
-    slot_dir = _slot_dir(terminal_path)
-    if not slot_dir.is_dir():
-        return []
-
-    terminal = slot_dir / "terminal64.exe"
-    if not terminal.is_file() and templates_root:
-        _sync_templates(slot_dir, Path(templates_root).resolve())
-
-    touched: list[str] = []
-    _clear_slot_terminal_ini_readonly(slot_dir)
-    touched.extend(cleanup_mt5_runtime_state(slot_dir))
-    cleanup_stale_mt5_ipc_artifacts(slot_dir)
-    touched.extend(reset_verification_startup_profile(terminal_path, server=str(server or ""), templates_root=templates_root))
-    touched.append(
-        write_config_ini(
-            terminal_path=terminal_path,
-            login=login,
-            password=password,
-            server=server,
-            warm_mode=False,
-        )
-    )
-    touched.extend(
-        write_common_login_ini(
-            terminal_path,
-            login=login,
-            password=password,
-            server=server,
-            autoconnect=True,
-            experts_enabled=False,
-        )
-    )
-    set_experts_disabled_for_detach(terminal_path)
-    return touched
 
 
 def sanitize_slot_for_warm_prewarm(
@@ -1511,7 +1417,7 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
             text = re.sub(r"(?im)^NextPage\s*=\s*\d+\s*$", "", text)
             text = re.sub(r"(?im)^LastPage\s*=\s*\d+\s*$", "", text)
 
-        # experts_on set at start of patch_terminal_ini — must match write_config.ini (Python API bots).
+        # experts_on set at start of patch_terminal_ini â€” must match write_config.ini (Python API bots).
         if experts_on:
             if "[Experts]" not in text:
                 text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n"
@@ -1860,7 +1766,7 @@ def prepare_files(
     terminal_path = str(sp / "terminal64.exe")
     preserve_golden_profile = hard_reset_template and _env_flag(
         "MT5_RECOVERY_PRESERVE_GOLDEN_PROFILE",
-        True,
+        False,
     )
 
     try:
@@ -1902,7 +1808,7 @@ def prepare_files(
             if not (tr / "terminal64.exe").exists():
                 raise FileNotFoundError("TEMPLATES_ROOT thieu terminal64.exe: %s" % tr)
             if not (tr / "config" / "servers.dat").exists():
-                raise RuntimeError("Missing servers.dat → MT5 wizard will break automation")
+                raise RuntimeError("Missing servers.dat â†’ MT5 wizard will break automation")
 
             def _copy_and_trim() -> None:
                 if hard_reset_template:

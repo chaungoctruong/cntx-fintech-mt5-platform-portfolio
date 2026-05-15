@@ -90,7 +90,6 @@ REDIS_URL=redis://runner_win:<password>@<tailscale-or-writer-host>:6379/0
 BOT_COMMAND_QUEUE_REDIS_URL=redis://runner_win:<password>@<tailscale-or-writer-host>:6379/0
 
 MT5_RUNNER_COMMAND_QUEUE=mt5:runner:<NODE_ID>:commands
-MT5_RUNNER_VERIFICATION_QUEUE=mt5:runner:<NODE_ID>:verification
 ```
 
 Lưu ý cấu hình thử:
@@ -131,7 +130,6 @@ REDIS_URL=redis://runner_win:<password>@<tailscale-or-writer-host>:6379/0
 BOT_COMMAND_QUEUE_REDIS_URL=redis://runner_win:<password>@<tailscale-or-writer-host>:6379/0
 
 MT5_RUNNER_COMMAND_QUEUE=mt5:runner:runner-win-01:commands
-MT5_RUNNER_VERIFICATION_QUEUE=mt5:runner:runner-win-01:verification
 MT5_EXECUTION_COMMAND_STREAM=mt5:execution:commands
 MT5_EXECUTION_EVENT_STREAM=mt5:execution:events
 
@@ -158,9 +156,6 @@ RUNNER_GSALGO_ALLOW_DIRECT_POSTGRES_STATE=0
 
 RUNNER_INTERACTIVE_SESSION_REQUIRED=1
 INTERACTIVE_MT5_HANDOFF_ENABLED=1
-RUNNER_INTERACTIVE_VERIFICATION_HANDOFF_ENABLED=1
-RUNNER_VERIFICATION_USE_TEMPLATE=0
-RUNNER_TEMPLATE_VERIFICATION_PREOPEN=1
 ```
 
 ## 3. Cách chuyển secret từ Linux sang Windows
@@ -378,7 +373,6 @@ GET  /api/v2/runner/commands/{command_id}
 POST /api/v2/runner/commands/{command_id}/delivery
 GET  /api/v2/runner/accounts/{account_id}/bundle
 GET  /api/v2/runner/deployments/{deployment_id}/package
-POST /api/v2/runner/account-verifications/result
 ```
 
 Khóa Redis cần quan sát / gỡ lỗi (khớp `NODE_ID`):
@@ -386,8 +380,6 @@ Khóa Redis cần quan sát / gỡ lỗi (khớp `NODE_ID`):
 ```text
 mt5:runner:runner-win-01:commands
 mt5:runner:runner-win-01:commands:processing
-mt5:runner:runner-win-01:verification
-mt5:runner:runner-win-01:verification:processing
 mt5:execution:commands
 mt5:execution:events
 ```
@@ -583,8 +575,6 @@ r = redis.from_url(env.redis_url, decode_responses=True)
 for k in [
     env.runner_command_queue_key,
     env.runner_command_queue_key + ":processing",
-    env.runner_verification_queue_key,
-    env.runner_verification_queue_key + ":processing",
     env.execution_command_stream_key,
     env.execution_event_stream_key,
 ]:
@@ -705,12 +695,6 @@ RUNNER_REQUIRE_IPC_READY_FOR_START=0
 RUNNER_REQUIRE_RESIDENT_WORKER_FOR_START=0
 ```
 
-Mẫu chỉ giữ bố cục / máy chủ sàn sạch, không dùng để đăng nhập / xác minh người dùng:
-
-```env
-RUNNER_VERIFICATION_USE_TEMPLATE=0
-```
-
 ### `slot_resident_worker_missing`
 
 Chỉ xảy ra nếu vẫn bật cổng worker cư trú chặt theo mô hình ấm / cư trú. Với thử khởi động lạnh slot sạch, không phụ thuộc worker cư trú ấm.
@@ -721,7 +705,7 @@ Chỉ xảy ra nếu vẫn bật cổng worker cư trú chặt theo mô hình �
 
 - Khởi tạo runner / xác thực ổn qua `cntxlabs.vercel.app:443`.
 - `BACKEND_API_KEY` thử không phải chỗ giữ chỗ.
-- Máy chủ đẩy lệnh vào Redis đúng khóa `mt5:runner:<NODE_ID>:commands` (và luồng xác minh tương ứng).
+- Máy chủ đẩy lệnh vào Redis đúng khóa `mt5:runner:<NODE_ID>:commands`.
 - Các đường dẫn `/api/v2/runner/...` hoạt động.
 - Máy chủ thấy `runner-win-01` đã đăng ký.
 - Máy chủ thấy nhịp tim / sự kiện từ Windows.
@@ -743,7 +727,7 @@ Chỉ xảy ra nếu vẫn bật cổng worker cư trú chặt theo mô hình �
 
 ### Thử giao dịch
 
-- Tạo tài khoản đã xác minh.
+- Tạo tài khoản test có credential hợp lệ.
 - Tạo bản triển khai mới.
 - Gửi `START_BOT` mới.
 - Quan sát `BOT_STARTED`.
@@ -775,4 +759,4 @@ slots_start_eligible=15
 - Tạo mẫu MT5 di động riêng thay vì dùng tạm `C:\Program Files\MetaTrader 5`.
 - Chạy runner bằng dịch vụ NSSM / watchdog nhưng vẫn giữ MT5 ở phiên 1.
 - Danh sách cho phép Redis (tường lửa).
-- Hoàn thiện thử khói `START_BOT` / `STOP_BOT` trên tài khoản thử đã xác minh.
+- Hoàn thiện thử khói `START_BOT` / `STOP_BOT` trên tài khoản thử hợp lệ.

@@ -1,20 +1,35 @@
 param(
   [string]$ServiceName = "CntxRunnerCluster",
-  [string]$RepoRoot = "C:\hatang\hethongwindownsmt5"
+  [string]$RepoRoot = "",
+  [switch]$SkipScheduledTasks
 )
 
 $ErrorActionPreference = "Stop"
 
+if (-not $RepoRoot) { $RepoRoot = Join-Path $PSScriptRoot ".." }
 $repo = (Resolve-Path -LiteralPath $RepoRoot).Path
 $nssm = Join-Path $repo "nssm-2.24\win64\nssm.exe"
-$python = Join-Path $repo ".venv\Scripts\python.exe"
 $logs = Join-Path $repo "logs"
+
+function Get-DotEnvValue([string]$Name) {
+  $path = Join-Path $repo ".env"
+  if (-not (Test-Path -LiteralPath $path)) { return "" }
+  $line = Get-Content -LiteralPath $path | Where-Object { $_ -match "^\s*$([regex]::Escape($Name))\s*=" } | Select-Object -First 1
+  if (-not $line) { return "" }
+  return (($line -split "=", 2)[1]).Trim().Trim('"').Trim("'")
+}
 
 if (-not (Test-Path -LiteralPath $nssm)) {
   throw "nssm.exe not found: $nssm"
 }
-if (-not (Test-Path -LiteralPath $python)) {
-  throw "python.exe not found: $python"
+$python = @(
+  $env:RUNNER_NODE_PYTHON,
+  (Get-DotEnvValue "RUNNER_NODE_PYTHON"),
+  (Join-Path $repo ".venv\Scripts\python.exe"),
+  "C:\Python312\python.exe"
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+if (-not $python) {
+  throw "python.exe not found. Set RUNNER_NODE_PYTHON in .env or install C:\Python312\python.exe"
 }
 
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
@@ -44,3 +59,24 @@ if (-not $existing) {
 
 Write-Host "Configured $ServiceName"
 & $nssm status $ServiceName
+
+function Set-CntxTask([string]$Name, [string]$ScriptPath, [bool]$AtStartup) {
+  $existing = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+  if ($existing -and $existing.State -eq "Running") {
+    Write-Host "Task $Name is running; keeping current registration"
+    return
+  }
+  $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
+  $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest
+  $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 72)
+  if ($AtStartup) {
+    Register-ScheduledTask -TaskName $Name -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $principal -Settings $settings -Force | Out-Null
+  } else {
+    Register-ScheduledTask -TaskName $Name -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+  }
+  Write-Host "Configured task $Name"
+}
+
+if (-not $SkipScheduledTasks) {
+  Set-CntxTask "CntxRedisTunnelGuard" (Join-Path $repo "tools\run_redis_tunnel_guard.ps1") $true
+}

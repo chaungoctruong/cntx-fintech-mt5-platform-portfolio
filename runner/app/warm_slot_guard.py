@@ -16,12 +16,6 @@ if str(APP) not in sys.path:
 
 try:
     from interactive_mt5_handoff import clear_launch_request, list_pending_requests, update_launch_request, write_launch_response
-    from interactive_verification_handoff import (
-        clear_verification_request,
-        list_pending_verification_requests,
-        update_verification_request,
-        write_verification_response,
-    )
     from interactive_prewarm import _selected_slot_names
     from session_shards import current_report_suffix, current_shard_name, suffixed_path
     from shared.config import RunnerEnv, ensure_required_env, load_env
@@ -29,12 +23,6 @@ try:
     from warm_pool_report import build_report
 except Exception:
     from runner.app.interactive_mt5_handoff import clear_launch_request, list_pending_requests, update_launch_request, write_launch_response
-    from runner.app.interactive_verification_handoff import (
-        clear_verification_request,
-        list_pending_verification_requests,
-        update_verification_request,
-        write_verification_response,
-    )
     from runner.app.interactive_prewarm import _selected_slot_names
     from runner.app.session_shards import current_report_suffix, current_shard_name, suffixed_path
     from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
@@ -267,6 +255,31 @@ def _mark_repair_finished(
                 "warm_guard_repair_fail_count": fail_count,
             },
         )
+
+
+def _heal_clean_slot_idle_missing(env: RunnerEnv, slot_ids: list[str], *, observed_at: float) -> list[str]:
+    if not bool(getattr(env, "clean_slot_runtime_enabled", False)):
+        return []
+    store = _slot_state_store(env)
+    healed: list[str] = []
+    for slot_id in slot_ids:
+        record = store.load(slot_id)
+        if record is None or record.binding is not None or record.state not in {SlotState.DEGRADED, SlotState.BROKEN}:
+            continue
+        reason = str(record.last_reason or "")
+        error = str(record.last_error or "")
+        if "warm_guard_missing_terminal" not in reason and "terminal_process_missing" not in error:
+            continue
+        _clear_stale_mt5_recovery_metadata(record, recovered_at=observed_at)
+        _transition_slot_record(
+            store,
+            record,
+            SlotState.READY,
+            reason="clean_slot_idle_ready",
+            metadata={"warm_guard_recovery_status": "READY", "clean_slot_idle_ready_at": observed_at},
+        )
+        healed.append(slot_id)
+    return healed
 
 
 def _mark_running_recovered_slots(
@@ -539,7 +552,7 @@ def _missing_repair_candidates(
 
 def _request_forces_repair(request: dict[str, Any]) -> bool:
     request_type = str((request or {}).get("request_type") or "").strip().lower()
-    if request_type in {"recover_verification_slot", "repair_slot", "relaunch_slot"}:
+    if request_type in {"repair_slot", "relaunch_slot"}:
         return True
     return bool((request or {}).get("relaunch_slot"))
 
@@ -576,8 +589,8 @@ def _requested_repair_candidates(
         if state not in _IDLE_WARM_SLOT_STATES:
             skipped[slot_id] = f"state:{state or 'unknown'}"
             continue
-        row["repair_reason"] = str(request.get("reason") or "verification_recovery_requested")
-        row["repair_error"] = str(request.get("error") or "verification_recovery_requested")
+        row["repair_reason"] = str(request.get("reason") or "slot_recovery_requested")
+        row["repair_error"] = str(request.get("error") or "slot_recovery_requested")
         forced_rows[slot_id] = row
         repairable.append(slot_id)
     return repairable, forced_rows
@@ -622,23 +635,6 @@ def _run_repair(
         exit_code = proc.poll()
         if exit_code is not None:
             return int(exit_code)
-        if list_pending_verification_requests(env):
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=5.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
-            return 124
         time.sleep(0.5)
 
 
@@ -952,10 +948,6 @@ def _terminate_process(pid: object) -> None:
         pass
 
 
-def _verification_worker_log_path(env: RunnerEnv) -> Path:
-    return (env.logs_dir / "interactive_verification_worker.log").resolve()
-
-
 def _interactive_start_worker_log_path(env: RunnerEnv) -> Path:
     return (env.logs_dir / "interactive_start_worker.log").resolve()
 
@@ -1116,158 +1108,6 @@ def _start_interactive_start_worker(env: RunnerEnv, slot_id: str, request: dict[
     return worker_pid, "started", "", active_job_path_text
 
 
-def _start_verification_worker(env: RunnerEnv, job_id: str, request: dict[str, Any] | None = None) -> int:
-    request = dict(request or {})
-    try:
-        expires_at = float(request.get("expires_at") or 0.0)
-    except Exception:
-        expires_at = 0.0
-    if expires_at > 0.0:
-        timeout_sec = max(1.0, expires_at - time.time())
-    else:
-        timeout_sec = max(
-            1.0,
-            float(getattr(env, "verification_subprocess_timeout_sec", 10.0) or 10.0)
-            + float(getattr(env, "verification_warm_attach_timeout_sec", 5.0) or 5.0),
-        )
-    log_path = _verification_worker_log_path(env)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("ab") as stream:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "runner.app.interactive_verification_worker", "--job-id", str(job_id)],
-            cwd=str(APP.parents[1]),
-            stdout=stream,
-            stderr=stream,
-        )
-    update_verification_request(
-        env,
-        job_id,
-        {
-            "worker_pid": int(proc.pid),
-            "worker_started_at": time.time(),
-            "worker_deadline_at": time.time() + timeout_sec,
-            "worker_status": "running",
-        },
-    )
-    return int(proc.pid)
-
-
-def _dedicated_template_verification_worker_enabled(env: RunnerEnv, request: dict[str, Any]) -> bool:
-    if not bool(getattr(env, "template_verification_worker_enabled", False)):
-        return False
-    if not bool(getattr(env, "verification_use_template", False)):
-        return False
-    template_slot = str(getattr(env, "verification_template_slot_id", "template") or "template").strip().lower()
-    bundle = dict((request or {}).get("bundle") or {})
-    slot_id = str((request or {}).get("slot_id") or bundle.get("slot_id") or "").strip().lower()
-    return bool(template_slot and slot_id == template_slot)
-
-
-def _process_verification_requests(
-    env: RunnerEnv,
-    *,
-    paused: bool,
-    pause_reason: str,
-    current_session_id: int | None,
-    target_session_id: int | None,
-) -> list[str]:
-    pending = list_pending_verification_requests(env)
-    if not pending:
-        return []
-    processed: list[str] = []
-    session_allowed, session_error = _session_allows_mt5(current_session_id, target_session_id)
-    for job_id, request in sorted(
-        pending.items(),
-        key=lambda item: (
-            float((item[1] or {}).get("requested_at") or 0.0),
-            str(item[0]),
-        ),
-    ):
-        if paused or not session_allowed:
-            write_verification_response(
-                env,
-                job_id,
-                accepted=False,
-                result={},
-                error=session_error if not session_allowed else pause_reason or "warm_guard_paused",
-                current_session_id=current_session_id,
-                target_session_id=target_session_id,
-            )
-            clear_verification_request(env, job_id)
-            processed.append(job_id)
-            continue
-
-        worker_pid = request.get("worker_pid")
-        deadline_at = 0.0
-        try:
-            deadline_at = float(request.get("worker_deadline_at") or 0.0)
-        except Exception:
-            deadline_at = 0.0
-        if deadline_at > 0.0 and time.time() >= deadline_at:
-            _terminate_process(worker_pid)
-            write_verification_response(
-                env,
-                job_id,
-                accepted=True,
-                result={
-                    "account_id": str(request.get("account_id") or ""),
-                    "slot_id": str(request.get("slot_id") or ""),
-                    "runner_id": env.node_id,
-                    "verified": False,
-                    "reason": "interactive_verification_worker_timeout",
-                    "phase": "interactive_verification_worker_timeout",
-                },
-                error="",
-                current_session_id=current_session_id,
-                target_session_id=target_session_id,
-            )
-            clear_verification_request(env, job_id)
-            processed.append(f"{job_id}:timeout")
-            continue
-        if _process_running(worker_pid):
-            processed.append(f"{job_id}:running")
-            continue
-
-        if _dedicated_template_verification_worker_enabled(env, request):
-            update_verification_request(
-                env,
-                job_id,
-                {
-                    "template_worker_expected": True,
-                    "template_worker_waiting_at": time.time(),
-                    "worker_status": "waiting_for_template_worker",
-                },
-            )
-            processed.append(f"{job_id}:template-worker")
-            continue
-
-        bundle = dict(request.get("bundle") or {})
-        if not bundle:
-            write_verification_response(
-                env,
-                job_id,
-                accepted=True,
-                result={
-                    "account_id": str(request.get("account_id") or ""),
-                    "slot_id": str(request.get("slot_id") or ""),
-                    "runner_id": env.node_id,
-                    "verified": False,
-                    "reason": "verification_bundle_missing",
-                    "phase": "verification_bundle_missing",
-                },
-                error="",
-                current_session_id=current_session_id,
-                target_session_id=target_session_id,
-            )
-            clear_verification_request(env, job_id)
-            processed.append(job_id)
-            continue
-
-        pid = _start_verification_worker(env, job_id, request)
-        processed.append(f"{job_id}:queued:{pid}")
-    return processed
-
-
 def _guard_cycle(
     env: RunnerEnv,
     *,
@@ -1301,14 +1141,6 @@ def _guard_cycle(
             pause_reason = pause_file.read_text(encoding="utf-8", errors="ignore").strip()
         except Exception:
             pause_reason = "pause_file_present"
-    processed_verification_jobs = _process_verification_requests(
-        env,
-        paused=paused,
-        pause_reason=pause_reason,
-        current_session_id=current_session_id,
-        target_session_id=target_session_id,
-    )
-
     initial_report = build_report(
         env,
         slots=len(selected_slots),
@@ -1346,6 +1178,11 @@ def _guard_cycle(
         now=observed_at,
         cooldown_sec=repair_cooldown_sec,
     )
+    if bool(getattr(env, "clean_slot_runtime_enabled", False)):
+        _heal_clean_slot_idle_missing(env, candidates, observed_at=observed_at)
+        for slot_id in candidates:
+            skipped[slot_id] = "clean_slot_idle_missing_ok"
+        candidates = []
     requested_candidates, requested_rows = _requested_repair_candidates(
         pending_requests,
         initial_rows,
@@ -1454,10 +1291,15 @@ def _guard_cycle(
     processed_runtime_requests: list[str] = []
     for slot_id, request in pending_requests.items():
         ready = slot_id not in missing_after
+        if bool(getattr(env, "clean_slot_runtime_enabled", False)) and str((request or {}).get("request_type") or "").strip().lower() == "start_bot":
+            ready = True
         error = ""
         worker_pid = 0
         worker_status = ""
         active_job_path_value = ""
+        if paused and str(pause_reason or "").startswith("interactive_session_"):
+            skipped[slot_id] = "paused_wrong_session"
+            continue
         if paused:
             error = pause_reason or "warm_guard_paused"
         elif not ready and repair_slots and slot_id in repair_slots and repair_exit_code:
@@ -1499,7 +1341,6 @@ def _guard_cycle(
         "observed_at": observed_at,
         "cycle_finished_at": time.time(),
         "requested_slots": requested_slots,
-        "processed_verification_jobs": processed_verification_jobs,
         "processed_runtime_requests": processed_runtime_requests,
         "paused": paused,
         "pause_reason": pause_reason,
@@ -1525,12 +1366,12 @@ def _guard_cycle(
     return status
 
 
-def _sleep_between_guard_cycles(env: RunnerEnv, *, poll_sec: float, elapsed_sec: float, verification_wake_poll_sec: float) -> None:
+def _sleep_between_guard_cycles(env: RunnerEnv, *, poll_sec: float, elapsed_sec: float, request_wake_poll_sec: float) -> None:
     remaining = max(1.0, float(poll_sec) - float(elapsed_sec))
-    wake_poll_sec = max(0.1, min(float(verification_wake_poll_sec), remaining))
+    wake_poll_sec = max(0.1, min(float(request_wake_poll_sec), remaining))
     deadline = time.monotonic() + remaining
     while time.monotonic() < deadline:
-        if list_pending_verification_requests(env) or list_pending_requests(env):
+        if list_pending_requests(env):
             return
         time.sleep(min(wake_poll_sec, max(0.0, deadline - time.monotonic())))
 
@@ -1547,10 +1388,10 @@ def main() -> int:
     parser.add_argument("--report-suffix", default="", help="Optional suffix for per-shard guard/report files.")
     parser.add_argument("--poll-sec", type=float, default=2.0, help="Seconds between guard scans.")
     parser.add_argument(
-        "--verification-wake-poll-sec",
+        "--request-wake-poll-sec",
         type=float,
         default=0.1,
-        help="During the guard sleep window, wake early when an interactive verification or launch request appears.",
+        help="During the guard sleep window, wake early when an interactive launch request appears.",
     )
     parser.add_argument("--repair-batch", type=int, default=1, help="Maximum missing warm slots to repair per cycle.")
     parser.add_argument("--repair-cooldown-sec", type=float, default=5.0, help="Per-slot cooldown before retrying repair.")
@@ -1659,7 +1500,7 @@ def main() -> int:
             env,
             poll_sec=float(args.poll_sec),
             elapsed_sec=elapsed,
-            verification_wake_poll_sec=float(args.verification_wake_poll_sec),
+            request_wake_poll_sec=float(args.request_wake_poll_sec),
         )
 
 

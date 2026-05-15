@@ -352,7 +352,6 @@ class RunnerEnv:
         self.node_command_stream = f"{self.command_stream_key.rstrip(':')}:{self.node_id}"
         self.event_stream_key = _env("MT5_EVENT_STREAM_KEY", "stream:mt5:events")
         self.runner_command_queue_key = _env("MT5_RUNNER_COMMAND_QUEUE", f"mt5:runner:{self.node_id}:commands")
-        self.runner_verification_queue_key = _env("MT5_RUNNER_VERIFICATION_QUEUE", f"mt5:runner:{self.node_id}:verification")
         self.execution_command_stream_key = _env("MT5_EXECUTION_COMMAND_STREAM", "mt5:execution:commands")
         self.execution_event_stream_key = _env("MT5_EXECUTION_EVENT_STREAM", "mt5:execution:events")
         self.backend_api_prefix = _env("BACKEND_RUNNER_API_PREFIX", "/api/v2").strip() or "/api/v2"
@@ -367,19 +366,6 @@ class RunnerEnv:
         self.command_block_ms = max(1000, _env_int("COMMAND_BLOCK_MS", 5000))
         self.command_read_count = max(1, _env_int("COMMAND_READ_COUNT", 20))
         self.command_execution_timeout_sec = max(10.0, _env_float("RUNNER_COMMAND_EXECUTION_TIMEOUT_SEC", 180.0))
-        self.verification_dispatch_poll_sec = max(0.1, _env_float("RUNNER_VERIFICATION_DISPATCH_POLL_SEC", 0.2))
-        self.verification_callback_retry_sec = max(1.0, _env_float("RUNNER_VERIFICATION_CALLBACK_RETRY_SEC", 5.0))
-        self.verification_callback_max_attempts = max(1, _env_int("RUNNER_VERIFICATION_CALLBACK_MAX_ATTEMPTS", 30))
-        self.verification_use_template = _env_bool("RUNNER_VERIFICATION_USE_TEMPLATE", False)
-        self.verification_template_slot_id = _env("RUNNER_VERIFICATION_TEMPLATE_SLOT_ID", "template") or "template"
-        self.verification_subprocess_enabled = _env_bool("RUNNER_VERIFICATION_SUBPROCESS_ENABLED", True)
-        self.verification_warm_attach_enabled = _env_bool("RUNNER_VERIFICATION_WARM_ATTACH_ENABLED", True)
-        self.verification_warm_attach_timeout_sec = max(1.0, _env_float("RUNNER_VERIFICATION_WARM_ATTACH_TIMEOUT_SEC", 3.0))
-        self.template_verification_worker_enabled = _env_bool(
-            "RUNNER_TEMPLATE_VERIFICATION_WORKER_ENABLED",
-            self.verification_use_template,
-        )
-        self.template_verification_no_kill = _env_bool("RUNNER_TEMPLATE_VERIFICATION_NO_KILL", True)
         self.template_terminal_lock_timeout_sec = max(0.2, _env_float("RUNNER_TEMPLATE_TERMINAL_LOCK_TIMEOUT_SEC", 7.0))
         self.template_terminal_lock_stale_sec = max(15.0, _env_float("RUNNER_TEMPLATE_TERMINAL_LOCK_STALE_SEC", 120.0))
         self.slot_worker_owns_mt5 = _env_bool("RUNNER_SLOT_WORKER_OWNS_MT5", True)
@@ -396,61 +382,8 @@ class RunnerEnv:
         self.ipc_ready_freshness_sec = max(0.0, _env_float("RUNNER_IPC_READY_FRESHNESS_SEC", 3600.0))
         self.require_resident_worker_for_start = _env_bool("RUNNER_REQUIRE_RESIDENT_WORKER_FOR_START", True)
         self.resident_worker_freshness_sec = max(0.0, _env_float("RUNNER_RESIDENT_WORKER_FRESHNESS_SEC", 120.0))
-        # Verification through an interactive MT5 template terminal is log-driven.
-        # A 5-6s timeout is too short for first-run/warm terminal lanes and causes
-        # silent terminals to be misreported before MT5 can emit account auth logs.
-        verification_terminal_log_timeout_floor_sec = 20.0
-        self.verification_terminal_log_timeout_sec = max(
-            verification_terminal_log_timeout_floor_sec,
-            _env_float("RUNNER_VERIFICATION_TERMINAL_LOG_TIMEOUT_SEC", verification_terminal_log_timeout_floor_sec),
-        )
-        verification_subprocess_timeout_floor_sec = max(
-            26.0,
-            self.verification_warm_attach_timeout_sec + 2.0,
-            self.verification_terminal_log_timeout_sec + 6.0,
-        )
-        verification_subprocess_timeout_default_sec = max(20.0, verification_subprocess_timeout_floor_sec)
-        verification_subprocess_timeout_default_cap_sec = max(26.0, verification_subprocess_timeout_default_sec)
-        self.verification_subprocess_timeout_cap_sec = max(
-            verification_subprocess_timeout_floor_sec,
-            _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_CAP_SEC", verification_subprocess_timeout_default_cap_sec),
-        )
-        self.verification_subprocess_timeout_sec = min(
-            self.verification_subprocess_timeout_cap_sec,
-            max(
-                verification_subprocess_timeout_floor_sec,
-                _env_float("RUNNER_VERIFICATION_SUBPROCESS_TIMEOUT_SEC", verification_subprocess_timeout_default_sec),
-            ),
-        )
-        self.verification_hard_cap_sec = max(
-            verification_subprocess_timeout_floor_sec,
-            _env_float("RUNNER_VERIFICATION_HARD_CAP_SEC", self.verification_subprocess_timeout_sec),
-        )
-        self.verification_execution_timeout_sec = max(10.0, _env_float("RUNNER_VERIFICATION_TIMEOUT_SEC", 180.0))
-        self.verification_bundle_fetch_timeout_sec = max(
-            0.5,
-            _env_float(
-                "RUNNER_VERIFICATION_BUNDLE_FETCH_TIMEOUT_SEC",
-                min(3.0, max(0.5, self.verification_hard_cap_sec / 3.0)),
-            ),
-        )
         self.backend_http_timeout_sec = max(0.5, _env_float("BACKEND_HTTP_TIMEOUT_SEC", 10.0))
-        self.verification_recovery_request_timeout_sec = max(
-            5.0,
-            _env_float("RUNNER_VERIFICATION_RECOVERY_REQUEST_TIMEOUT_SEC", 90.0),
-        )
         self.interactive_mt5_handoff_enabled = _env_bool("INTERACTIVE_MT5_HANDOFF_ENABLED", True)
-        self.interactive_verification_handoff_enabled = _env_bool(
-            "RUNNER_INTERACTIVE_VERIFICATION_HANDOFF_ENABLED",
-            self.interactive_mt5_handoff_enabled,
-        )
-        self.verification_slot_cooldown_sec = max(
-            15.0,
-            _env_float(
-                "RUNNER_VERIFICATION_SLOT_COOLDOWN_SEC",
-                _env_float("SLOT_RESPAWN_COOLDOWN_SEC", _env_float("WARM_POOL_COOLDOWN_SEC", 120.0)),
-            ),
-        )
         # Stale pending entries (crash before ACK) are recovered via XAUTOCLAIM in the gateway.
         # Prefer MT5_XAUTOCLAIM_*; MT5_RECLAIM_* remains supported as legacy alias.
         self.redis_xautoclaim_min_idle_ms = max(
@@ -478,13 +411,10 @@ class RunnerEnv:
 
         self.runner_id = _env("RUNNER_ID", _env("NODE_ID", self.node_id))
         self.runner_broker = _env("RUNNER_BROKER")
-        # SaaS architectural constraint: 1 Windows runner node = max 10 MT5 slots.
-        # Scale horizontally (more nodes), never vertically (more slots/node) —
-        # enforced as a hard ceiling here so misconfigured env vars cannot push
-        # this VPS into broker rate-limit / IO-saturation territory.
-        # See docs/LOGGING_CONVENTION.md context + ``engineer/slot.json``.
-        _NODE_SLOT_CEILING = 10
-        _requested_max_slots = _env_int("RUNNER_MAX_SLOTS", _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", _NODE_SLOT_CEILING)))
+        # RUNNER_MAX_SLOTS is the operator-facing capacity knob. Set
+        # RUNNER_NODE_SLOT_CEILING only when this node needs an extra hard cap.
+        _requested_max_slots = _env_int("RUNNER_MAX_SLOTS", _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", 40)))
+        _NODE_SLOT_CEILING = max(1, _env_int("RUNNER_NODE_SLOT_CEILING", _requested_max_slots))
         self.max_slots = max(1, min(_NODE_SLOT_CEILING, _requested_max_slots))
         if _requested_max_slots > _NODE_SLOT_CEILING:
             import logging as _logging
@@ -496,10 +426,11 @@ class RunnerEnv:
                     "requested": _requested_max_slots,
                     "ceiling": _NODE_SLOT_CEILING,
                     "applied": self.max_slots,
-                    "hint": "scale horizontally with more runner nodes; do not raise per-node slot count",
+                    "hint": "scale horizontally with more runner nodes or increase the provisioned slot inventory",
                 },
             )
-        self.scale_vps_redirect_at = max(1, min(self.max_slots, _env_int("RUNNER_SCALE_REDIRECT_AT", min(self.max_slots, 13))))
+        _scale_redirect_default = min(self.max_slots, max(1, self.max_slots - 2))
+        self.scale_vps_redirect_at = max(1, min(self.max_slots, _env_int("RUNNER_SCALE_REDIRECT_AT", _scale_redirect_default)))
         self.scale_vps_hard_limit = max(
             self.scale_vps_redirect_at,
             min(self.max_slots, _env_int("RUNNER_SCALE_HARD_LIMIT", self.max_slots)),
@@ -540,8 +471,8 @@ class RunnerEnv:
             _env_float("STOP_BOT_SOFT_DETACH_TIMEOUT_SEC", 2.0),
         )
         self.stop_bot_hard_kill_on_soft_timeout = _env_bool("STOP_BOT_HARD_KILL_ON_SOFT_TIMEOUT", True)
-        # Product STOP_BOT stops only the bot Python worker and keeps the verified MT5 terminal/account open.
-        # Set STOP_BOT_KEEP_PREPARED_SESSION=1 only for the old prepared-worker reuse mode.
+        # Product clean-slot STOP_BOT kills the slot terminal when RUNNER_KILL_SLOT_TERMINAL_ON_STOP=1.
+        # STOP_BOT_KEEP_PREPARED_SESSION is reserved for the old prepared-worker reuse mode.
         self.stop_bot_keep_prepared_session = _env_bool("STOP_BOT_KEEP_PREPARED_SESSION", False)
         self.stop_bot_strategy_join_timeout_sec = max(
             0.2,
@@ -627,17 +558,12 @@ class RunnerEnv:
         )
         self.start_bot_prepared_ready_timeout_sec = max(
             0.5,
-            _env_float("START_BOT_PREPARED_READY_TIMEOUT_SEC", 2.0),
+            _env_float("START_BOT_PREPARED_READY_TIMEOUT_SEC", 60.0),
         )
         self.mt5_init_boot_wait_sec = max(0.5, _env_float("MT5_INIT_BOOT_WAIT_SEC", 6.0))
         self.mt5_init_poll_sec = max(0.1, _env_float("MT5_INIT_POLL_SEC", 0.5))
         self.mt5_init_retry_count = max(0, _env_int("MT5_INIT_RETRY_COUNT", 2))
         self.mt5_login_timeout_sec = max(5.0, _env_float("MT5_LOGIN_TIMEOUT_SEC", 120.0))
-        self.verification_mt5_init_timeout_sec = max(
-            self.mt5_boot_timeout_sec,
-            _env_float("RUNNER_VERIFICATION_MT5_INIT_TIMEOUT_SEC", max(120.0, self.mt5_boot_timeout_sec)),
-        )
-        self.verification_mt5_init_retry_count = max(0, _env_int("RUNNER_VERIFICATION_MT5_INIT_RETRY_COUNT", 1))
         self.mt5_connect_timeout_sec = max(5.0, _env_float("MT5_CONNECT_TIMEOUT_SEC", 30.0))
         self.mt5_auto_recovery_enabled = _env_bool("RUNNER_MT5_AUTO_RECOVERY_ENABLED", True)
         self.mt5_recover_fatal_runtime_state = _env_bool("RUNNER_MT5_RECOVER_FATAL_RUNTIME_STATE", False)
@@ -718,8 +644,6 @@ class RunnerEnv:
         (self.storage_dir / "execution_snapshots").mkdir(parents=True, exist_ok=True)
         (self.storage_dir / "interactive_launch_requests").mkdir(parents=True, exist_ok=True)
         (self.storage_dir / "interactive_launch_responses").mkdir(parents=True, exist_ok=True)
-        (self.storage_dir / "interactive_verification_requests").mkdir(parents=True, exist_ok=True)
-        (self.storage_dir / "interactive_verification_responses").mkdir(parents=True, exist_ok=True)
 
         env_logs = _env("RUNNER_LOGS_DIR")
         self._logs_dir = Path(env_logs).resolve() if env_logs else (project_root / "logs").resolve()
@@ -814,14 +738,3 @@ class RunnerEnv:
         p = (self.storage_dir / "interactive_launch_responses").resolve()
         p.mkdir(parents=True, exist_ok=True)
         return p
-
-    def interactive_verification_requests_dir(self) -> Path:
-        p = (self.storage_dir / "interactive_verification_requests").resolve()
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    def interactive_verification_responses_dir(self) -> Path:
-        p = (self.storage_dir / "interactive_verification_responses").resolve()
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-

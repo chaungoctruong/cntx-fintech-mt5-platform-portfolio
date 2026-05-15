@@ -70,7 +70,6 @@ RUNNER_GSALGO_ALLOW_DIRECT_POSTGRES_STATE=0
 
 INTERACTIVE_MT5_HANDOFF_ENABLED=1
 RUNNER_MT5_FORCE_SESSION1=1
-RUNNER_INTERACTIVE_VERIFICATION_HANDOFF_ENABLED=1
 
 RUNNER_TEMPLATES_ROOT=C:\hatang\hethongwindownsmt5\engineer\templates\templates
 RUNNER_TEMPLATE_TERMINAL_PATH=C:\hatang\hethongwindownsmt5\engineer\templates\templates\terminal64.exe
@@ -283,7 +282,6 @@ Runner:
 
 ```text
 CntxRunnerCluster running
-CntxInteractiveVerificationGuard running trong Session 1
 runner online trên backend
 available_bots có gsalgovip
 commands queue không kẹt lệnh cũ
@@ -365,4 +363,3 @@ tools/sync_mt5_template_to_slots.ps1
 ```
 
 Ghi nhớ ngắn: template sạch, slot riêng, credential từ backend, direct initialize, không popup UI.
-

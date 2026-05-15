@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$HostName = "103.56.161.178",
     [int]$SshPort = 24700,
     [string]$EnvPath = "C:\hatang\hethongwindownsmt5\.env"
@@ -126,7 +126,6 @@ REDIS_PASSWORD=${REDIS_PASSWORD}
 REDIS_URL=redis://:${REDIS_PASSWORD}@127.0.0.1:6380/0
 BOT_COMMAND_QUEUE_REDIS_URL=redis://:${REDIS_PASSWORD}@127.0.0.1:6380/0
 MT5_RUNNER_COMMAND_QUEUE=mt5:runner:runner-win-01:commands
-MT5_RUNNER_VERIFICATION_QUEUE=mt5:runner:runner-win-01:verification
 MT5_EXECUTION_COMMAND_STREAM=mt5:execution:commands
 MT5_EXECUTION_EVENT_STREAM=mt5:execution:events
 EOF

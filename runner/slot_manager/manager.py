@@ -239,10 +239,6 @@ class SlotManager:
             "reason": reason,
             "worker_pid": record.worker_pid,
             "terminal_path": record.terminal_path,
-            "verification_job_id": str(record.metadata.get("verification_job_id") or "").strip(),
-            "verification_account_id": str(record.metadata.get("verification_account_id") or "").strip(),
-            "verification_status": str(record.metadata.get("verification_status") or "").strip(),
-            "verification_attempt": int(record.metadata.get("verification_attempt") or 0),
             "sticky_account_id": str(record.sticky_account_id or "").strip(),
         }
         self._publish_event(
@@ -470,7 +466,7 @@ class SlotManager:
         failure_payload.update(dict(payload or {}))
         self._publish_event(
             RunnerEvent(
-                event_type=EventType.RUNTIME_LOG,
+                event_type=EventType.COMMAND_REJECTED,
                 trace_id=trace_id,
                 command_id=command_id,
                 account_id=account_id,
@@ -695,7 +691,7 @@ class SlotManager:
                 return record
         return None
 
-    def _stop_bot_idempotent_cleanup(self, command: RunnerCommand, *, keep_sticky: bool = True) -> SlotCommandResult:
+    def _stop_bot_idempotent_cleanup(self, command: RunnerCommand, *, keep_sticky: bool = False) -> SlotCommandResult:
         with self._lock:
             record = self._find_stop_cleanup_slot(command)
             if record is None:
@@ -723,6 +719,9 @@ class SlotManager:
             record = self._record_for_slot(cleanup_record.slot_id)
             if not record.binding:
                 self._risk_guards.pop(record.slot_id, None)
+                if not keep_sticky:
+                    record.clear_binding(keep_sticky=False)
+                    self._clear_login_slot_metadata(record)
                 record.metadata["stop_bot_idempotent_cleanup_at"] = time.time()
                 record.metadata["stop_bot_idempotent_cleanup_deployment_id"] = command.deployment_id
                 record.metadata["stop_bot_idempotent_cleanup_reason"] = "account_not_active"
@@ -802,8 +801,6 @@ class SlotManager:
             return "slot_bound_to_other_account"
         # sticky_account_id is historical affinity only. It must not reserve an
         # idle/warm slot against a new customer.
-        if self._verification_slot_retry_after(record) > time.time():
-            return "slot_verification_cooldown"
         ok, reason = self._ipc_ready_status(record, command)
         if not ok:
             return reason
@@ -827,6 +824,44 @@ class SlotManager:
         requested_server = str(command.server or "").strip().lower()
         return sticky_login == requested_login and sticky_server == requested_server
 
+    @staticmethod
+    def _is_login_slot_record(record: SlotRuntimeRecord) -> bool:
+        return bool(record.metadata.get("prepare_account_pending")) or (
+            record.binding is not None and record.binding.bot_name == "prepare_account"
+        )
+
+    @staticmethod
+    def _clear_login_slot_metadata(record: SlotRuntimeRecord) -> None:
+        for key in (
+            "prepare_account_pending", "prepare_account_requested_at", "prepare_account_command_type",
+            "prepare_account_worker_started_at", "login_reservation_id", "reservation_id",
+            "binding_id", "login_slot_ttl_sec", "degraded_at",
+        ):
+            record.metadata.pop(key, None)
+
+    def _release_login_slot_record(self, record: SlotRuntimeRecord, *, reason: str, cleanup_runtime: bool = False) -> None:
+        if cleanup_runtime:
+            try:
+                self._runtime_launcher.stop(record.clone(), keep_sticky=False)
+            except Exception:
+                self._log.warning("[SLOT_MANAGER] login_slot_runtime_cleanup_failed slot_id=%s account_id=%s reason=%s", record.slot_id, record.account_id, reason, exc_info=True)
+                self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
+        if self._state_sync is not None:
+            self._state_sync.unwatch_slot(record.slot_id)
+        self._risk_guards.pop(record.slot_id, None)
+        record.clear_binding(keep_sticky=False)
+        self._clear_interactive_handoff_metadata(record)
+        self._clear_login_slot_metadata(record)
+        machine = self._machine(record)
+        if record.state == SlotState.BROKEN:
+            machine.transition(SlotState.REBUILDING, reason=reason)
+            machine = self._machine(record)
+        if record.state != SlotState.READY:
+            machine.transition(SlotState.READY, reason=reason)
+        else:
+            record.last_reason = reason
+            self._state_store.save(record)
+
     def _start_unavailable_reason(self, record: SlotRuntimeRecord, account_id: str) -> str:
         if record.state in {SlotState.BROKEN, SlotState.REBUILDING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.ACTIVE, SlotState.STOPPING, SlotState.DEGRADED, SlotState.EXECUTOR_PREPARING, SlotState.EXECUTOR_READY, SlotState.LISTENING, SlotState.EXECUTOR_STOPPING, SlotState.EXECUTOR_BROKEN}:
             return f"slot_not_available:{record.state.value}"
@@ -834,8 +869,6 @@ class SlotManager:
             return "slot_bound_to_other_account"
         # sticky_account_id is historical affinity only. It must not reserve an
         # idle/warm slot against a new customer.
-        if self._verification_slot_retry_after(record) > time.time():
-            return "slot_verification_cooldown"
         return "ok"
 
     def _record_for_slot(self, slot_id: str) -> SlotRuntimeRecord:
@@ -860,7 +893,7 @@ class SlotManager:
             persisted = self._state_store.load(storage_slot_id)
         except Exception as exc:
             self._log.warning(
-                "verification_gate_store_refresh_failed slot=%s source_path=%s err=%s",
+                "slot_gate_store_refresh_failed slot=%s source_path=%s err=%s",
                 slot_contract_id(storage_slot_id),
                 self._slot_state_source_path(storage_slot_id),
                 exc,
@@ -880,7 +913,7 @@ class SlotManager:
             return record, source
         self._records[storage_slot_id] = persisted
         self._log.info(
-            "verification_gate_store_refreshed slot=%s from_state=%s to_state=%s "
+            "slot_gate_store_refreshed slot=%s from_state=%s to_state=%s "
             "from_reason=%s to_reason=%s from_error=%s to_error=%s "
             "from_updated_at=%s to_updated_at=%s from_state_version=%s to_state_version=%s source_path=%s",
             slot_contract_id(storage_slot_id),
@@ -940,35 +973,6 @@ class SlotManager:
                     persisted_state_version,
                     self._slot_state_source_path(storage_slot_id),
                 )
-
-    def _log_verification_gate_reject(
-        self,
-        *,
-        slot_id: str,
-        requested_account_id: str,
-        record: SlotRuntimeRecord,
-        reason: str,
-        source: str,
-        gate: str = "SlotManager.can_run_verification",
-    ) -> None:
-        self._log.warning(
-            "verification_gate_reject gate=%s slot=%s source=%s state=%s last_error=%s "
-            "last_reason=%s updated_at=%s state_version=%s sticky_account_id=%s "
-            "binding_account_id=%s requested_account_id=%s reason=%s source_path=%s",
-            gate,
-            slot_contract_id(slot_id),
-            source,
-            record.state.value,
-            record.last_error,
-            record.last_reason,
-            float(record.updated_at or 0.0),
-            int(record.state_version or 0),
-            str(record.sticky_account_id or "").strip(),
-            str(record.account_id or "").strip(),
-            str(requested_account_id or "").strip(),
-            str(reason or "").strip(),
-            self._slot_state_source_path(slot_id),
-        )
 
     def _select_slot(self, command: RunnerCommand) -> SlotRuntimeRecord:
         account_id = command.account_id
@@ -1235,11 +1239,6 @@ class SlotManager:
                 raise
             return SlotCommandResult(record=record.clone(), message="signal_executor_stopped")
 
-    def _verification_slot_retry_after(self, record: SlotRuntimeRecord) -> float:
-        try:
-            return max(0.0, float(record.metadata.get("verification_retry_after") or 0.0))
-        except Exception:
-            return 0.0
 
     def _interactive_handoff_timeout_sec(self) -> float:
         try:
@@ -1672,333 +1671,6 @@ class SlotManager:
         )
         return record.clone()
 
-    def can_run_verification(self, slot_id: str, account_id: str = "") -> tuple[bool, str]:
-        with self._lock:
-            record, source = self._refresh_record_from_store(slot_id)
-            if record.state in {SlotState.PREPARING, SlotState.VERIFYING, SlotState.ACTIVE, SlotState.STOPPING}:
-                reason = f"slot_busy:{record.state.value.lower()}"
-                self._log_verification_gate_reject(
-                    slot_id=slot_id,
-                    requested_account_id=account_id,
-                    record=record,
-                    reason=reason,
-                    source=source,
-                )
-                return False, reason
-            if record.state in {SlotState.DEGRADED, SlotState.BROKEN, SlotState.REBUILDING}:
-                reason = f"slot_unhealthy:{record.state.value.lower()}"
-                self._log_verification_gate_reject(
-                    slot_id=slot_id,
-                    requested_account_id=account_id,
-                    record=record,
-                    reason=reason,
-                    source=source,
-                )
-                return False, reason
-            if record.binding is not None:
-                reason = "slot_has_active_binding"
-                self._log_verification_gate_reject(
-                    slot_id=slot_id,
-                    requested_account_id=account_id,
-                    record=record,
-                    reason=reason,
-                    source=source,
-                )
-                return False, reason
-            requested_account_id = str(account_id or "").strip()
-            # sticky_account_id is historical affinity only and must not block
-            # verification/start for a new customer on an otherwise clean slot.
-            retry_after = self._verification_slot_retry_after(record)
-            if retry_after > time.time():
-                reason = "slot_verification_cooldown"
-                self._log_verification_gate_reject(
-                    slot_id=slot_id,
-                    requested_account_id=requested_account_id,
-                    record=record,
-                    reason=reason,
-                    source=source,
-                )
-                return False, reason
-            return True, "ok"
-
-    def begin_verification(
-        self,
-        *,
-        slot_id: str,
-        account_id: str,
-        trace_id: str = "",
-        job_id: str = "",
-        attempt: int = 0,
-        terminal_path: str = "",
-    ) -> SlotRuntimeRecord:
-        publish_record: SlotRuntimeRecord | None = None
-        publish_previous: SlotState | None = None
-        publish_reason = ""
-        with self._lock:
-            record = self._record_for_slot(slot_id)
-            verification_job_id = str(record.metadata.get("verification_job_id") or "").strip()
-            if record.state == SlotState.VERIFYING and verification_job_id == str(job_id or "").strip():
-                return record.clone()
-            allowed, reason = self.can_run_verification(slot_id, account_id=account_id)
-            if not allowed:
-                raise RuntimeError(reason)
-            if terminal_path:
-                record.terminal_path = str(terminal_path).strip()
-            publish_previous = record.state
-            machine = SlotStateMachine(record, persist=self._state_store.save, emit=None)
-            machine.transition(
-                SlotState.VERIFYING,
-                reason="verification_started",
-                metadata={
-                    "verification_job_id": str(job_id or "").strip(),
-                    "verification_account_id": str(account_id or "").strip(),
-                    "verification_trace_id": str(trace_id or "").strip(),
-                    "verification_status": "running",
-                    "verification_attempt": int(attempt or 0),
-                    "verification_started_at": time.time(),
-                },
-            )
-            publish_record = record.clone()
-            publish_reason = "verification_started"
-            result = record.clone()
-        if publish_record is not None and publish_previous is not None:
-            self._publish_state_change_async(publish_record, publish_previous, publish_reason)
-        return result
-
-    def finish_verification(
-        self,
-        *,
-        slot_id: str,
-        success: bool,
-        reason: str = "",
-        error: str = "",
-        failure_category: str = "",
-    ) -> SlotRuntimeRecord:
-        publish_record: SlotRuntimeRecord | None = None
-        publish_previous: SlotState | None = None
-        publish_reason = ""
-        with self._lock:
-            record = self._record_for_slot(slot_id)
-            failure_count = int(record.metadata.get("verification_failure_count") or 0)
-            completed_at = time.time()
-            failure_category_value = str(getattr(failure_category, "value", failure_category or "") or "")
-            verification_meta = {
-                "verification_job_id": "",
-                "verification_account_id": "",
-                "verification_trace_id": "",
-                "verification_status": "verified" if success else "failed",
-                "verification_attempt": int(record.metadata.get("verification_attempt") or 0),
-                "verification_completed_at": completed_at,
-            }
-            machine = SlotStateMachine(record, persist=self._state_store.save, emit=None)
-
-            def transition(new_state: SlotState, *, transition_reason: str, **fields: Any) -> None:
-                nonlocal publish_record, publish_previous, publish_reason
-                publish_previous = record.state
-                machine.transition(new_state, reason=transition_reason, **fields)
-                publish_record = record.clone()
-                publish_reason = transition_reason
-
-            if success:
-                verification_meta["verification_failure_count"] = 0
-                verification_meta["verification_retry_after"] = 0.0
-                verification_meta["verification_last_failed_at"] = 0.0
-                verification_meta["verification_quarantine_reason"] = ""
-                transition(
-                    SlotState.READY,
-                    transition_reason=reason or "verification_succeeded",
-                    metadata=verification_meta,
-                )
-                record.last_error = ""
-                record.failure_category = ""
-            elif failure_category_value == SlotFailureCategory.CREDENTIAL.value:
-                verification_meta["verification_status"] = "credential_failed"
-                verification_meta["verification_failure_count"] = failure_count
-                verification_meta["verification_last_failed_at"] = completed_at
-                verification_meta["verification_retry_after"] = 0.0
-                verification_meta["verification_quarantine_reason"] = ""
-                transition(
-                    SlotState.READY,
-                    transition_reason=reason or "verification_credential_failed",
-                    metadata=verification_meta,
-                )
-                record.last_error = ""
-                record.failure_category = ""
-            elif self._verification_failure_releases_ready(
-                reason=reason,
-                error=error,
-                failure_category=failure_category_value,
-            ):
-                failure_count += 1
-                verification_meta["verification_failure_count"] = failure_count
-                verification_meta["verification_last_failed_at"] = completed_at
-                verification_meta["verification_retry_after"] = 0.0
-                verification_meta["verification_quarantine_reason"] = ""
-                verification_meta["verification_recovered_at"] = completed_at
-                verification_meta["verification_recovered_reason"] = "retryable_verification_failure_released"
-                transition(
-                    SlotState.READY,
-                    transition_reason=reason or "verification_retryable_failed",
-                    metadata=verification_meta,
-                )
-                record.last_error = ""
-                record.failure_category = ""
-            else:
-                failure_count += 1
-                verification_meta["verification_failure_count"] = failure_count
-                verification_meta["verification_last_failed_at"] = completed_at
-                if failure_category_value == SlotFailureCategory.MT5.value:
-                    verification_meta["verification_retry_after"] = completed_at + float(
-                        getattr(self._env, "verification_slot_cooldown_sec", getattr(self._env, "slot_respawn_cooldown_sec", 120.0))
-                    )
-                    verification_meta["verification_quarantine_reason"] = "mt5_failure"
-                else:
-                    verification_meta["verification_retry_after"] = 0.0
-                    verification_meta["verification_quarantine_reason"] = ""
-                if failure_count >= 3 and failure_category_value == SlotFailureCategory.MT5.value:
-                    transition(
-                        SlotState.BROKEN,
-                        transition_reason=reason or "verification_failed",
-                        error=error,
-                        failure_category=failure_category_value or SlotFailureCategory.MT5,
-                        metadata=verification_meta,
-                    )
-                else:
-                    transition(
-                        SlotState.DEGRADED,
-                        transition_reason=reason or "verification_failed",
-                        error=error,
-                        failure_category=failure_category_value or SlotFailureCategory.UNKNOWN,
-                        metadata=verification_meta,
-                    )
-            record.worker_pid = None
-            record.heartbeat_at = 0.0
-            if not record.binding:
-                record.terminal_path = ""
-            result = record.clone()
-        if publish_record is not None and publish_previous is not None:
-            self._publish_state_change(publish_record, publish_previous, publish_reason)
-        return result
-
-    @staticmethod
-    def _verification_failure_releases_ready(*, reason: str, error: str, failure_category: str = "") -> bool:
-        lowered = " ".join([str(reason or ""), str(error or ""), str(failure_category or "")]).lower()
-        return "terminal_log_verification_timeout" in lowered
-
-    def recover_verification(
-        self,
-        *,
-        slot_id: str,
-        job_id: str = "",
-        reason: str = "",
-        error: str = "",
-    ) -> SlotRuntimeRecord | None:
-        with self._lock:
-            record = self._record_for_slot(slot_id)
-            if record.state != SlotState.VERIFYING:
-                return None
-            current_job_id = str(record.metadata.get("verification_job_id") or "").strip()
-            requested_job_id = str(job_id or "").strip()
-            recovery_reason = str(reason or "").strip() or "verification_recovered"
-            recovery_error = str(error or "").strip()
-            status = "abandoned"
-            if requested_job_id and current_job_id and current_job_id != requested_job_id:
-                status = "abandoned_mismatch"
-                recovery_reason = recovery_reason or "verification_recovered_job_mismatch"
-            verification_meta = {
-                "verification_job_id": "",
-                "verification_account_id": "",
-                "verification_trace_id": "",
-                "verification_status": status,
-                "verification_attempt": int(record.metadata.get("verification_attempt") or 0),
-                "verification_completed_at": time.time(),
-                "verification_recovered_at": time.time(),
-                "verification_recovered_reason": recovery_reason,
-                "verification_retry_after": 0.0,
-                "verification_last_failed_at": 0.0,
-                "verification_quarantine_reason": "",
-            }
-            machine = self._machine(record)
-            machine.transition(
-                SlotState.READY,
-                reason=recovery_reason,
-                error=recovery_error,
-                metadata=verification_meta,
-            )
-            record.worker_pid = None
-            record.heartbeat_at = 0.0
-            if not record.binding:
-                record.terminal_path = ""
-            return record.clone()
-
-    def request_verification_recovery(
-        self,
-        *,
-        slot_id: str,
-        job_id: str = "",
-        account_id: str = "",
-        trace_id: str = "",
-        reason: str = "",
-        error: str = "",
-    ) -> SlotRuntimeRecord | None:
-        requested_at = time.time()
-        with self._lock:
-            record = self._record_for_slot(slot_id)
-            if record.binding is not None:
-                return None
-            if record.state not in {SlotState.DEGRADED, SlotState.BROKEN, SlotState.READY, SlotState.STOPPED, SlotState.EMPTY}:
-                return None
-            recovery_reason = str(reason or "verification_slot_recovery_requested").strip()
-            record.metadata.update(
-                {
-                    "warm_guard_recovery_status": "REQUESTED",
-                    "warm_guard_recovery_requested_at": requested_at,
-                    "warm_guard_recovery_reason": recovery_reason,
-                    "warm_guard_recovery_job_id": str(job_id or "").strip(),
-                    "warm_guard_recovery_trace_id": str(trace_id or "").strip(),
-                }
-            )
-            record.updated_at = requested_at
-            self._state_store.save(record)
-            result = record.clone()
-
-        try:
-            write_launch_request(
-                self._env,
-                result.slot_id,
-                request_type="recover_verification_slot",
-                profile_id=str(account_id or job_id or result.slot_id),
-                command_id=str(job_id or ""),
-                trace_id=str(trace_id or ""),
-                reason=recovery_reason,
-                source="slot_manager.request_verification_recovery",
-                relaunch_slot=True,
-                attempts=2,
-                stagger_sec=0.5,
-                settle_sec=2.0,
-                stable_sec=2.0,
-                final_settle_sec=5.0,
-                expires_at=requested_at + float(getattr(self._env, "verification_recovery_request_timeout_sec", 90.0)),
-            )
-        except Exception as exc:
-            self._runtime_log(
-                result,
-                status="verification_recovery_request_failed",
-                reason=str(exc),
-                message="verification_recovery_request_failed",
-                payload={"job_id": str(job_id or ""), "trace_id": str(trace_id or ""), "error": str(exc)},
-            )
-            return result
-
-        self._runtime_log(
-            result,
-            status="verification_recovery_requested",
-            reason=recovery_reason,
-            message="verification_recovery_requested",
-            payload={"job_id": str(job_id or ""), "trace_id": str(trace_id or ""), "error": str(error or "")},
-        )
-        return result
-
     def _scale_vps_decision(self, account_id: str = "") -> dict[str, Any]:
         return evaluate_scale_vps(
             records=self._candidate_slots(),
@@ -2009,14 +1681,158 @@ class SlotManager:
             account_id=account_id,
         )
 
+    def reserve_or_login_slot(self, command: RunnerCommand) -> SlotCommandResult:
+        if command.command_type != CommandType.RESERVE_OR_LOGIN_SLOT:
+            raise ValueError("reserve_or_login_slot only accepts RESERVE_OR_LOGIN_SLOT")
+        validate = getattr(self._runtime_launcher, "_validate_runtime_credentials_for_start", None)
+        if callable(validate):
+            validate(command)
+        profile_class = str(command.runner_profile or self._runner_profile)
+        command_payload = dict(command.payload or {})
+        login_reservation_id = str(
+            command_payload.get("login_reservation_id")
+            or command_payload.get("reservation_id")
+            or command_payload.get("binding_id")
+            or ""
+        ).strip()
+
+        with self._lock:
+            existing = self._find_active_for_account(command.account_id, include_warm_bound=True)
+            if existing is not None:
+                if command.slot_id and slot_storage_id(command.slot_id) != slot_storage_id(existing.slot_id):
+                    if self._is_login_slot_record(existing):
+                        self._release_login_slot_record(
+                            self._record_for_slot(existing.slot_id),
+                            reason="login_slot_replaced",
+                            cleanup_runtime=True,
+                        )
+                    else:
+                        raise RuntimeError("active_finder_slot_mismatch")
+                else:
+                    return SlotCommandResult(record=existing.clone(), message="account_login_already_reserved")
+
+            scale_decision = self._scale_vps_decision(command.account_id)
+            if self._env.scale_vps_enforce_redirect and not bool(scale_decision.get("allow_start_on_this_runner")):
+                reason = str(scale_decision.get("reason") or "scale_vps_redirect_required")
+                hard_limit = int(scale_decision.get("hard_limit") or self._env.max_slots or 1)
+                active_users = int(scale_decision.get("active_users") or 0)
+                allow_explicit_ready_slot = False
+                if reason == "scale_vps_redirect_required" and command.slot_id and active_users < hard_limit:
+                    requested = self._record_for_slot(command.slot_id)
+                    allow_explicit_ready_slot = not self._start_availability_reason(requested, command.account_id, command)
+                if not allow_explicit_ready_slot:
+                    raise RuntimeError(reason)
+                self._log.info(
+                    "[SCALE_VPS] soft redirect bypassed for explicit ready slot account_id=%s slot_id=%s active_users=%s hard_limit=%s",
+                    command.account_id,
+                    slot_contract_id(command.slot_id),
+                    active_users,
+                    hard_limit,
+                )
+
+            record = self._select_slot(command)
+            previous_record = record.clone()
+            try:
+                terminal_path = self._execution_adapter.resolve_terminal_path(record.slot_id)
+                record.set_binding(SlotBinding(
+                    account_id=command.account_id, deployment_id=command.deployment_id,
+                    login=command.login, server=command.server, bot_name="prepare_account",
+                    bot_version="", runtime_language="python", entrypoint="prepare_account",
+                    config_path="", trace_id=command.trace_id, command_id=command.command_id,
+                    profile_class=profile_class, risk_policy=command.risk_policy.model_dump(mode="json"),
+                    strategy_params=dict(command.strategy_params or {}),
+                    broker_metadata=dict(command.broker_metadata or {}),
+                ), terminal_path)
+                handoff_required, target_session_id = self._runtime_launcher.interactive_handoff_decision()
+                metadata = {
+                    "prepare_account_pending": True,
+                    "prepare_account_requested_at": time.time(),
+                    "prepare_account_command_type": command.command_type.value,
+                    "login_reservation_id": login_reservation_id,
+                    "reservation_id": login_reservation_id,
+                    "binding_id": str(command_payload.get("binding_id") or ""),
+                    "login_slot_ttl_sec": command_payload.get("login_slot_ttl_sec") or 300,
+                    **(self._interactive_handoff_metadata(record) if handoff_required else {}),
+                }
+                if handoff_required:
+                    metadata.update(
+                        interactive_handoff_deadline_at=self._interactive_handoff_deadline(),
+                        interactive_handoff_target_session_id=target_session_id,
+                    )
+                self._machine(record).transition(
+                    SlotState.PREPARING,
+                    reason="reserve_or_login_slot_requested",
+                    metadata=metadata,
+                )
+            except Exception:
+                self._records[record.slot_id] = previous_record
+                self._state_store.save(previous_record)
+                raise
+
+        payload = {
+            "cmd_id": command.command_id, "trace_id": command.trace_id,
+            "cmd_type": "prepare_account", "requested_cmd_type": command.command_type.value,
+            "created_at": int(command.requested_at), "profile_id": command.profile_id,
+            "account_id": command.account_id, "deployment_id": command.deployment_id,
+            "node_id": self._env.node_id, "runner_id": command.runner_id or self._env.node_id,
+            "slot_id": record.slot_id, "terminal_path": record.terminal_path,
+            "account_login": command.login, "account_server": command.server,
+            "login": command.login, "server": command.server, "account_password": command.account.password,
+            "password_present": True, "account_password_present": True,
+            "runtime_language": "python", "entrypoint": "prepare_account", "profile_class": profile_class,
+            "payload": command_payload, "strategy_params": dict(command.strategy_params or {}),
+            "broker_metadata": dict(command.broker_metadata or {}),
+            "login_reservation_id": login_reservation_id,
+            "reservation_id": login_reservation_id,
+            "binding_id": str(command_payload.get("binding_id") or ""),
+            "login_slot_ttl_sec": command_payload.get("login_slot_ttl_sec") or 300,
+            "runtime_state": "queued_by_runner_manager",
+            "worker_owns_mt5": bool(getattr(self._env, "slot_worker_owns_mt5", True)),
+            "runtime_generation": record.metadata.get("runtime_generation") or 0,
+            "force_spawn_terminal": True, "force_cleanup_on_ipc_retry": True,
+            "attach_existing_terminal": False, "already_initialized": False,
+            "clean_slot_start": bool(getattr(self._env, "kill_terminal_before_start", False)),
+        }
+        try:
+            if bool(record.metadata.get("interactive_handoff_pending")):
+                launch = self._runtime_launcher.queue_interactive_handoff(
+                    record, profile_id=command.profile_id, payload=payload,
+                    request_type="start_bot", command_id=command.command_id,
+                    trace_id=command.trace_id, reason="reserve_or_login_slot",
+                    source="slot_manager.reserve_or_login_slot",
+                    target_session_id=record.metadata.get("interactive_handoff_target_session_id"),
+                )
+            else:
+                launch = self._runtime_launcher._spawn_runtime_from_payload(
+                    payload=payload, record=record,
+                    path=self._runtime_launcher._active_job_path(command.profile_id), attached_terminal=False,
+                )
+        except Exception:
+            with self._lock:
+                current = self._record_for_slot(record.slot_id)
+                current.clear_binding(keep_sticky=False)
+                self._clear_interactive_handoff_metadata(current)
+                self._clear_login_slot_metadata(current)
+                self._machine(current).transition(SlotState.READY, reason="reserve_or_login_slot_failed")
+            raise
+        with self._lock:
+            record = self._record_for_slot(record.slot_id)
+            if launch.worker_pid:
+                record.worker_pid = launch.worker_pid
+            if launch.adapter_pid:
+                record.metadata["adapter_pid"] = launch.adapter_pid
+            self._state_store.save(record)
+            return SlotCommandResult(record=record.clone(), message="account_login_prepare_pending")
+
     def start_bot(self, command: RunnerCommand) -> SlotCommandResult:
         if command.command_type != CommandType.START_BOT:
             raise ValueError("start_bot only accepts START_BOT")
+        command_payload = dict(command.payload or {})
         bot_identifiers = [
             command.bot.bot_name if command.bot else "",
-            dict(command.payload or {}).get("bot_code"),
-            dict(command.payload or {}).get("bot_id"),
-            dict(command.payload or {}).get("selected_bot_code"),
+            command_payload.get("bot_code"),
+            command_payload.get("bot_id"),
+            command_payload.get("selected_bot_code"),
         ]
         if bot_identifier_excluded(bot_identifiers, getattr(self._env, "runner_bot_catalog_excluded_bots", [])):
             raise RuntimeError("bot_disabled")
@@ -2025,35 +1841,63 @@ class SlotManager:
 
         with self._lock:
             existing = self._find_active_for_account(command.account_id)
+            reuse_record: SlotRuntimeRecord | None = None
             if existing is not None:
-                if existing.deployment_id and existing.deployment_id != command.deployment_id:
+                requested_slot = slot_storage_id(command.slot_id) if command.slot_id else ""
+                if self._is_login_slot_record(existing):
+                    if requested_slot and requested_slot != existing.slot_id:
+                        raise RuntimeError("active_finder_slot_mismatch")
+                    reuse_record = self._record_for_slot(existing.slot_id)
+                elif existing.deployment_id and existing.deployment_id != command.deployment_id:
                     raise RuntimeError("account_has_active_deployment")
-                self._log.info(
-                    "[SLOT_MANAGER] idempotent start replay account_id=%s deployment_id=%s slot_id=%s state=%s",
-                    command.account_id,
-                    command.deployment_id,
-                    existing.slot_id,
-                    existing.state.value,
-                )
-                return SlotCommandResult(record=existing.clone(), message="deployment_already_active")
+                else:
+                    self._log.info(
+                        "[SLOT_MANAGER] idempotent start replay account_id=%s deployment_id=%s slot_id=%s state=%s",
+                        command.account_id,
+                        command.deployment_id,
+                        existing.slot_id,
+                        existing.state.value,
+                    )
+                    return SlotCommandResult(record=existing.clone(), message="deployment_already_active")
 
             scale_decision = self._scale_vps_decision(command.account_id)
             if self._env.scale_vps_enforce_redirect and not bool(scale_decision.get("allow_start_on_this_runner")):
                 reason = str(scale_decision.get("reason") or "scale_vps_redirect_required")
-                self._log.warning(
-                    "[SCALE_VPS] start rejected account_id=%s deployment_id=%s active_users=%s soft_redirect_at=%s hard_limit=%s sticky=%s reason=%s",
-                    command.account_id,
-                    command.deployment_id,
-                    scale_decision.get("active_users"),
-                    scale_decision.get("soft_redirect_at"),
-                    scale_decision.get("hard_limit"),
-                    scale_decision.get("account_has_sticky_slot"),
-                    reason,
-                )
-                raise RuntimeError(reason)
+                if reuse_record is not None:
+                    self._log.info(
+                        "[SCALE_VPS] start bypassed for prepared login slot account_id=%s deployment_id=%s slot_id=%s reason=%s active_users=%s hard_limit=%s",
+                        command.account_id,
+                        command.deployment_id,
+                        slot_contract_id(reuse_record.slot_id),
+                        reason,
+                        scale_decision.get("active_users"),
+                        scale_decision.get("hard_limit"),
+                    )
+                else:
+                    self._log.warning(
+                        "[SCALE_VPS] start rejected account_id=%s deployment_id=%s active_users=%s soft_redirect_at=%s hard_limit=%s sticky=%s reason=%s",
+                        command.account_id,
+                        command.deployment_id,
+                        scale_decision.get("active_users"),
+                        scale_decision.get("soft_redirect_at"),
+                        scale_decision.get("hard_limit"),
+                        scale_decision.get("account_has_sticky_slot"),
+                        reason,
+                    )
+                    raise RuntimeError(reason)
 
-            record = self._select_slot(command)
+            record = reuse_record or self._select_slot(command)
             previous_record = record.clone()
+            if reuse_record is not None:
+                reuse_payload = dict(command.payload or {})
+                reuse_payload["reuse_login_slot"] = True
+                reuse_payload["runtime_login_already_verified"] = True
+                reuse_payload.setdefault("login_slot_runner_id", self._runner_id)
+                reuse_payload.setdefault("login_slot_slot_id", slot_contract_id(record.slot_id))
+                for key in ("login_reservation_id", "reservation_id", "binding_id", "login_slot_ttl_sec"):
+                    if reuse_payload.get(key) in (None, "") and record.metadata.get(key) not in (None, ""):
+                        reuse_payload[key] = record.metadata.get(key)
+                command = command.model_copy(update={"payload": reuse_payload})
             binding = self._build_binding(command)
             terminal_path = self._execution_adapter.resolve_terminal_path(record.slot_id)
             try:
@@ -2083,6 +1927,8 @@ class SlotManager:
                     transition_metadata["interactive_handoff_deadline_at"] = self._interactive_handoff_deadline()
                     transition_metadata["interactive_handoff_target_session_id"] = handoff_target_session_id
                     transition_metadata["interactive_handoff_error"] = ""
+                if reuse_record is not None:
+                    self._clear_login_slot_metadata(record)
                 machine = self._machine(record)
                 machine.transition(
                     SlotState.PREPARING,
@@ -2434,6 +2280,12 @@ class SlotManager:
                     record.worker_pid = launch.worker_pid
                     if launch.adapter_pid:
                         record.metadata["adapter_pid"] = launch.adapter_pid
+                    if expected_state == SlotState.PREPARING and bool(record.metadata.get("prepare_account_pending")):
+                        record.metadata["prepare_account_worker_started_at"] = time.time()
+                        self._clear_interactive_handoff_metadata(record)
+                        self._state_store.save(record)
+                        resumed.append(record.clone())
+                        continue
                     self._state_store.save(record)
                 resumed.append(on_success(record, launch, response))
             except Exception as exc:
@@ -2523,7 +2375,7 @@ class SlotManager:
                     )
         return resumed
 
-    def stop_bot(self, command: RunnerCommand, *, keep_sticky: bool = True) -> SlotCommandResult:
+    def stop_bot(self, command: RunnerCommand, *, keep_sticky: bool = False) -> SlotCommandResult:
         with self._lock:
             record = self._find_active_for_account(
                 command.account_id,
@@ -2561,14 +2413,42 @@ class SlotManager:
         if record is None:
             return self._stop_bot_idempotent_cleanup(command, keep_sticky=keep_sticky)
         preserved_terminal_path = str(record.terminal_path or "").strip()
-        stopped = self._runtime_launcher.stop(record, keep_sticky=keep_sticky, stop_command=command)
+        stop_error = None
+        try:
+            stopped = self._runtime_launcher.stop(record, keep_sticky=keep_sticky, stop_command=command)
+        except RuntimeError as exc:
+            stop_error = str(exc)
+            worker_alive = bool(record.worker_pid and self._process_manager.is_process_running(record.worker_pid))
+            try:
+                terminal_alive = bool(record.terminal_path and terminal_pids_for_path(record.terminal_path))
+            except Exception:
+                terminal_alive = False
+            if stop_error == "slot_terminal_kill_failed" and not worker_alive and not terminal_alive:
+                self._log.warning(
+                    "[SLOT_MANAGER] stop terminal kill raced with process exit; releasing local slot account_id=%s deployment_id=%s slot_id=%s worker_pid=%s",
+                    command.account_id,
+                    command.deployment_id,
+                    record.slot_id,
+                    record.worker_pid,
+                )
+                stopped = False
+            else:
+                raise
         preserved_terminal_pids: list[int] = []
         if stopped and preserved_terminal_path and not bool(getattr(self._env, "kill_terminal_on_stop", False)):
             try:
                 preserved_terminal_pids = terminal_pids_for_path(preserved_terminal_path)
             except Exception:
                 preserved_terminal_pids = []
-        if stopped:
+        local_release = False
+        if not stopped:
+            worker_alive = bool(record.worker_pid and self._process_manager.is_process_running(record.worker_pid))
+            try:
+                terminal_alive = bool(record.terminal_path and terminal_pids_for_path(record.terminal_path))
+            except Exception:
+                terminal_alive = False
+            local_release = not worker_alive and not terminal_alive
+        if stopped or local_release:
             self._publish_event(
                 RunnerEvent(
                     event_type=EventType.BOT_WORKER_STOPPED,
@@ -2584,15 +2464,17 @@ class SlotManager:
                         "terminal_path": record.terminal_path,
                         "worker_pid": record.worker_pid,
                         "runtime_generation": record.metadata.get("runtime_generation"),
+                        "local_release": local_release,
                     },
                 )
             )
         if self._state_sync is not None:
             self._state_sync.unwatch_slot(record.slot_id)
         with self._lock:
-            if stopped:
+            if stopped or local_release:
                 record.clear_binding(keep_sticky=keep_sticky)
                 self._clear_interactive_handoff_metadata(record)
+                self._clear_login_slot_metadata(record)
                 if preserved_terminal_pids:
                     record.terminal_path = preserved_terminal_path
                     record.metadata["terminal_preserved"] = True
@@ -2634,7 +2516,8 @@ class SlotManager:
                     and bool(record.metadata.get("ipc_ready", False))
                     else SlotState.READY
                 )
-            machine.transition(target_state, reason="stop_bot_completed" if stopped else "stop_bot_noop")
+            stop_reason = "stop_bot_completed" if stopped else ("stop_bot_local_runtime_gone" if local_release else "stop_bot_noop")
+            machine.transition(target_state, reason=stop_reason)
             self._risk_guards.pop(record.slot_id, None)
         self._publish_event(
             RunnerEvent(
@@ -2649,6 +2532,7 @@ class SlotManager:
                 state=slot_control_plane_state(record.state),
                 payload={
                     "stopped": stopped,
+                    "local_release": local_release,
                     "keep_sticky": keep_sticky,
                     "terminal_preserved": bool(preserved_terminal_pids),
                     "terminal_path": preserved_terminal_path if preserved_terminal_pids else "",
@@ -2778,7 +2662,14 @@ class SlotManager:
         response_payload.setdefault("runtime_generation", runtime_generation)
         response_payload.setdefault("runtime_owner_token_present", bool(runtime_owner_token))
         if hasattr(result, "accepted"):
-            response_payload.setdefault("accepted", bool(result.accepted))
+            accepted = bool(result.accepted)
+            response_payload.setdefault("accepted", accepted)
+            reason_text = str(getattr(result, "reason", "") or "").strip()
+            if reason_text:
+                response_payload.setdefault("reason", reason_text)
+            if not accepted:
+                response_payload.setdefault("reason", reason_text or "execution_rejected")
+                response_payload.setdefault("error_code", reason_text or "execution_rejected")
         if publish_event_type:
             self._publisher.publish(
                 RunnerEvent(
@@ -2819,6 +2710,13 @@ class SlotManager:
                     continue
                 else:
                     reason = "worker_missing"
+                if reason == "worker_missing" and self._is_login_slot_record(record):
+                    self._release_login_slot_record(
+                        record,
+                        reason="login_slot_worker_missing_released",
+                        cleanup_runtime=True,
+                    )
+                    continue
                 machine = self._machine(record)
                 if record.state == SlotState.DEGRADED:
                     machine.transition(
@@ -2850,7 +2748,10 @@ class SlotManager:
                 machine = self._machine(record)
                 machine.transition(SlotState.REBUILDING, reason="auto_rebuild")
                 self._runtime_launcher.cleanup_slot(record)
-                record.clear_binding(keep_sticky=True)
+                login_slot_record = self._is_login_slot_record(record)
+                record.clear_binding(keep_sticky=not login_slot_record)
+                if login_slot_record:
+                    self._clear_login_slot_metadata(record)
                 record.metadata.pop("adapter_pid", None)
                 machine = self._machine(record)
                 machine.transition(SlotState.READY, reason="rebuild_complete")

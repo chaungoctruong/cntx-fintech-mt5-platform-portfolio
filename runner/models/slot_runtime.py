@@ -294,7 +294,7 @@ class SlotStateMachine:
         SlotState.IPC_READY: {SlotState.WARM_IDLE, SlotState.IPC_CHECKING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING, SlotState.BROKEN, SlotState.EXECUTOR_PREPARING},
         SlotState.WARM_IDLE: {SlotState.RESERVED, SlotState.PREPARING, SlotState.IPC_CHECKING, SlotState.DEGRADED, SlotState.REBUILDING, SlotState.STOPPING, SlotState.BROKEN, SlotState.EXECUTOR_PREPARING},
         SlotState.RESERVED: {SlotState.RUNNING, SlotState.PREPARING, SlotState.STOPPING, SlotState.DEGRADED},
-        SlotState.PREPARING: {SlotState.READY, SlotState.IPC_READY, SlotState.BROKEN, SlotState.STOPPING},
+        SlotState.PREPARING: {SlotState.READY, SlotState.IPC_READY, SlotState.DEGRADED, SlotState.BROKEN, SlotState.STOPPING},
         SlotState.VERIFYING: {SlotState.READY, SlotState.DEGRADED, SlotState.BROKEN, SlotState.STOPPING},
         SlotState.READY: {SlotState.PREPARING, SlotState.ACTIVE, SlotState.RUNNING, SlotState.IPC_READY, SlotState.WARM_IDLE, SlotState.STOPPING, SlotState.BROKEN, SlotState.VERIFYING, SlotState.DEGRADED, SlotState.EXECUTOR_PREPARING},
         SlotState.ACTIVE: {SlotState.DEGRADED, SlotState.STOPPING, SlotState.BROKEN},

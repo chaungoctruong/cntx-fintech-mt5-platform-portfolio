@@ -58,7 +58,6 @@ def _slot_registration(record: SlotRuntimeRecord, *, env, runner_profile: str, n
         "state_version": inventory["state_version"],
         "observed_at": now,
         "updated_at": inventory["updated_at"],
-        "sticky_account_id": inventory["sticky_account_id"],
         "active_account_id": inventory["active_account_id"],
         "available_for_new_account": inventory["available_for_new_account"],
         "start_eligible": inventory["start_eligible"],
@@ -69,6 +68,8 @@ def _slot_registration(record: SlotRuntimeRecord, *, env, runner_profile: str, n
         "resident_worker_owner": inventory["resident_worker_owner"],
         "resident_worker_status": inventory["resident_worker_status"],
     }
+    if inventory.get("sticky_account_id"):
+        metadata["sticky_account_id"] = inventory["sticky_account_id"]
     if inventory.get("account_id"):
         metadata["account_id"] = inventory["account_id"]
     if inventory.get("deployment_id"):

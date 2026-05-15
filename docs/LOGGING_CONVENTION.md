@@ -164,7 +164,6 @@ runner/logs/
 ├── gateway.log                   # CommandListenerAPI HTTP
 ├── system_watchdog.log           # NSSM watchdog
 ├── node_control.log              # entrypoint node_control.py
-├── interactive_guard.log         # interactive_verification_guard
 ├── slots/
 │   ├── slot_02.log               # per-slot lifecycle
 │   ├── slot_03.log
@@ -213,7 +212,7 @@ Quy tắc propagate:
 
 ## 7. Bootstrap: một entry point duy nhất
 
-Mỗi process LONG-RUNNING (`node_control`, `system_watchdog`, `interactive_verification_guard`, mỗi worker `python -m ...`) phải gọi đúng MỘT lần ở đầu `main()`:
+Mỗi process LONG-RUNNING (`node_control`, `system_watchdog`, mỗi worker `python -m ...`) phải gọi đúng MỘT lần ở đầu `main()`:
 
 ```python
 from runner.app.shared.logger import bootstrap_logging

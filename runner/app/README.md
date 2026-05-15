@@ -1,198 +1,195 @@
-# runner/app - Nhiệm vụ và luồng vận hành
+﻿# runner/app - Nhiá»‡m vá»¥ vÃ  luá»“ng váº­n hÃ nh
 
-## 0) Chính sách chung (đọc trước khi train)
-- Repo gốc: [`../../AGENTS.md`](../../AGENTS.md) — **lệnh + job verification** vào runner chỉ qua **Redis** (đúng key theo `RunnerEnv`). `RUNNER_TRANSPORT` / `RUNNER_COMMAND_TRANSPORT` chỉ mang tính ghi nhận; giá trị khác `redis_queue` bị bỏ qua (có cảnh báo log).
-- Mục lục toàn bộ README trong `runner/`: [`../README.md`](../README.md).
-- **HTTP(S)** backend vẫn dùng cho đăng ký, heartbeat, bundle, post event — **không** là kênh hàng đợi lệnh thứ hai song song với Redis.
-- **Hai luồng lifecycle khác Redis key** (cần `.env` khớp backend):
-  - **Gateway** (`gateway/redis_listener.py`): stream `MT5_COMMAND_STREAM_KEY` (+ stream theo node) → file `pending_jobs/`.
-  - **Control plane** (package `runner/control_plane`, chạy trong node service): queue/stream `MT5_RUNNER_COMMAND_QUEUE` → `RunnerCommand` → `RunnerManager` (không đi qua `pending_jobs`).
-- Giới hạn SaaS: **tối đa 10 slot MT5 / một node Windows** (`RunnerEnv.max_slots` bị clamp; scale ngang = thêm máy runner).
+## 0) ChÃ­nh sÃ¡ch chung (Ä‘á»c trÆ°á»›c khi train)
+- Má»¥c lá»¥c toÃ n bá»™ README trong `runner/`: [`../README.md`](../README.md).
+- **HTTP(S)** backend váº«n dÃ¹ng cho Ä‘Äƒng kÃ½, heartbeat, bundle, post event â€” **khÃ´ng** lÃ  kÃªnh hÃ ng Ä‘á»£i lá»‡nh thá»© hai song song vá»›i Redis.
+- **Hai luá»“ng lifecycle khÃ¡c Redis key** (cáº§n `.env` khá»›p backend):
+  - **Gateway** (`gateway/redis_listener.py`): stream `MT5_COMMAND_STREAM_KEY` (+ stream theo node) â†’ file `pending_jobs/`.
+  - **Control plane** (package `runner/control_plane`, cháº¡y trong node service): queue/stream `MT5_RUNNER_COMMAND_QUEUE` â†’ `RunnerCommand` â†’ `RunnerManager` (khÃ´ng Ä‘i qua `pending_jobs`).
+- Giá»›i háº¡n SaaS: **tá»‘i Ä‘a 10 slot MT5 / má»™t node Windows** (`RunnerEnv.max_slots` bá»‹ clamp; scale ngang = thÃªm mÃ¡y runner).
 
-## 1) Mục tiêu của `runner/app`
-`runner/app` là phần lõi runtime của Windows runner MT5, chịu trách nhiệm:
-- Nhận nhánh lifecycle từ **gateway** (Redis stream → `pending_jobs`) và điều phối slot/worker tương ứng.
-- Điều phối slot (cold/warm/attached terminal) để chạy bot.
-- Khởi tạo worker thực thi bot trên từng slot.
-- Theo dõi vòng đời tiến trình, tự dọn dữ liệu rác, tự phục hồi một số trạng thái lỗi.
-- Đồng bộ telemetry/event về Redis/backend để hệ thống trung tâm theo dõi.
+## 1) Má»¥c tiÃªu cá»§a `runner/app`
+`runner/app` lÃ  pháº§n lÃµi runtime cá»§a Windows runner MT5, chá»‹u trÃ¡ch nhiá»‡m:
+- Nháº­n nhÃ¡nh lifecycle tá»« **gateway** (Redis stream â†’ `pending_jobs`) vÃ  Ä‘iá»u phá»‘i slot/worker tÆ°Æ¡ng á»©ng.
+- Äiá»u phá»‘i slot (cold/warm/attached terminal) Ä‘á»ƒ cháº¡y bot.
+- Khá»Ÿi táº¡o worker thá»±c thi bot trÃªn tá»«ng slot.
+- Theo dÃµi vÃ²ng Ä‘á»i tiáº¿n trÃ¬nh, tá»± dá»n dá»¯ liá»‡u rÃ¡c, tá»± phá»¥c há»“i má»™t sá»‘ tráº¡ng thÃ¡i lá»—i.
+- Äá»“ng bá»™ telemetry/event vá» Redis/backend Ä‘á»ƒ há»‡ thá»‘ng trung tÃ¢m theo dÃµi.
 
-Nói ngắn gọn: đây là “bộ não vận hành” của node runner trên VPS Windows.
+NÃ³i ngáº¯n gá»n: Ä‘Ã¢y lÃ  â€œbá»™ nÃ£o váº­n hÃ nhâ€ cá»§a node runner trÃªn VPS Windows.
 
-## 2) Phạm vi module này làm / không làm
-### Có làm
-- Điều phối thực thi bot theo profile/deployment.
-- Quản lý vòng đời MT5 terminal theo slot.
-- Quản lý worker process và file trạng thái (`pending_jobs`, `active_jobs`, các sidecar).
-- Gửi heartbeat node để backend biết node còn khả dụng.
-- Áp dụng guard chống chạy trùng account/session.
+## 2) Pháº¡m vi module nÃ y lÃ m / khÃ´ng lÃ m
+### CÃ³ lÃ m
+- Äiá»u phá»‘i thá»±c thi bot theo profile/deployment.
+- Quáº£n lÃ½ vÃ²ng Ä‘á»i MT5 terminal theo slot.
+- Quáº£n lÃ½ worker process vÃ  file tráº¡ng thÃ¡i (`pending_jobs`, `active_jobs`, cÃ¡c sidecar).
+- Gá»­i heartbeat node Ä‘á»ƒ backend biáº¿t node cÃ²n kháº£ dá»¥ng.
+- Ãp dá»¥ng guard chá»‘ng cháº¡y trÃ¹ng account/session.
 
-### Không làm
-- Không phải UI/API public cho người dùng cuối.
-- Không thay backend business logic.
-- Không lưu secret plaintext dài hạn trong storage vận hành.
+### KhÃ´ng lÃ m
+- KhÃ´ng pháº£i UI/API public cho ngÆ°á»i dÃ¹ng cuá»‘i.
+- KhÃ´ng thay backend business logic.
+- KhÃ´ng lÆ°u secret plaintext dÃ i háº¡n trong storage váº­n hÃ nh.
 
-## 3) Các thành phần chính
+## 3) CÃ¡c thÃ nh pháº§n chÃ­nh
 
-### `gateway/redis_listener.py` (điểm vào lệnh lifecycle qua stream)
-Nhiệm vụ:
-- Lắng nghe Redis stream (global + node-specific consumer group).
-- Parse payload lệnh, chuẩn hóa `cmd_type` (`command_normalize.py`).
-- Validate dữ liệu đầu vào (profile, target node, command hỗ trợ).
-- Ghi job file vào `pending_jobs`.
-- ACK có điều kiện: lỗi trước khi có side effect bền → **không ACK** để PEL retry / **XAUTOCLAIM** khi bản tin pending quá idle.
-- Log/audit có cờ `from_idle_pending` (bản tin được xử lý lại sau XAUTOCLAIM, khác nghĩa HTTP “claim” cũ).
-- Phát event trạng thái ban đầu như `connecting` hoặc `error`.
+### `gateway/redis_listener.py` (Ä‘iá»ƒm vÃ o lá»‡nh lifecycle qua stream)
+Nhiá»‡m vá»¥:
+- Láº¯ng nghe Redis stream (global + node-specific consumer group).
+- Parse payload lá»‡nh, chuáº©n hÃ³a `cmd_type` (`command_normalize.py`).
+- Validate dá»¯ liá»‡u Ä‘áº§u vÃ o (profile, target node, command há»— trá»£).
+- Ghi job file vÃ o `pending_jobs`.
+- ACK cÃ³ Ä‘iá»u kiá»‡n: lá»—i trÆ°á»›c khi cÃ³ side effect bá»n â†’ **khÃ´ng ACK** Ä‘á»ƒ PEL retry / **XAUTOCLAIM** khi báº£n tin pending quÃ¡ idle.
+- Log/audit cÃ³ cá» `from_idle_pending` (báº£n tin Ä‘Æ°á»£c xá»­ lÃ½ láº¡i sau XAUTOCLAIM, khÃ¡c nghÄ©a HTTP â€œclaimâ€ cÅ©).
+- PhÃ¡t event tráº¡ng thÃ¡i ban Ä‘áº§u nhÆ° `connecting` hoáº·c `error`.
 
-**Phạm vi lệnh trên stream này:** chỉ lifecycle (`prepare_account`, `start_bot`, `soft_detach`, `stop_bot`, `profile_purge`). Các `cmd_type` khác → log `[CMD_UNSUPPORTED]` và thường vẫn ACK (không ghi `pending_jobs`); **lệnh trade** (`PLACE_ORDER`, …) dùng luồng `RunnerCommand` / control plane.
+**Pháº¡m vi lá»‡nh trÃªn stream nÃ y:** chá»‰ lifecycle (`prepare_account`, `start_bot`, `soft_detach`, `stop_bot`, `profile_purge`). CÃ¡c `cmd_type` khÃ¡c â†’ log `[CMD_UNSUPPORTED]` vÃ  thÆ°á»ng váº«n ACK (khÃ´ng ghi `pending_jobs`); **lá»‡nh trade** (`PLACE_ORDER`, â€¦) dÃ¹ng luá»“ng `RunnerCommand` / control plane.
 
 ---
 
-### `orchestrator/job_watcher.py` (bộ điều phối trung tâm)
-Nhiệm vụ:
-- Poll `pending_jobs`, phân luồng theo loại lệnh.
-- Xử lý start/stop/soft-detach/profile-purge.
-- Gán slot theo chiến lược:
+### `orchestrator/job_watcher.py` (bá»™ Ä‘iá»u phá»‘i trung tÃ¢m)
+Nhiá»‡m vá»¥:
+- Poll `pending_jobs`, phÃ¢n luá»“ng theo loáº¡i lá»‡nh.
+- Xá»­ lÃ½ start/stop/soft-detach/profile-purge.
+- GÃ¡n slot theo chiáº¿n lÆ°á»£c:
   - warm slot
   - attached terminal
   - cold slot
 - Spawn worker qua `ProcessManager`.
-- Duy trì warm pool và cooldown slot.
-- Chạy heartbeat node lên backend (`/api/nodes/report`).
-- Chạy self-heal:
-  - dọn `active_jobs` mồ côi
-  - dọn sidecar cũ (ack/signal/tmp/warm registry stale)
-- Guard chống duplicate account runtime.
+- Duy trÃ¬ warm pool vÃ  cooldown slot.
+- Cháº¡y heartbeat node lÃªn backend (`/api/nodes/report`).
+- Cháº¡y self-heal:
+  - dá»n `active_jobs` má»“ cÃ´i
+  - dá»n sidecar cÅ© (ack/signal/tmp/warm registry stale)
+- Guard chá»‘ng duplicate account runtime.
 
-Đây là tiến trình “điều phối sống” của runner.
+ÄÃ¢y lÃ  tiáº¿n trÃ¬nh â€œÄ‘iá»u phá»‘i sá»‘ngâ€ cá»§a runner.
 
 ---
 
 ### `worker/bootstrap.py` (entrypoint worker theo profile/slot)
-Nhiệm vụ:
-- Khởi động worker ở 2 chế độ:
+Nhiá»‡m vá»¥:
+- Khá»Ÿi Ä‘á»™ng worker á»Ÿ 2 cháº¿ Ä‘á»™:
   - `--warm <slot_id>`: warm loop
-  - `<slot_id> <profile_id>`: chạy bot theo active job
-- Đọc và validate job snapshot.
-- Ghi nhận ownership an toàn cho `active_jobs/<profile>.json` (đồng bộ PID/token với job đang chạy).
-- Gắn logger theo slot/profile.
-- Lấy slot terminal lock (`slot_terminal_ipc_lock`) để tránh đụng MT5 cùng slot.
-- Gọi `run_bot(...)` trong `worker.bot_runner`.
-- Cleanup chắc chắn khi thoát:
+  - `<slot_id> <profile_id>`: cháº¡y bot theo active job
+- Äá»c vÃ  validate job snapshot.
+- Ghi nháº­n ownership an toÃ n cho `active_jobs/<profile>.json` (Ä‘á»“ng bá»™ PID/token vá»›i job Ä‘ang cháº¡y).
+- Gáº¯n logger theo slot/profile.
+- Láº¥y slot terminal lock (`slot_terminal_ipc_lock`) Ä‘á»ƒ trÃ¡nh Ä‘á»¥ng MT5 cÃ¹ng slot.
+- Gá»i `run_bot(...)` trong `worker.bot_runner`.
+- Cleanup cháº¯c cháº¯n khi thoÃ¡t:
   - release ownership
   - release lock
   - cleanup logger/handler.
 
-Worker này là tiến trình trực tiếp thực thi vòng đời bot.
+Worker nÃ y lÃ  tiáº¿n trÃ¬nh trá»±c tiáº¿p thá»±c thi vÃ²ng Ä‘á»i bot.
 
 ---
 
-### `worker/runtime_provisioning_worker.py` (chuẩn bị slot IPC_READY)
-Nhiệm vụ:
-- Provision slot thành trạng thái sẵn sàng MT5 IPC.
-- Chạy healthcheck IPC với số lần thử giới hạn.
-- Đánh dấu slot state (`IPC_READY`, `DEGRADED`, `REJECTED`) trong registry.
-- Ghi `slot_manifest.json` để phản ánh trạng thái provisioning.
+### `worker/runtime_provisioning_worker.py` (chuáº©n bá»‹ slot IPC_READY)
+Nhiá»‡m vá»¥:
+- Provision slot thÃ nh tráº¡ng thÃ¡i sáºµn sÃ ng MT5 IPC.
+- Cháº¡y healthcheck IPC vá»›i sá»‘ láº§n thá»­ giá»›i háº¡n.
+- ÄÃ¡nh dáº¥u slot state (`IPC_READY`, `DEGRADED`, `REJECTED`) trong registry.
+- Ghi `slot_manifest.json` Ä‘á»ƒ pháº£n Ã¡nh tráº¡ng thÃ¡i provisioning.
 
-Mục tiêu: tách bước “chuẩn bị runtime” khỏi luồng START_BOT để giảm side effect.
+Má»¥c tiÃªu: tÃ¡ch bÆ°á»›c â€œchuáº©n bá»‹ runtimeâ€ khá»i luá»“ng START_BOT Ä‘á»ƒ giáº£m side effect.
 
 ---
 
-### `worker/resident_slot_worker.py` (worker thường trú theo slot)
-Nhiệm vụ:
-- Giữ ownership thường trú cho 1 slot.
-- Duy trì healthcheck định kỳ cho slot terminal.
-- Giữ slot ở trạng thái ready/warm hợp lệ để orchestrator có thể dùng.
-- Cập nhật state store + manifest theo trạng thái mới nhất.
+### `worker/resident_slot_worker.py` (worker thÆ°á»ng trÃº theo slot)
+Nhiá»‡m vá»¥:
+- Giá»¯ ownership thÆ°á»ng trÃº cho 1 slot.
+- Duy trÃ¬ healthcheck Ä‘á»‹nh ká»³ cho slot terminal.
+- Giá»¯ slot á»Ÿ tráº¡ng thÃ¡i ready/warm há»£p lá»‡ Ä‘á»ƒ orchestrator cÃ³ thá»ƒ dÃ¹ng.
+- Cáº­p nháº­t state store + manifest theo tráº¡ng thÃ¡i má»›i nháº¥t.
 
-Nguyên tắc vận hành thể hiện rõ trong file:
+NguyÃªn táº¯c váº­n hÃ nh thá»ƒ hiá»‡n rÃµ trong file:
 `1 account -> 1 slot -> 1 terminal64.exe -> 1 resident worker`.
 
 ---
 
 ### `worker/slot_adapter_worker.py` (adapter execution theo slot)
-Nhiệm vụ:
-- Đọc request bridge theo slot (PLACE/MODIFY/CLOSE/SYNC_STATE).
-- Trả response file cho từng request.
-- Đồng bộ snapshot trạng thái giao dịch theo slot.
-- Chạy được cả mode `auto` (thật) và `mock`.
-- Có guard session/terminal/credential-state trước khi gọi MT5 thật.
+Nhiá»‡m vá»¥:
+- Äá»c request bridge theo slot (PLACE/MODIFY/CLOSE/SYNC_STATE).
+- Tráº£ response file cho tá»«ng request.
+- Äá»“ng bá»™ snapshot tráº¡ng thÃ¡i giao dá»‹ch theo slot.
+- Cháº¡y Ä‘Æ°á»£c cáº£ mode `auto` (tháº­t) vÃ  `mock`.
+- CÃ³ guard session/terminal/credential-state trÆ°á»›c khi gá»i MT5 tháº­t.
 
-Đây là lớp “adapter lệnh execution” tách biệt khỏi orchestrator chính.
+ÄÃ¢y lÃ  lá»›p â€œadapter lá»‡nh executionâ€ tÃ¡ch biá»‡t khá»i orchestrator chÃ­nh.
 
-## 4) Luồng tổng thể từ lệnh đến thực thi
+## 4) Luá»“ng tá»•ng thá»ƒ tá»« lá»‡nh Ä‘áº¿n thá»±c thi
 
-### Nhánh A — Lifecycle qua file (`pending_jobs`, điển hình miniapp / stream chuẩn gateway)
-1. Backend `XADD` đúng **stream** mà gateway subscribe (`MT5_COMMAND_STREAM_KEY` + stream theo node — xem `RunnerEnv`).
-2. `gateway/redis_listener.py` đọc (consumer group + ACK; có vòng **XAUTOCLAIM** cho bản tin pending idle) → chuẩn hóa `cmd_type` → ghi `pending_jobs/*.json`.
-3. `orchestrator/job_watcher.py` quét pending: stop / soft_detach / purge / start / prepare → spawn hoặc cleanup qua `ProcessManager`.
-4. `worker/bootstrap.py` chạy bot trên slot (đọc `active_jobs`).
-5. Event/telemetry: Redis stream event + HTTP backend tùy publisher/control plane.
+### NhÃ¡nh A â€” Lifecycle qua file (`pending_jobs`, Ä‘iá»ƒn hÃ¬nh miniapp / stream chuáº©n gateway)
+1. Backend `XADD` Ä‘Ãºng **stream** mÃ  gateway subscribe (`MT5_COMMAND_STREAM_KEY` + stream theo node â€” xem `RunnerEnv`).
+2. `gateway/redis_listener.py` Ä‘á»c (consumer group + ACK; cÃ³ vÃ²ng **XAUTOCLAIM** cho báº£n tin pending idle) â†’ chuáº©n hÃ³a `cmd_type` â†’ ghi `pending_jobs/*.json`.
+3. `orchestrator/job_watcher.py` quÃ©t pending: stop / soft_detach / purge / start / prepare â†’ spawn hoáº·c cleanup qua `ProcessManager`.
+4. `worker/bootstrap.py` cháº¡y bot trÃªn slot (Ä‘á»c `active_jobs`).
+5. Event/telemetry: Redis stream event + HTTP backend tÃ¹y publisher/control plane.
 
-### Nhánh B — `RunnerCommand` (control plane + `RunnerManager`, không qua bước 2 ở trên)
-1. Backend đẩy payload vào **Redis queue/stream** `MT5_RUNNER_COMMAND_QUEUE` (và verification queue riêng).
-2. `runner/control_plane/service.py` consume → `RunnerManager.submit_and_wait` → `slot_manager` (START/STOP/PLACE_ORDER/…).
+### NhÃ¡nh B â€” `RunnerCommand` (control plane + `RunnerManager`, khÃ´ng qua bÆ°á»›c 2 á»Ÿ trÃªn)
+2. `runner/control_plane/service.py` consume â†’ `RunnerManager.submit_and_wait` â†’ `slot_manager` (START/STOP/PLACE_ORDER/â€¦).
 
-### Lệnh giao dịch (`PLACE_ORDER` / `CLOSE_ORDER`)
-- Đi chủ yếu qua **nhánh B** + `slot_manager.route_execution_command` → `mt5_adapter` / file bridge worker — **gateway stream không** enqueue các lệnh này vào `pending_jobs` (nếu gửi nhầm vào stream gateway, bản tin có thể bị ACK nhưng không thực thi trade).
+### Lá»‡nh giao dá»‹ch (`PLACE_ORDER` / `CLOSE_ORDER`)
+- Äi chá»§ yáº¿u qua **nhÃ¡nh B** + `slot_manager.route_execution_command` â†’ `mt5_adapter` / file bridge worker â€” **gateway stream khÃ´ng** enqueue cÃ¡c lá»‡nh nÃ y vÃ o `pending_jobs` (náº¿u gá»­i nháº§m vÃ o stream gateway, báº£n tin cÃ³ thá»ƒ bá»‹ ACK nhÆ°ng khÃ´ng thá»±c thi trade).
 
-### File Python nằm trực tiếp dưới `app/` (không trong thư mục con ở trên)
-| File | Việc ngắn gọn |
+### File Python náº±m trá»±c tiáº¿p dÆ°á»›i `app/` (khÃ´ng trong thÆ° má»¥c con á»Ÿ trÃªn)
+| File | Viá»‡c ngáº¯n gá»n |
 |------|----------------|
-| `check_connectivity.py` | Kiểm tra môi trường (Redis, route HTTP GET bootstrap/probe read-only). |
-| `engine_loader.py` | Catalog bot / discovery phục vụ orchestrator. |
-| `runner_live_status.py` | Session desktop / policy slot tương tác. |
-| `session_shards.py`, `session_shard_report.py` | Chia nhóm slot / báo cáo shard. |
-| `warm_pool_report.py`, `warm_slot_guard.py` | Warm pool và guard cooldown. |
-| `recycle_slots.py` | Tiện ích dọn / recycle slot. |
-| `mt5_recovery_probe.py` | Probe phục hồi MT5. |
-| `interactive_*.py`, `template_verification_worker.py` | Handoff / verification tương tác hoặc template. |
+| `check_connectivity.py` | Kiá»ƒm tra mÃ´i trÆ°á»ng (Redis, route HTTP GET bootstrap/probe read-only). |
+| `engine_loader.py` | Catalog bot / discovery phá»¥c vá»¥ orchestrator. |
+| `runner_live_status.py` | Session desktop / policy slot tÆ°Æ¡ng tÃ¡c. |
+| `session_shards.py`, `session_shard_report.py` | Chia nhÃ³m slot / bÃ¡o cÃ¡o shard. |
+| `warm_pool_report.py`, `warm_slot_guard.py` | Warm pool vÃ  guard cooldown. |
+| `recycle_slots.py` | Tiá»‡n Ã­ch dá»n / recycle slot. |
+| `mt5_recovery_probe.py` | Probe phá»¥c há»“i MT5. |
 
-## 5) Dữ liệu vận hành quan trọng trong `storage`
-Trong thực tế `runner/app` dùng mạnh các thư mục:
-- `pending_jobs`: hàng đợi lệnh chờ xử lý.
-- `active_jobs`: trạng thái job đang chạy.
-- `warm_registry`: thông tin warm slot.
+## 5) Dá»¯ liá»‡u váº­n hÃ nh quan trá»ng trong `storage`
+Trong thá»±c táº¿ `runner/app` dÃ¹ng máº¡nh cÃ¡c thÆ° má»¥c:
+- `pending_jobs`: hÃ ng Ä‘á»£i lá»‡nh chá» xá»­ lÃ½.
+- `active_jobs`: tráº¡ng thÃ¡i job Ä‘ang cháº¡y.
+- `warm_registry`: thÃ´ng tin warm slot.
 - `detach_signals` / `detach_ack`: handshake soft detach.
-- `prepared_inbox`, `warm_inbox`: inbox theo cơ chế warm/prepare.
-- `slot_registry` và manifest slot: trạng thái sức khỏe runtime.
+- `prepared_inbox`, `warm_inbox`: inbox theo cÆ¡ cháº¿ warm/prepare.
+- `slot_registry` vÃ  manifest slot: tráº¡ng thÃ¡i sá»©c khá»e runtime.
 
-## 6) Guard và chính sách an toàn vận hành
-- Chống chạy trùng account bằng account guard.
-- Chỉ nhận lệnh đúng `target_node` (nếu có ràng buộc).
-- Lock terminal theo slot để tránh đụng process MT5.
-- Spawn grace + self-heal để tránh xóa nhầm active job vừa spawn.
-- Dedupe/cooldown warm slot để tránh loop lỗi liên tục.
-- Cleanup sidecar theo TTL để storage không phình do file stale.
+## 6) Guard vÃ  chÃ­nh sÃ¡ch an toÃ n váº­n hÃ nh
+- Chá»‘ng cháº¡y trÃ¹ng account báº±ng account guard.
+- Chá»‰ nháº­n lá»‡nh Ä‘Ãºng `target_node` (náº¿u cÃ³ rÃ ng buá»™c).
+- Lock terminal theo slot Ä‘á»ƒ trÃ¡nh Ä‘á»¥ng process MT5.
+- Spawn grace + self-heal Ä‘á»ƒ trÃ¡nh xÃ³a nháº§m active job vá»«a spawn.
+- Dedupe/cooldown warm slot Ä‘á»ƒ trÃ¡nh loop lá»—i liÃªn tá»¥c.
+- Cleanup sidecar theo TTL Ä‘á»ƒ storage khÃ´ng phÃ¬nh do file stale.
 
-## 7) Các biến cấu hình có tác động lớn
-Một số biến thường ảnh hưởng trực tiếp hành vi:
+## 7) CÃ¡c biáº¿n cáº¥u hÃ¬nh cÃ³ tÃ¡c Ä‘á»™ng lá»›n
+Má»™t sá»‘ biáº¿n thÆ°á»ng áº£nh hÆ°á»Ÿng trá»±c tiáº¿p hÃ nh vi:
 - Warm/cold behavior: `warm_pool_size`, `force_cold_start`, `disable_warm_standby`
 - Stop behavior: `stop_bot_use_soft_detach`, `kill_terminal_on_stop`
-- Slot policy: `max_slots`, `disabled_slot_ids` (và các biến disabled tương đương)
-- Redis stream idle pending (XAUTOCLAIM): `redis_xautoclaim_enabled`, `redis_xautoclaim_poll_sec`, `redis_xautoclaim_min_idle_ms`, `redis_xautoclaim_batch` — env `MT5_XAUTOCLAIM_*` (legacy `MT5_RECLAIM_*` vẫn đọc được)
+- Slot policy: `max_slots`, `disabled_slot_ids` (vÃ  cÃ¡c biáº¿n disabled tÆ°Æ¡ng Ä‘Æ°Æ¡ng)
+- Redis stream idle pending (XAUTOCLAIM): `redis_xautoclaim_enabled`, `redis_xautoclaim_poll_sec`, `redis_xautoclaim_min_idle_ms`, `redis_xautoclaim_batch` â€” env `MT5_XAUTOCLAIM_*` (legacy `MT5_RECLAIM_*` váº«n Ä‘á»c Ä‘Æ°á»£c)
 - Heartbeat: `heartbeat_sec`, `backend_url`, `backend_api_key`
 - Lock/timeout: `slot_terminal_lock_timeout_sec`, `slot_terminal_lock_stale_sec`
 
-Lưu ý: thay đổi các biến này có thể làm thay đổi toàn bộ chiến lược điều phối.
+LÆ°u Ã½: thay Ä‘á»•i cÃ¡c biáº¿n nÃ y cÃ³ thá»ƒ lÃ m thay Ä‘á»•i toÃ n bá»™ chiáº¿n lÆ°á»£c Ä‘iá»u phá»‘i.
 
-## 8) Checklist train nhân viên mới (gợi ý SOP)
-1. Hiểu 3 vai trò: `gateway` -> `orchestrator` -> `worker`.
-2. Nắm thư mục trạng thái: `pending_jobs` và `active_jobs`.
-3. Biết khi nào start dùng warm/cold/attached terminal.
-4. Biết quy trình stop:
-   - soft detach (ưu tiên)
-   - hard stop (khi cần cưỡng bức)
-5. Biết đọc log theo thành phần:
+## 8) Checklist train nhÃ¢n viÃªn má»›i (gá»£i Ã½ SOP)
+1. Hiá»ƒu 3 vai trÃ²: `gateway` -> `orchestrator` -> `worker`.
+2. Náº¯m thÆ° má»¥c tráº¡ng thÃ¡i: `pending_jobs` vÃ  `active_jobs`.
+3. Biáº¿t khi nÃ o start dÃ¹ng warm/cold/attached terminal.
+4. Biáº¿t quy trÃ¬nh stop:
+   - soft detach (Æ°u tiÃªn)
+   - hard stop (khi cáº§n cÆ°á»¡ng bá»©c)
+5. Biáº¿t Ä‘á»c log theo thÃ nh pháº§n:
    - gateway log
    - orchestrator log
    - slot/worker log
-6. Khi lỗi kéo dài:
-   - kiểm tra duplicate account
-   - kiểm tra heartbeat backend
-   - kiểm tra slot terminal lock và trạng thái MT5.
+6. Khi lá»—i kÃ©o dÃ i:
+   - kiá»ƒm tra duplicate account
+   - kiá»ƒm tra heartbeat backend
+   - kiá»ƒm tra slot terminal lock vÃ  tráº¡ng thÃ¡i MT5.
 
-## 9) Tóm tắt nhiệm vụ để onboarding nhanh
-Nếu cần mô tả 1 câu cho nhân viên mới:
+## 9) TÃ³m táº¯t nhiá»‡m vá»¥ Ä‘á»ƒ onboarding nhanh
+Náº¿u cáº§n mÃ´ táº£ 1 cÃ¢u cho nhÃ¢n viÃªn má»›i:
 
-`runner/app` là hệ điều hành thu nhỏ của node MT5 runner: nhận lệnh, điều phối slot, chạy worker, theo dõi sức khỏe runtime và giữ hệ thống ổn định khi có lỗi.
+`runner/app` lÃ  há»‡ Ä‘iá»u hÃ nh thu nhá» cá»§a node MT5 runner: nháº­n lá»‡nh, Ä‘iá»u phá»‘i slot, cháº¡y worker, theo dÃµi sá»©c khá»e runtime vÃ  giá»¯ há»‡ thá»‘ng á»•n Ä‘á»‹nh khi cÃ³ lá»—i.

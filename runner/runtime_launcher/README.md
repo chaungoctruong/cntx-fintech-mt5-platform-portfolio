@@ -1,124 +1,123 @@
-# runner/runtime_launcher - Nhiệm vụ và luồng khởi chạy runtime
+﻿# runner/runtime_launcher - Nhiá»‡m vá»¥ vÃ  luá»“ng khá»Ÿi cháº¡y runtime
 
-Đọc chính sách repo: [`../../AGENTS.md`](../../AGENTS.md) — lệnh điều khiển bot/verification qua **Redis**; module này chỉ spawn/dừng process theo slot sau khi control plane đã quyết định.
 
-## 1) Mục tiêu của module
-`runner/runtime_launcher` là lớp chịu trách nhiệm khởi chạy và dừng runtime bot theo slot một cách an toàn.
+## 1) Má»¥c tiÃªu cá»§a module
+`runner/runtime_launcher` lÃ  lá»›p chá»‹u trÃ¡ch nhiá»‡m khá»Ÿi cháº¡y vÃ  dá»«ng runtime bot theo slot má»™t cÃ¡ch an toÃ n.
 
-Nhiệm vụ chính:
-- Chuẩn hóa payload job để spawn worker runtime.
-- Quản lý ownership runtime (`runtime_owner_token`, `runtime_generation`).
-- Hỗ trợ nhiều chế độ start:
-  - attach terminal sẵn có
-  - clean-slot start (khởi chạy sạch)
+Nhiá»‡m vá»¥ chÃ­nh:
+- Chuáº©n hÃ³a payload job Ä‘á»ƒ spawn worker runtime.
+- Quáº£n lÃ½ ownership runtime (`runtime_owner_token`, `runtime_generation`).
+- Há»— trá»£ nhiá»u cháº¿ Ä‘á»™ start:
+  - attach terminal sáºµn cÃ³
+  - clean-slot start (khá»Ÿi cháº¡y sáº¡ch)
   - interactive handoff theo session policy
-- Dừng runtime theo soft/hard stop có kiểm soát.
-- Quản lý snapshot runtime phục vụ restore/retry.
+- Dá»«ng runtime theo soft/hard stop cÃ³ kiá»ƒm soÃ¡t.
+- Quáº£n lÃ½ snapshot runtime phá»¥c vá»¥ restore/retry.
 
-Nói ngắn gọn: đây là “bộ điều khiển vòng đời runtime process” giữa control-plane và worker.
+NÃ³i ngáº¯n gá»n: Ä‘Ã¢y lÃ  â€œbá»™ Ä‘iá»u khiá»ƒn vÃ²ng Ä‘á»i runtime processâ€ giá»¯a control-plane vÃ  worker.
 
-## 2) Các file chính và vai trò
+## 2) CÃ¡c file chÃ­nh vÃ  vai trÃ²
 
 ### `launcher.py`
-Chứa lõi `RuntimeLauncher` và kết quả `RuntimeLaunchResult`.
+Chá»©a lÃµi `RuntimeLauncher` vÃ  káº¿t quáº£ `RuntimeLaunchResult`.
 
 #### `RuntimeLaunchResult`
-Trả kết quả launch gồm:
+Tráº£ káº¿t quáº£ launch gá»“m:
 - `slot_id`, `worker_pid`, `adapter_pid`, `terminal_path`
 - `active_job_path`
-- trạng thái handoff (`handoff_pending`, `target_session_id`)
-- cờ attach terminal và timeout ready tương ứng.
+- tráº¡ng thÃ¡i handoff (`handoff_pending`, `target_session_id`)
+- cá» attach terminal vÃ  timeout ready tÆ°Æ¡ng á»©ng.
 
 #### `RuntimeLauncher`
-Nhóm chức năng chính:
-- Quản lý file trạng thái:
+NhÃ³m chá»©c nÄƒng chÃ­nh:
+- Quáº£n lÃ½ file tráº¡ng thÃ¡i:
   - `active_jobs`
   - `pending_jobs`
   - `detach_signals` / `detach_ack`
   - interactive launch request/response
-- Build payload runtime từ `RunnerCommand` + `SlotRuntimeRecord`.
-- Validate điều kiện start:
+- Build payload runtime tá»« `RunnerCommand` + `SlotRuntimeRecord`.
+- Validate Ä‘iá»u kiá»‡n start:
   - credentials runtime
   - IPC ready
   - resident worker
-  - broker/server phù hợp slot
+  - broker/server phÃ¹ há»£p slot
 - Spawn worker/adapters theo runtime language.
-- Hỗ trợ GsAlgo external runtime và cấu hình state backend.
-- Điều phối stop:
-  - soft detach trước
-  - fallback hard kill nếu cần
+- Há»— trá»£ GsAlgo external runtime vÃ  cáº¥u hÃ¬nh state backend.
+- Äiá»u phá»‘i stop:
+  - soft detach trÆ°á»›c
+  - fallback hard kill náº¿u cáº§n
   - cleanup artifacts + terminal kill theo policy.
 
 ---
 
 ### `snapshot_store.py`
-Chứa logic lưu/đọc snapshot runtime:
-- Sinh `snapshot_key` ổn định theo deployment/profile/account.
-- Serialize snapshot an toàn JSON.
-- Lưu envelope snapshot có metadata:
+Chá»©a logic lÆ°u/Ä‘á»c snapshot runtime:
+- Sinh `snapshot_key` á»•n Ä‘á»‹nh theo deployment/profile/account.
+- Serialize snapshot an toÃ n JSON.
+- LÆ°u envelope snapshot cÃ³ metadata:
   - `saved_at`, `reason`, `strategy_id`, `bot_version`, `slot_id`, ...
-- Load snapshot có kiểm tra compatibility theo job hiện tại.
-- Peek metadata nhanh để quyết định có restore candidate hay không.
+- Load snapshot cÃ³ kiá»ƒm tra compatibility theo job hiá»‡n táº¡i.
+- Peek metadata nhanh Ä‘á»ƒ quyáº¿t Ä‘á»‹nh cÃ³ restore candidate hay khÃ´ng.
 
-Ý nghĩa: hỗ trợ khởi động lại runtime nhanh và đúng ngữ cảnh job.
+Ã nghÄ©a: há»— trá»£ khá»Ÿi Ä‘á»™ng láº¡i runtime nhanh vÃ  Ä‘Ãºng ngá»¯ cáº£nh job.
 
 ---
 
 ### `__init__.py`
-Export API công khai:
+Export API cÃ´ng khai:
 - `RuntimeLauncher`
 - `RuntimeLaunchResult`
 
-## 3) Luồng start bot điển hình
-1. Nhận `RunnerCommand` start bot + `SlotRuntimeRecord`.
-2. Kiểm tra preconditions:
-   - credential nguồn chuẩn
-   - slot có đủ điều kiện IPC/start policy
-3. Build payload runtime và gắn runtime ownership token/generation.
-4. Chọn đường launch:
-   - `prepared worker` reuse (nếu có)
-   - `interactive handoff` (nếu policy/session yêu cầu)
-   - spawn runtime trực tiếp
-5. Ghi `active_job` + cập nhật trạng thái spawn/runtime.
-6. Trả `RuntimeLaunchResult` cho lớp điều phối phía trên.
+## 3) Luá»“ng start bot Ä‘iá»ƒn hÃ¬nh
+1. Nháº­n `RunnerCommand` start bot + `SlotRuntimeRecord`.
+2. Kiá»ƒm tra preconditions:
+   - credential nguá»“n chuáº©n
+   - slot cÃ³ Ä‘á»§ Ä‘iá»u kiá»‡n IPC/start policy
+3. Build payload runtime vÃ  gáº¯n runtime ownership token/generation.
+4. Chá»n Ä‘Æ°á»ng launch:
+   - `prepared worker` reuse (náº¿u cÃ³)
+   - `interactive handoff` (náº¿u policy/session yÃªu cáº§u)
+   - spawn runtime trá»±c tiáº¿p
+5. Ghi `active_job` + cáº­p nháº­t tráº¡ng thÃ¡i spawn/runtime.
+6. Tráº£ `RuntimeLaunchResult` cho lá»›p Ä‘iá»u phá»‘i phÃ­a trÃªn.
 
-## 4) Luồng stop điển hình
-1. Ưu tiên soft stop qua detach signal + chờ ack.
-2. Nếu soft timeout hoặc fail (và policy cho phép), fallback hard stop process.
-3. Kill slot terminal theo policy cấu hình.
-4. Dọn artifacts:
+## 4) Luá»“ng stop Ä‘iá»ƒn hÃ¬nh
+1. Æ¯u tiÃªn soft stop qua detach signal + chá» ack.
+2. Náº¿u soft timeout hoáº·c fail (vÃ  policy cho phÃ©p), fallback hard stop process.
+3. Kill slot terminal theo policy cáº¥u hÃ¬nh.
+4. Dá»n artifacts:
    - launch request/response
    - execution artifacts
-   - active job / detach files liên quan.
+   - active job / detach files liÃªn quan.
 
-## 5) Các cơ chế an toàn đáng chú ý
+## 5) CÃ¡c cÆ¡ cháº¿ an toÃ n Ä‘Ã¡ng chÃº Ã½
 - Runtime ownership:
   - `runtime_owner_token`
   - `runtime_generation`
-  -> giúp tránh ghi đè/điều khiển nhầm runtime cũ.
+  -> giÃºp trÃ¡nh ghi Ä‘Ã¨/Ä‘iá»u khiá»ƒn nháº§m runtime cÅ©.
 - Secret handling:
   - ghi password sang runtime secret ref
   - scrub plaintext trong job payload.
 - Pre-start clean:
-  - có thể cưỡng bức kill terminal trước start để tránh trạng thái bẩn.
+  - cÃ³ thá»ƒ cÆ°á»¡ng bá»©c kill terminal trÆ°á»›c start Ä‘á»ƒ trÃ¡nh tráº¡ng thÃ¡i báº©n.
 - Interactive handoff:
-  - bảo đảm process MT5 khớp session policy (đặc biệt với môi trường interactive).
+  - báº£o Ä‘áº£m process MT5 khá»›p session policy (Ä‘áº·c biá»‡t vá»›i mÃ´i trÆ°á»ng interactive).
 
-## 6) Checklist train nhân viên mới
-1. Hiểu 3 kiểu start:
+## 6) Checklist train nhÃ¢n viÃªn má»›i
+1. Hiá»ƒu 3 kiá»ƒu start:
    - prepared attach
    - interactive handoff
-   - spawn trực tiếp
-2. Biết `active_jobs` là nguồn sự thật runtime hiện tại.
-3. Khi start fail, kiểm tra theo thứ tự:
+   - spawn trá»±c tiáº¿p
+2. Biáº¿t `active_jobs` lÃ  nguá»“n sá»± tháº­t runtime hiá»‡n táº¡i.
+3. Khi start fail, kiá»ƒm tra theo thá»© tá»±:
    - IPC/resident worker condition
    - broker/server mismatch
    - spawn pending/fatal runtime_state
-4. Khi stop không sạch, kiểm tra:
-   - detach ack có về không
-   - policy hard kill có bật không
-   - terminal còn PID nào không
-5. Nắm snapshot store để phân tích restore candidate và mismatch.
+4. Khi stop khÃ´ng sáº¡ch, kiá»ƒm tra:
+   - detach ack cÃ³ vá» khÃ´ng
+   - policy hard kill cÃ³ báº­t khÃ´ng
+   - terminal cÃ²n PID nÃ o khÃ´ng
+5. Náº¯m snapshot store Ä‘á»ƒ phÃ¢n tÃ­ch restore candidate vÃ  mismatch.
 
-## 7) Tóm tắt 1 câu để onboarding
-`runner/runtime_launcher` là lớp điều khiển khởi chạy/dừng runtime bot theo slot với cơ chế ownership, handoff và cleanup an toàn để giảm lỗi vòng đời process.
+## 7) TÃ³m táº¯t 1 cÃ¢u Ä‘á»ƒ onboarding
+`runner/runtime_launcher` lÃ  lá»›p Ä‘iá»u khiá»ƒn khá»Ÿi cháº¡y/dá»«ng runtime bot theo slot vá»›i cÆ¡ cháº¿ ownership, handoff vÃ  cleanup an toÃ n Ä‘á»ƒ giáº£m lá»—i vÃ²ng Ä‘á»i process.

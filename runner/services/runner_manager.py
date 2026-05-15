@@ -4,6 +4,7 @@ import logging
 import os
 import queue
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,12 +12,13 @@ from runner.app.orchestrator.process_manager import ProcessManager
 from runner.app.shared.config import RunnerEnv, load_env, ensure_required_env
 from runner.app.shared.logger import close_logger_handlers, setup_isolated_logger
 from runner.command_channel.local_queue import AccountCommandQueue
+from runner.control_plane.client import LinuxBackendClient
 from runner.control_plane.bot_catalog import discover_bot_catalog
 from runner.event_publisher.publisher import RedisEventPublisher
 from runner.monitoring.heartbeat import HeartbeatAgent
 from runner.mt5_adapter.worker_managed import WorkerManagedMT5Adapter
 from runner.runtime_launcher.launcher import RuntimeLauncher
-from runner.schemas.commands import CommandType, RunnerCommand, is_backend_webhook_signal_bot, is_mt5_executor_only_bot
+from runner.schemas.commands import AccountCredentials, CommandType, RunnerCommand, is_backend_webhook_signal_bot, is_mt5_executor_only_bot
 from runner.schemas.events import EventType, RunnerEvent
 from runner.slot_manager.manager import SlotCommandResult, SlotManager
 from runner.slot_manager.state_store import SlotStateStore
@@ -91,6 +93,7 @@ class RunnerManager:
             component="runner_manager",
         )
         self.publisher = publisher or RedisEventPublisher(self.env)
+        self.backend_client = LinuxBackendClient(self.env)
         self.process_manager = process_manager or ProcessManager(self.env, self.log)
         self.execution_adapter = execution_adapter or WorkerManagedMT5Adapter(self.env)
         self.runtime_launcher = runtime_launcher or RuntimeLauncher(
@@ -194,9 +197,6 @@ class RunnerManager:
 
     def start(self) -> None:
         self.state_sync.start()
-        resumed = self.slot_manager.resume_active_state_sync()
-        if resumed:
-            self.log.warning("[RUNNER_MANAGER] resumed_active_state_sync_slots=%s", [record.slot_id for record in resumed])
         self.heartbeat_agent.start()
         self._threads = [
             threading.Thread(
@@ -206,6 +206,11 @@ class RunnerManager:
             )
             for idx in range(1, self.command_worker_count + 1)
         ] + [
+            threading.Thread(
+                target=self._resume_active_state_sync_loop,
+                daemon=True,
+                name="runner_resume_active_state_sync",
+            ),
             threading.Thread(target=self._reconcile_loop, daemon=True, name="runner_reconcile_loop"),
         ]
         for thread in self._threads:
@@ -219,10 +224,63 @@ class RunnerManager:
             thread.join(timeout=5)
         close_logger_handlers(self.log)
 
+    def _resume_active_state_sync_loop(self) -> None:
+        try:
+            resumed = self.slot_manager.resume_active_state_sync()
+            if resumed:
+                self.log.warning("[RUNNER_MANAGER] resumed_active_state_sync_slots=%s", [record.slot_id for record in resumed])
+        except Exception:
+            self.log.exception("[RUNNER_MANAGER] resume_active_state_sync failed")
+
     def _publish_reject(self, command: RunnerCommand, reason: str, error: str = "") -> None:
         publish = getattr(self.publisher, "publish_async", None)
         if not callable(publish):
             publish = self.publisher.publish
+        if command.command_type == CommandType.RESERVE_OR_LOGIN_SLOT:
+            payload = dict(command.payload or {})
+            reservation_id = str(
+                payload.get("login_reservation_id")
+                or payload.get("reservation_id")
+                or payload.get("binding_id")
+                or ""
+            ).strip()
+            try:
+                elapsed_ms = int(max(0.0, time.time() - float(command.requested_at or 0.0)) * 1000)
+            except Exception:
+                elapsed_ms = 0
+            publish(
+                RunnerEvent(
+                    event_type=EventType.LOGIN_SLOT_FAILED,
+                    event_id=f"login-slot:{reservation_id or command.command_id}:failed",
+                    trace_id=command.trace_id,
+                    command_id=command.command_id,
+                    account_id=command.account_id,
+                    deployment_id=command.deployment_id,
+                    runner_id=self.env.node_id,
+                    slot_id=slot_contract_id(command.slot_id),
+                    command_type=command.command_type.value,
+                    reason=reason,
+                    error=error or reason,
+                    payload={
+                        "login_reservation_id": reservation_id,
+                        "reservation_id": reservation_id,
+                        "command_type": command.command_type.value,
+                        "status": "failed",
+                        "reason": reason,
+                        "error": error or reason,
+                        "error_code": reason,
+                        "retryable": reason not in {"mt5_auth_failed", "invalid_password", "invalid_server"},
+                        "user_message": "Không xác minh được tài khoản MT5, vui lòng kiểm tra lại thông tin.",
+                        "mt5_login": command.login,
+                        "mt5_server": command.server,
+                        "account_login": command.login,
+                        "account_server": command.server,
+                        "elapsed_ms": elapsed_ms,
+                        "cleanup_done": True,
+                    },
+                )
+            )
+            return
         publish(
             RunnerEvent(
                 event_type=EventType.COMMAND_REJECTED,
@@ -237,6 +295,30 @@ class RunnerManager:
                 error=error,
             )
         )
+
+    def _hydrate_account_credentials(self, command: RunnerCommand) -> RunnerCommand:
+        if command.login and command.server and command.account.password:
+            return command
+        if not self.backend_client.enabled or not command.account_id:
+            return command
+        bundle = self.backend_client.fetch_account_bundle(command.account_id, timeout_sec=5.0)
+        data = bundle.get("data") if isinstance(bundle.get("data"), dict) else bundle
+        account = dict(data.get("account") or {}) if isinstance(data, dict) else {}
+        login = str(account.get("login") or data.get("login") or command.login or "").strip()
+        password = str(account.get("password") or data.get("password") or command.account.password or "").strip()
+        server = str(account.get("server") or data.get("server") or command.server or "").strip()
+        broker = str(account.get("broker") or data.get("broker") or command.account.broker or "").strip()
+        if not (login or password or server or broker):
+            return command
+        return command.model_copy(update={
+            "account": AccountCredentials(
+                account_id=command.account_id,
+                login=login,
+                password=password,
+                server=server,
+                broker=broker,
+            )
+        })
 
     def _command_loop(self) -> None:
         while not self._stop.is_set():
@@ -261,6 +343,9 @@ class RunnerManager:
             if is_backend_webhook_signal_bot(command) and not is_mt5_executor_only_bot(command):
                 return self.slot_manager.start_signal_executor(command)
             return self.slot_manager.start_bot(command)
+        if command.command_type == CommandType.RESERVE_OR_LOGIN_SLOT:
+            command = self._hydrate_account_credentials(command)
+            return self.slot_manager.reserve_or_login_slot(command)
         if command.command_type == CommandType.STOP_BOT:
             if self.slot_manager.has_signal_executor_binding(command):
                 return self.slot_manager.stop_signal_executor(command)

@@ -56,7 +56,7 @@ py -3.12 -m venv .venv
 | `BACKEND_URL` / `RUNNER_CONTROL_PLANE_URL` | Base URL control plane. |
 | `BACKEND_API_KEY` | Từ kênh bảo mật. |
 | `REDIS_URL` / `BOT_COMMAND_QUEUE_REDIS_URL` | Writer endpoint — **bắt buộc**; runner chỉ nhận command qua Redis. |
-| `MT5_RUNNER_COMMAND_QUEUE` / `MT5_RUNNER_VERIFICATION_QUEUE` | Khớp `NODE_ID`. |
+| `MT5_RUNNER_COMMAND_QUEUE` | Khớp `NODE_ID`. |
 | `RUNNER_TEMPLATES_ROOT`, `RUNNER_SLOTS_ROOT` | Path thật trên ổ mới nếu khác default. |
 
 ---
@@ -100,8 +100,8 @@ So khớp output với manifest (runner id, Redis, backend).
 ## 7) Test một account nhỏ trước production traffic
 
 1. Chọn **một** account internal / staging.  
-2. `VERIFY` / `START_BOT` / `STOP_BOT` theo quy trình backend — quan sát log slot (`logs\`, `log_query`).  
-3. Chỉ khi không có FAIL và không có lỗi lặp (IPC, Redis, verification timeout): mở cho user thật theo kế hoạch capacity.
+2. `START_BOT` / `STOP_BOT` theo quy trình backend — quan sát log slot (`logs\`, `log_query`).  
+3. Chỉ khi không có FAIL và không có lỗi lặp (IPC, Redis, login timeout): mở cho user thật theo kế hoạch capacity.
 
 ---
 

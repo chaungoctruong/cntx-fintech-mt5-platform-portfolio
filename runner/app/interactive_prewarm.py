@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import ctypes
@@ -188,7 +188,7 @@ def _template_server_hint(templates_root: Path | None) -> str:
 
 # LOGIN OWNERSHIP NOTE:
 # Duplicate MT5 account blocking belongs to the Linux control-plane account registry.
-# Do not add or change that product login/verification policy in this prewarm helper unless explicitly approved.
+# Do not add or change that product login policy in this prewarm helper unless explicitly approved.
 # This function only resolves warm seed/demo credentials so idle MT5 slots do not open broker onboarding dialogs.
 def _template_demo_login_profile(templates_root: Path | None) -> dict[str, str]:
     if not _env_flag("MT5_WARM_SEED_ACCOUNT_ENABLED", True):
@@ -481,7 +481,7 @@ def _prepare_and_launch_slot(
     result = SlotLaunchResult(slot_id=slot_id, terminal_path=str(terminal))
     force_template_sync = False
 
-    if not terminal.is_file():
+    if not terminal.is_file() and not templates_root:
         result.error = "missing_terminal"
         return result
 
@@ -500,7 +500,7 @@ def _prepare_and_launch_slot(
         # Product warm slots are manually bootstrapped idle terminals. Recovery
         # must not inject parking credentials or rewrite account state; START_BOT
         # will later log in with backend-hydrated runtime credentials.
-        if not _slot_has_core_runtime(slot_dir, None):
+        if not templates_root and not _slot_has_core_runtime(slot_dir, None):
             result.error = "idle_warm_core_runtime_missing"
             result.parking_state = "blocked_missing_core_runtime"
             return result
@@ -701,7 +701,7 @@ def main() -> int:
     results: list[SlotLaunchResult] = []
     for slot_name in selected_slots:
         slot_dir = slots_root / slot_name
-        if not slot_dir.is_dir():
+        if not slot_dir.is_dir() and not templates_root:
             result = SlotLaunchResult(
                 slot_id=slot_name,
                 terminal_path=str(slot_dir / "terminal64.exe"),

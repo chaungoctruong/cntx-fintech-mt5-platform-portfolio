@@ -29,6 +29,7 @@ class RuntimeLanguage(StrEnum):
 
 class CommandType(StrEnum):
     START_BOT = "START_BOT"
+    RESERVE_OR_LOGIN_SLOT = "RESERVE_OR_LOGIN_SLOT"
     STOP_BOT = "STOP_BOT"
     UPDATE_BOT_CONFIG = "UPDATE_BOT_CONFIG"
     PLACE_ORDER = "PLACE_ORDER"
@@ -69,6 +70,7 @@ _RISK_POLICY_DEFAULTS: dict[str, Any] = {
 
 
 class RiskPolicy(BaseModel):
+    configured: bool = True
     max_orders: int = _RISK_POLICY_DEFAULTS["max_orders"]
     max_basket: int = _RISK_POLICY_DEFAULTS["max_basket"]
     max_order_per_minute: int = _RISK_POLICY_DEFAULTS["max_order_per_minute"]
@@ -81,12 +83,18 @@ class RiskPolicy(BaseModel):
         # multi-tenant isolation: every account ends up with the same caps.
         # Emit a single WARNING per command so we can grep audit log later.
         if (
-            self.max_orders == _RISK_POLICY_DEFAULTS["max_orders"]
+            self.configured
+            and self.max_orders == _RISK_POLICY_DEFAULTS["max_orders"]
             and self.max_basket == _RISK_POLICY_DEFAULTS["max_basket"]
             and self.max_order_per_minute == _RISK_POLICY_DEFAULTS["max_order_per_minute"]
             and self.reject_on_violation == _RISK_POLICY_DEFAULTS["reject_on_violation"]
         ):
-            _risk_policy_log.warning(
+            log_default_policy = (
+                _risk_policy_log.warning
+                if "configured" in self.model_fields_set and self.configured
+                else _risk_policy_log.info
+            )
+            log_default_policy(
                 "RiskPolicy is the system default — backend may have forgotten to attach a tenant policy",
                 extra={
                     "phase": "risk_policy_default_used",

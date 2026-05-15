@@ -47,7 +47,8 @@ def _truthy(name: str, default: bool = False) -> bool:
 
 
 def ea_bridge_enabled(cmd_type: str) -> bool:
-    return str(cmd_type or "").strip().lower() == "start_bot" and _truthy("RUNNER_EA_BRIDGE_ENABLED", False)
+    normalized = str(cmd_type or "").strip().lower()
+    return normalized in {"prepare_account", "start_bot"} and _truthy("RUNNER_EA_BRIDGE_ENABLED", False)
 
 
 def bridge_id_for_slot(slot_id: str) -> str:
@@ -66,18 +67,20 @@ def _source_mq5() -> Path:
     return (_repo_root() / "labs" / "ea_bridge_minimal" / "mql5" / "Experts" / "CNTX" / f"{EA_NAME}.mq5").resolve()
 
 
-def _copy_prebuilt_ex5_if_fresh(source_mq5: Path, target_ex5: Path, log) -> None:
+def _copy_prebuilt_ex5_if_fresh(source_mq5: Path, target_ex5: Path, log) -> bool:
     source_ex5 = source_mq5.with_suffix(".ex5")
     if not source_ex5.is_file():
-        return
+        return False
     try:
         if source_ex5.stat().st_mtime < source_mq5.stat().st_mtime:
-            return
+            return False
         target_ex5.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source_ex5, target_ex5)
         log.info("[EA_BRIDGE] copied prebuilt bridge ex5 source=%s target=%s", source_ex5, target_ex5)
+        return True
     except Exception as exc:
         log.warning("[EA_BRIDGE] prebuilt bridge ex5 copy skipped source=%s target=%s err=%s", source_ex5, target_ex5, exc)
+        return False
 
 
 def _read_text_auto(path: Path) -> str:
@@ -92,10 +95,32 @@ def _read_text_auto(path: Path) -> str:
 
 def _write_utf16(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp")
     with open(tmp, "w", encoding="utf-16le", newline="") as fp:
         fp.write(text)
-    os.replace(str(tmp), str(path))
+    delays = (0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0)
+    last_exc: OSError | None = None
+    try:
+        for attempt in range(len(delays) + 1):
+            try:
+                if path.exists():
+                    try:
+                        path.chmod(0o666)
+                    except OSError:
+                        pass
+                os.replace(str(tmp), str(path))
+                return
+            except OSError as exc:
+                last_exc = exc
+                if attempt >= len(delays):
+                    raise
+                time.sleep(delays[attempt])
+    finally:
+        if tmp.exists() and last_exc is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _upsert_startup_config(config_path: Path, *, bridge_id: str, symbol: str, period: str) -> None:
@@ -263,10 +288,14 @@ def prepare_ea_bridge_slot(
         raise FileNotFoundError(f"EA bridge source missing: {source}")
     target = slot / EA_RELATIVE
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
     target_ex5 = slot / EA_EX5_RELATIVE
-    _copy_prebuilt_ex5_if_fresh(source, target_ex5, log)
-    _compile_mql_if_needed(slot, target, target_ex5, log)
+    if _copy_prebuilt_ex5_if_fresh(source, target_ex5, log):
+        if target.exists():
+            target.unlink()
+            log.info("[EA_BRIDGE] removed runtime bridge mq5 source target=%s", target)
+    else:
+        shutil.copy2(source, target)
+        _compile_mql_if_needed(slot, target, target_ex5, log)
     preset = _write_preset(slot, bridge_id)
     load_env(override=True)
     symbol = str(
@@ -462,6 +491,32 @@ class EAFileExecutionBridge:
         self.response_dir = self.env.execution_responses_dir(self.slot_id)
         self.snapshot_path = self.env.execution_snapshots_dir() / f"{self.slot_id}.json"
 
+    def _owns_active_job(self) -> bool:
+        path = self.env.active_jobs_dir().resolve() / f"{self.account_id}.json"
+        if not path.exists():
+            return False
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            self.log.debug("[EA_BRIDGE] active_job owner check skipped slot_id=%s err=%s", self.slot_id, exc)
+            return True
+        if normalize_slot_id(str(data.get("slot_id") or "")) != self.slot_id:
+            return False
+        if str(data.get("account_id") or "").strip() != self.account_id:
+            return False
+        recorded_token = str(data.get("runtime_owner_token") or "").strip()
+        if recorded_token and self.runtime_owner_token and recorded_token != self.runtime_owner_token:
+            return False
+        recorded_generation = str(data.get("runtime_generation") or "").strip()
+        my_generation = str(self.runtime_generation or "").strip()
+        if recorded_generation and my_generation and recorded_generation != my_generation:
+            return False
+        try:
+            recorded_pid = int(data.get("pid") or data.get("worker_pid") or 0)
+        except Exception:
+            recorded_pid = 0
+        return recorded_pid <= 0 or recorded_pid == os.getpid()
+
     def _select_bridge_root(self) -> Path:
         for root in self.bridge_roots:
             if (root / "heartbeat.json").is_file():
@@ -560,6 +615,15 @@ class EAFileExecutionBridge:
         last_snapshot_at = 0.0
         snapshot_interval = max(2.0, float(os.getenv("RUNNER_EA_BRIDGE_SNAPSHOT_SEC", "5") or 5))
         while not stop_event.is_set():
+            if not self._owns_active_job():
+                self.log.warning(
+                    "[EA_BRIDGE] owner_lost stopping bridge slot_id=%s account_id=%s pid=%s",
+                    self.slot_id,
+                    self.account_id,
+                    os.getpid(),
+                )
+                stop_event.set()
+                break
             processed = self.process_once()
             now = time.time()
             if processed > 0 or now - last_snapshot_at >= snapshot_interval:

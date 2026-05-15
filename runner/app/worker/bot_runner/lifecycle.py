@@ -40,21 +40,52 @@ def _emit_ready_or_prepared(
             slot_id,
             os.getpid(),
         )
+    command_payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    login_reservation_id = (
+        job.get("login_reservation_id")
+        or job.get("reservation_id")
+        or command_payload.get("login_reservation_id")
+        or command_payload.get("reservation_id")
+        or command_payload.get("binding_id")
+        or ""
+    )
+    try:
+        from shared.terminal_process import terminal_pids_for_path
+    except Exception:
+        try:
+            from runner.app.shared.terminal_process import terminal_pids_for_path
+        except Exception:
+            terminal_pids_for_path = None
+    terminal_pid = 0
+    if terminal_pids_for_path is not None and terminal_path:
+        try:
+            pids = terminal_pids_for_path(terminal_path)
+            terminal_pid = int(pids[0]) if pids else 0
+        except Exception:
+            terminal_pid = 0
     payload = {
         "event": event_name,
         "event_type": event_name,
         "cmd_id": job.get("cmd_id"),
+        "command_id": job.get("cmd_id"),
         "cmd_type": "prepare_account" if prepare_only else str(job.get("cmd_type") or "start_bot"),
         "requested_cmd_type": job.get("requested_cmd_type") or job.get("_incoming_cmd_type") or job.get("cmd_type"),
         "created_at": job.get("created_at"),
         "profile_id": profile_id,
+        "account_id": job.get("account_id") or profile_id,
         "deployment_id": job.get("deployment_id"),
-        "node_id": os.getenv("NODE_ID", ""),
+        "node_id": job.get("node_id") or os.getenv("NODE_ID", ""),
+        "runner_id": job.get("runner_id") or job.get("node_id") or os.getenv("NODE_ID", ""),
         "telegram_id": job.get("telegram_id"),
         "slot_id": slot_id,
         "terminal_path": terminal_path,
+        "terminal_pid": terminal_pid,
         "account_login": job.get("account_login") or job.get("login"),
         "account_server": job.get("account_server") or job.get("server"),
+        "login_reservation_id": login_reservation_id,
+        "reservation_id": login_reservation_id,
+        "binding_id": job.get("binding_id") or command_payload.get("binding_id") or "",
+        "login_slot_ttl_sec": job.get("login_slot_ttl_sec") or command_payload.get("login_slot_ttl_sec") or "",
         "status": "prepared" if prepare_only else "ready",
     }
     try:
@@ -474,6 +505,7 @@ def _hold_prepared_session(
 
     try:
         deadline = time.monotonic() + ttl_sec
+        terminal_path = str(job.get("terminal_path") or "").strip()
         while time.monotonic() < deadline:
             if detach_requested is not None and detach_requested.is_set():
                 log.info("[PREPARED] interrupted by detach cmd_id=%s profile_id=%s", job.get("cmd_id"), profile_id)
@@ -482,6 +514,19 @@ def _hold_prepared_session(
                 start_job = start_loader()
                 if isinstance(start_job, dict) and start_job:
                     return start_job
+            if terminal_path:
+                try:
+                    try:
+                        from shared.terminal_process import terminal_pids_for_path
+                    except Exception:
+                        from runner.app.shared.terminal_process import terminal_pids_for_path
+                    if not terminal_pids_for_path(terminal_path):
+                        log.warning("[PREPARED] terminal process lost profile_id=%s slot_id=%s", profile_id, slot_id)
+                        break
+                    time.sleep(0.5)
+                    continue
+                except Exception:
+                    pass
             try:
                 info = mt5.terminal_info() if mt5 else None
                 if not info or not getattr(info, "connected", False):

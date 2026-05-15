@@ -21,7 +21,6 @@ from runner.app.shared.mt5_credential_state import (
     MT5_CREDENTIAL_NEEDS_REVIEW,
     detect_dirty_mt5_credential_state,
 )
-
 from ._deps import mt5
 from .slot_health import _mark_slot_unhealthy
 
@@ -1474,6 +1473,17 @@ def _terminal_log_ready_flags(
     }
 
 
+def _terminal_log_early_exit_reason(text: str, flags: dict[str, bool]) -> str:
+    if bool(flags.get("ready_ok")) or bool(flags.get("authorized_seen")):
+        return ""
+    lower = str(text or "").lower()
+    if "stopped with 10053" in lower or "shutdown with 10053" in lower:
+        return "terminal_stopped_10053_before_auth"
+    if "exit with code" in lower and "authorized on" not in lower:
+        return "terminal_exited_before_auth"
+    return ""
+
+
 def _wait_for_terminal_log_ready(
     slot_dir: str,
     log,
@@ -1568,6 +1578,18 @@ def _wait_for_terminal_log_ready(
         if tail and tail != last_tail:
             log.info("[MT5_INIT] terminal_log_ready_tail lines=%s", tail)
             last_tail = tail
+        early_exit_reason = ""
+        if int(snapshot.get("new_bytes_read") or 0) > 0:
+            early_exit_reason = _terminal_log_early_exit_reason(chunk, flags)
+        if early_exit_reason:
+            log.error(
+                "[MT5_INIT] terminal_log_early_exit login=%s server=%s reason=%s tail=%s",
+                login_log,
+                server_text,
+                early_exit_reason,
+                tail,
+            )
+            return False
         if flags["trading_disabled_seen"]:
             log.error(
                 "[MT5_INIT] terminal_log_trade_disabled login=%s server=%s reason=trading_disabled_on_server tail=%s",
@@ -1978,14 +2000,12 @@ def _spawn_mt5_for_ea_bridge_and_wait(
 
     EA Bridge mode deliberately avoids MetaTrader5.initialize(), because the MT5
     Python IPC pipe is the failing component on this Windows node. This helper
-    keeps runner-owned Popen but lets MT5 consume credentials from the prepared
-    portable config/common.ini by default. Passing /login during EA startup can
-    make MT5 load the expert and then disable its runtime on the account switch,
-    leaving no heartbeat even though native login/sync succeeds.
+    keeps runner-owned Popen and launches directly into the prepared EA Bridge
+    startup config so the user sees the final chart/runtime only.
     """
     def _wait_log_ready(cursor):
-        previous_timeout = os.environ.get("MT5_TERMINAL_LOG_READY_TIMEOUT_SEC")
-        os.environ["MT5_TERMINAL_LOG_READY_TIMEOUT_SEC"] = str(max(3.0, float(timeout_sec)))
+        previous_timeout = os.environ.get("MT5_LOG_READY_TIMEOUT_SEC")
+        os.environ["MT5_LOG_READY_TIMEOUT_SEC"] = str(max(3.0, float(timeout_sec)))
         try:
             log.info(
                 "[EA_BRIDGE] terminal_log_ready_wait_requested login=%s server=%s",
@@ -2001,62 +2021,9 @@ def _spawn_mt5_for_ea_bridge_and_wait(
             )
         finally:
             if previous_timeout is None:
-                os.environ.pop("MT5_TERMINAL_LOG_READY_TIMEOUT_SEC", None)
+                os.environ.pop("MT5_LOG_READY_TIMEOUT_SEC", None)
             else:
-                os.environ["MT5_TERMINAL_LOG_READY_TIMEOUT_SEC"] = previous_timeout
-
-    two_phase_attach = os.getenv("RUNNER_EA_BRIDGE_TWO_PHASE_ATTACH", "1").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-    if two_phase_attach and login is not None and str(password or "").strip() and str(server or "").strip():
-        login_config = _write_transient_credential_config(
-            slot_dir=slot_dir,
-            login=login,
-            password=password,
-            server=server,
-        )
-        try:
-            log.info("[EA_BRIDGE] phase=login_only_boot_start config=%s", login_config)
-            login_cursor = _latest_terminal_log_cursor(slot_dir)
-            if not _spawn_mt5_subprocess(
-                terminal_path,
-                slot_dir,
-                str(login_config),
-                log,
-                enable_experts=False,
-                allow_runtime_credential_config=True,
-            ):
-                return False
-            if log_ready_login and log_ready_server and not _wait_log_ready(login_cursor):
-                return False
-            log.info("[EA_BRIDGE] phase=login_only_boot_ready login=%s server=%s", _mask_login_for_log(log_ready_login or login), str(log_ready_server or server or ""))
-            try:
-                from runner.app.shared.terminal_process import assert_no_terminal_for_path, kill_exact_terminal_path
-            except Exception:
-                from shared.terminal_process import assert_no_terminal_for_path, kill_exact_terminal_path
-            killed_pids = kill_exact_terminal_path(terminal_path, timeout_sec=5.0)
-            terminal_gone = assert_no_terminal_for_path(terminal_path)
-            log.info("[EA_BRIDGE] phase=login_only_terminal_closed terminal=%s killed_pids=%s terminal_gone=%s", terminal_path, killed_pids, terminal_gone)
-            if not terminal_gone:
-                return False
-        finally:
-            _cleanup_transient_credential_config(login_config, log)
-        log_cursor = _latest_terminal_log_cursor(slot_dir)
-        log.info("[EA_BRIDGE] phase=ea_attach_config_written config=%s", config_path)
-        log.info("[EA_BRIDGE] phase=ea_attach_boot_start config=%s", config_path)
-        if not _spawn_mt5_subprocess(
-            terminal_path,
-            slot_dir,
-            config_path,
-            log,
-            enable_experts=True,
-            allow_dirty_runtime_autologin_config=True,
-        ):
-            return False
-        return True if not (log_ready_login and log_ready_server) else _wait_log_ready(log_cursor)
+                os.environ["MT5_LOG_READY_TIMEOUT_SEC"] = previous_timeout
 
     log_cursor = _latest_terminal_log_cursor(slot_dir)
     use_cli_credentials = os.getenv("RUNNER_EA_BRIDGE_CLI_CREDENTIALS", "0").strip().lower() in (

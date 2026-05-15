@@ -137,15 +137,10 @@ function Write-ProductLogAudit {
     Add-AuditFile $audit "System watchdog" (Join-Path $RepoRoot "logs\system_watchdog.log") $true "Top-level Windows service watchdog decisions."
     Add-AuditFile $audit "Node control detached stdout" (Join-Path $RepoRoot "logs\node_control.detached.out.log") $true "Runner manager detached process stdout."
     Add-AuditFile $audit "Node control detached stderr" (Join-Path $RepoRoot "logs\node_control.detached.err.log") $true "Runner manager detached process stderr."
-    Add-AuditFile $audit "Interactive verification guard stdout" (Join-Path $RepoRoot "logs\interactive_verification_guard.out.log") $false "Only active when the interactive template guard writes stdout."
-    Add-AuditFile $audit "Interactive verification guard stderr" (Join-Path $RepoRoot "logs\interactive_verification_guard.err.log") $false "Only active when the interactive template guard writes stderr."
-
     Add-AuditFile $audit "Runner manager" (Join-Path $RepoRoot "runner\logs\runner_manager.log") $true "Redis command path, slot selection, worker spawn, runner lifecycle."
     Add-AuditFile $audit "Central errors" (Join-Path $RepoRoot "runner\logs\errors\central_errors.log") $true "Cross-component ERROR log for fast production triage."
     Add-AuditFile $audit "Gateway" (Join-Path $RepoRoot "runner\logs\gateway.log") $false "Redis gateway mode only."
     Add-AuditFile $audit "Orchestrator" (Join-Path $RepoRoot "runner\logs\orchestrator.log") $false "Legacy/local job watcher mode; optional for current service path."
-    Add-AuditFile $audit "Template verification worker" (Join-Path $RepoRoot "runner\logs\template_verification_worker.log") $false "Created when template verification worker runs."
-    Add-AuditFile $audit "Interactive verification worker" (Join-Path $RepoRoot "runner\logs\interactive_verification_worker.log") $false "Created when interactive verification handoff runs."
     Add-AuditFile $audit "Interactive start worker" (Join-Path $RepoRoot "runner\logs\interactive_start_worker.log") $false "Created when interactive start handoff runs."
     Add-AuditFile $audit "Runner metrics" (Join-Path $RepoRoot "runner\logs\runner_metrics.json") $false "Optional metrics snapshot if LogMetricsCollector is enabled."
 
@@ -234,7 +229,7 @@ $readmePath = Join-Path $OutputRoot "_README.txt"
     "  <group>__<original-relative-path-with-safe-separators>",
     "",
     "Important groups:",
-    "  service          = NSSM/system_watchdog/node_control/interactive guard logs",
+    "  service          = NSSM/system_watchdog/node_control logs",
     "  runner           = runner_manager, slot logs, account logs, central_errors",
     "  mt5_slots        = native MT5 logs under engineer\slots",
     "  mt5_template     = native MT5 template logs",

@@ -1,153 +1,130 @@
-# runner/control_plane - Cầu nối runner <-> Linux backend
+﻿# runner/control_plane - Cáº§u ná»‘i runner <-> Linux backend
 
-**Cập nhật vận hành:** bộ xử lý hàng đợi lệnh và xác minh chạy trong tiến trình node (`runner.services.node_control`), đọc **Redis** (`runner_command_queue_key`, `runner_verification_queue_key` trong `RunnerEnv`). HTTP (`LinuxBackendClient`) dùng cho bundle, đăng sự kiện, gọi lại giao lệnh, đăng ký node — **không** thay cho hàng đợi Redis. Xem thêm [`../../AGENTS.md`](../../AGENTS.md).
 
-## 1) Nhiệm vụ chính
-`runner/control_plane` là lớp tích hợp giữa Windows runner và backend Linux.
+## 1) Nhiá»‡m vá»¥ chÃ­nh
+`runner/control_plane` lÃ  lá»›p tÃ­ch há»£p giá»¯a Windows runner vÃ  backend Linux.
 
-Module này chịu trách nhiệm:
-- Nhận command/verification job từ hàng đợi backend (Redis list/stream).
-- Chuẩn hóa dữ liệu backend thành `RunnerCommand` nội bộ.
-- Gửi trạng thái giao lệnh (`dispatched`, `acknowledged`, `failed`) về backend.
-- Gửi event runtime về backend, có idempotency + retry khi lỗi mạng.
-- Điều phối luồng verification account MT5 và callback kết quả.
-- Đăng ký metadata node/slot định kỳ để backend scheduler biết năng lực runner.
+Module nÃ y chá»‹u trÃ¡ch nhiá»‡m:
+- Chuáº©n hÃ³a dá»¯ liá»‡u backend thÃ nh `RunnerCommand` ná»™i bá»™.
+- Gá»­i tráº¡ng thÃ¡i giao lá»‡nh (`dispatched`, `acknowledged`, `failed`) vá» backend.
+- Gá»­i event runtime vá» backend, cÃ³ idempotency + retry khi lá»—i máº¡ng.
+- ÄÄƒng kÃ½ metadata node/slot Ä‘á»‹nh ká»³ Ä‘á»ƒ backend scheduler biáº¿t nÄƒng lá»±c runner.
 
-Nói ngắn gọn: đây là “cổng điều phối control-plane” của runner.
+NÃ³i ngáº¯n gá»n: Ä‘Ã¢y lÃ  â€œcá»•ng Ä‘iá»u phá»‘i control-planeâ€ cá»§a runner.
 
-## 2) Vai trò từng file
+## 2) Vai trÃ² tá»«ng file
 
 ### `service.py`
-Chứa 2 khối quan trọng:
+Chá»©a 2 khá»‘i quan trá»ng:
 - `BackendIntegratedEventPublisher`
-  - Đăng sự kiện lên backend (và tùy chọn phản chiếu sang luồng Redis).
-  - Lưu event vào store để retry không mất dữ liệu khi backend tạm lỗi.
-  - Gửi cảnh báo Telegram khi giao event backend thất bại.
+  - ÄÄƒng sá»± kiá»‡n lÃªn backend (vÃ  tÃ¹y chá»n pháº£n chiáº¿u sang luá»“ng Redis).
+  - LÆ°u event vÃ o store Ä‘á»ƒ retry khÃ´ng máº¥t dá»¯ liá»‡u khi backend táº¡m lá»—i.
+  - Gá»­i cáº£nh bÃ¡o Telegram khi giao event backend tháº¥t báº¡i.
 - `RunnerControlPlaneService`
-  - Chạy luồng xử lý cho hàng đợi lệnh và hàng đợi xác minh.
-  - Phân tích tin nhắn, xử lý trạng thái giao lệnh idempotent.
-  - Hydrate `START_BOT` bằng package từ backend trước khi submit vào manager.
-  - Điều phối verification queue theo slot, retry callback, recover verification orphan.
+  - Cháº¡y luá»“ng xá»­ lÃ½ cho hÃ ng Ä‘á»£i lá»‡nh vÃ  hÃ ng Ä‘á»£i xÃ¡c minh.
+  - PhÃ¢n tÃ­ch tin nháº¯n, xá»­ lÃ½ tráº¡ng thÃ¡i giao lá»‡nh idempotent.
+  - Hydrate `START_BOT` báº±ng package tá»« backend trÆ°á»›c khi submit vÃ o manager.
 
 ---
 
 ### `client.py`
-`LinuxBackendClient` và helper chuẩn hóa payload:
+`LinuxBackendClient` vÃ  helper chuáº©n hÃ³a payload:
 - HTTP client: `fetch_bundle`, `fetch_deployment_package`, `post_event`, `post_registration`, `post_command_delivery`, bootstrap/readiness **GET** (probe read-only), v.v.
-- Chuẩn hóa headers/auth/API key.
-- `fetch_command(command_id)`: đọc command theo id (hỗ trợ tích hợp/kiểm tra) — **không** phải vòng lấy lệnh chính; lệnh chính đến qua **Redis** ở `RunnerControlPlaneService`.
-- `resolve_runner_command(...)`: cố parse schema chuẩn, fallback từ Linux row cũ.
-- `hydrate_start_command(...)`: hợp nhất command với deployment/account package từ backend.
+- Chuáº©n hÃ³a headers/auth/API key.
+- `fetch_command(command_id)`: Ä‘á»c command theo id (há»— trá»£ tÃ­ch há»£p/kiá»ƒm tra) â€” **khÃ´ng** pháº£i vÃ²ng láº¥y lá»‡nh chÃ­nh; lá»‡nh chÃ­nh Ä‘áº¿n qua **Redis** á»Ÿ `RunnerControlPlaneService`.
+- `resolve_runner_command(...)`: cá»‘ parse schema chuáº©n, fallback tá»« Linux row cÅ©.
+- `hydrate_start_command(...)`: há»£p nháº¥t command vá»›i deployment/account package tá»« backend.
 
-File này là điểm then chốt để đảm bảo tương thích contract giữa Windows runner và backend Linux.
+File nÃ y lÃ  Ä‘iá»ƒm then chá»‘t Ä‘á»ƒ Ä‘áº£m báº£o tÆ°Æ¡ng thÃ­ch contract giá»¯a Windows runner vÃ  backend Linux.
 
 ---
 
-### `verification.py`
-`AccountVerifier` cho kiểm tra account MT5:
-- Chọn slot/template slot verification.
-- Chuẩn bị terminal/config, init/login/verify session MT5.
-- Hỗ trợ nhiều mode:
-  - subprocess verification
+`AccountVerifier` cho kiá»ƒm tra account MT5:
+- Chuáº©n bá»‹ terminal/config, init/login/verify session MT5.
+- Há»— trá»£ nhiá»u mode:
   - warm attach
   - template no-kill
   - terminal log fast-path
-- Có lock để tránh đụng nhau khi init MT5.
-- Trả kết quả verification chuẩn hóa để callback backend và cập nhật slot state.
+- CÃ³ lock Ä‘á»ƒ trÃ¡nh Ä‘á»¥ng nhau khi init MT5.
 
 ---
 
 ### `registration.py`
 `RunnerRegistrationAgent`:
-- Xây payload đăng ký runner (version, capability, scale_vps, slot inventory, bot catalog).
-- Sync định kỳ với backend.
-- Có signature để chỉ gửi lại khi trạng thái thực sự thay đổi.
+- XÃ¢y payload Ä‘Äƒng kÃ½ runner (version, capability, scale_vps, slot inventory, bot catalog).
+- Sync Ä‘á»‹nh ká»³ vá»›i backend.
+- CÃ³ signature Ä‘á»ƒ chá»‰ gá»­i láº¡i khi tráº¡ng thÃ¡i thá»±c sá»± thay Ä‘á»•i.
 
-Giúp scheduler backend có cái nhìn đúng về trạng thái và khả năng nhận tải của node.
+GiÃºp scheduler backend cÃ³ cÃ¡i nhÃ¬n Ä‘Ãºng vá» tráº¡ng thÃ¡i vÃ  kháº£ nÄƒng nháº­n táº£i cá»§a node.
 
 ---
 
 ### `idempotency.py`
 `FileBackedIdempotencyStore`:
-- Lưu record idempotency theo key dưới dạng JSON file.
-- Hỗ trợ `get/put/merge/iter`.
-- Ghi file an toàn với temp file + `os.replace` + retry (phù hợp môi trường Windows dễ lock file).
+- LÆ°u record idempotency theo key dÆ°á»›i dáº¡ng JSON file.
+- Há»— trá»£ `get/put/merge/iter`.
+- Ghi file an toÃ n vá»›i temp file + `os.replace` + retry (phÃ¹ há»£p mÃ´i trÆ°á»ng Windows dá»… lock file).
 
-Store này được dùng cho command delivery, verification và event retry state.
 
 ---
 
 ### `bot_catalog.py`
-Quét catalog bot từ thư mục bot-trading:
-- Đọc manifest/bootstrap metadata, sanitize thông tin nhạy cảm.
-- Trả danh sách bot/codes/names cho registration + heartbeat.
-- Hỗ trợ exclude bot theo cấu hình.
+QuÃ©t catalog bot tá»« thÆ° má»¥c bot-trading:
+- Äá»c manifest/bootstrap metadata, sanitize thÃ´ng tin nháº¡y cáº£m.
+- Tráº£ danh sÃ¡ch bot/codes/names cho registration + heartbeat.
+- Há»— trá»£ exclude bot theo cáº¥u hÃ¬nh.
 
 Manifest-only registry note:
-- Khi `BOT_TRADING_ROOT` **trỏ tới** `bot-runner` hoặc thư mục gốc có `_catalog_policy.json`, scanner chạy ở chế độ **manifest-only**: chỉ các thư mục con trực tiếp có `bot_manifest.json` hợp lệ mới được đưa vào catalog báo cáo.
-- Thư mục con có tên bắt đầu bằng `_` hoặc `.` (ví dụ `_templates/`) **không** được quét thành một bot.
+- Khi `BOT_TRADING_ROOT` **trá» tá»›i** `bot-runner` hoáº·c thÆ° má»¥c gá»‘c cÃ³ `_catalog_policy.json`, scanner cháº¡y á»Ÿ cháº¿ Ä‘á»™ **manifest-only**: chá»‰ cÃ¡c thÆ° má»¥c con trá»±c tiáº¿p cÃ³ `bot_manifest.json` há»£p lá»‡ má»›i Ä‘Æ°á»£c Ä‘Æ°a vÃ o catalog bÃ¡o cÃ¡o.
+- ThÆ° má»¥c con cÃ³ tÃªn báº¯t Ä‘áº§u báº±ng `_` hoáº·c `.` (vÃ­ dá»¥ `_templates/`) **khÃ´ng** Ä‘Æ°á»£c quÃ©t thÃ nh má»™t bot.
 
 ---
 
 ### `__init__.py`
-File package marker (không export logic chính).
+File package marker (khÃ´ng export logic chÃ­nh).
 
-## 3) Luồng command control-plane
-1. Consumer đọc message từ **Redis** (kiểu key có thể là stream hoặc list — `_pop_queue_message` trong `service.py`).
-2. Parse/resolve command về `RunnerCommand`.
-3. Kiểm tra command đã xử lý chưa (idempotency store).
-4. Gửi trạng thái `dispatched`.
-5. Với `START_BOT`, fetch package và hydrate command.
-6. Submit vào `RunnerManager` và chờ kết quả.
-7. Gửi `acknowledged` hoặc `failed` về backend.
-8. Nếu lỗi, phát event `COMMAND_REJECTED`/`RUNTIME_LOG`.
+## 3) Luá»“ng command control-plane
+1. Consumer Ä‘á»c message tá»« **Redis** (kiá»ƒu key cÃ³ thá»ƒ lÃ  stream hoáº·c list â€” `_pop_queue_message` trong `service.py`).
+2. Parse/resolve command vá» `RunnerCommand`.
+3. Kiá»ƒm tra command Ä‘Ã£ xá»­ lÃ½ chÆ°a (idempotency store).
+4. Gá»­i tráº¡ng thÃ¡i `dispatched`.
+5. Vá»›i `START_BOT`, fetch package vÃ  hydrate command.
+6. Submit vÃ o `RunnerManager` vÃ  chá» káº¿t quáº£.
+7. Gá»­i `acknowledged` hoáº·c `failed` vá» backend.
+8. Náº¿u lá»—i, phÃ¡t event `COMMAND_REJECTED`/`RUNTIME_LOG`.
 
-## 4) Luồng verification control-plane
-1. Consumer nhận verification job từ queue.
-2. Xếp hàng theo slot để tránh verify chồng chéo cùng slot.
-3. Lock slot verification (`begin_verification`) nếu không dùng template mode.
-4. Fetch account bundle từ backend.
-5. Chạy `AccountVerifier.verify(...)` (direct hoặc interactive handoff).
-6. Callback kết quả về backend.
-7. Chạy hậu xử lý:
-   - `finish_verification(...)`
-   - đánh dấu category lỗi (credential/mt5/unknown)
-   - trigger recovery nếu là lỗi MT5 có thể hồi phục.
-8. Nếu callback lỗi, chuyển `callback_pending` và retry theo lịch.
+2. Xáº¿p hÃ ng theo slot Ä‘á»ƒ trÃ¡nh verify chá»“ng chÃ©o cÃ¹ng slot.
+4. Fetch account bundle tá»« backend.
+5. Cháº¡y `AccountVerifier.verify(...)` (direct hoáº·c interactive handoff).
+6. Callback káº¿t quáº£ vá» backend.
+7. Cháº¡y háº­u xá»­ lÃ½:
+   - Ä‘Ã¡nh dáº¥u category lá»—i (credential/mt5/unknown)
+   - trigger recovery náº¿u lÃ  lá»—i MT5 cÃ³ thá»ƒ há»“i phá»¥c.
+8. Náº¿u callback lá»—i, chuyá»ƒn `callback_pending` vÃ  retry theo lá»‹ch.
 
-## 5) Cơ chế an toàn quan trọng
-- Idempotency cho command/event/verification để tránh xử lý trùng.
-- Event publish có retry loop, không mất event khi backend gián đoạn ngắn.
-- Verification queue theo slot + busy-slot guard, tránh race condition.
-- Hard timeout/deadline cho verification, tránh job treo vô hạn.
-- Mapping lỗi verification thành category chuẩn để backend quyết định retry/chặn đúng.
-- Registration chỉ sync khi payload thay đổi để giảm tải backend.
+## 5) CÆ¡ cháº¿ an toÃ n quan trá»ng
+- Event publish cÃ³ retry loop, khÃ´ng máº¥t event khi backend giÃ¡n Ä‘oáº¡n ngáº¯n.
+- Registration chá»‰ sync khi payload thay Ä‘á»•i Ä‘á»ƒ giáº£m táº£i backend.
 
-## 6) Biến môi trường/vận hành cần chú ý
-- **Bắt buộc cho live:** `REDIS_URL` hoặc `BOT_COMMAND_QUEUE_REDIS_URL` (writer), `NODE_ID` / `RUNNER_ID`, backend URL + API key (xem `ensure_required_env` / `RunnerEnv`).
-- `RUNNER_TRANSPORT` / `RUNNER_COMMAND_TRANSPORT`: nên đặt `redis_queue` (giá trị khác bị bỏ qua, có log cảnh báo).
+## 6) Biáº¿n mÃ´i trÆ°á»ng/váº­n hÃ nh cáº§n chÃº Ã½
+- **Báº¯t buá»™c cho live:** `REDIS_URL` hoáº·c `BOT_COMMAND_QUEUE_REDIS_URL` (writer), `NODE_ID` / `RUNNER_ID`, backend URL + API key (xem `ensure_required_env` / `RunnerEnv`).
+- `RUNNER_TRANSPORT` / `RUNNER_COMMAND_TRANSPORT`: nÃªn Ä‘áº·t `redis_queue` (giÃ¡ trá»‹ khÃ¡c bá»‹ bá» qua, cÃ³ log cáº£nh bÃ¡o).
 - Backend:
   - `backend_url`, `backend_api_key`, `backend_api_header_name`
   - `backend_auth_bearer_enabled`, `backend_http_timeout_sec`
 - Queue/consumer:
-  - `runner_command_queue_key`, `runner_verification_queue_key`
   - `control_plane_consumer_count`
-- Verification:
-  - `verification_*` (timeout, callback retry, template mode, subprocess mode, handoff)
 - Event retry:
   - `runner_event_retry_sec`
 - Registration:
   - `runner_registration_enabled`, `runner_registration_interval_sec`
 
-## 7) Checklist onboard nhân viên mới
-1. Đọc `service.py` để nắm vòng đời consumer command/verification.
-2. Đọc `client.py` để hiểu contract backend và hydrate `START_BOT`.
-3. Đọc `verification.py` để nắm đầy đủ các mode verify MT5.
-4. Đọc `idempotency.py` để hiểu vì sao command/event không bị xử lý lặp.
-5. Đọc `registration.py` + `bot_catalog.py` để hiểu dữ liệu scheduler nhìn thấy từ runner.
-6. Thực hành 2 ca:
+## 7) Checklist onboard nhÃ¢n viÃªn má»›i
+2. Äá»c `client.py` Ä‘á»ƒ hiá»ƒu contract backend vÃ  hydrate `START_BOT`.
+4. Äá»c `idempotency.py` Ä‘á»ƒ hiá»ƒu vÃ¬ sao command/event khÃ´ng bá»‹ xá»­ lÃ½ láº·p.
+5. Äá»c `registration.py` + `bot_catalog.py` Ä‘á»ƒ hiá»ƒu dá»¯ liá»‡u scheduler nhÃ¬n tháº¥y tá»« runner.
+6. Thá»±c hÃ nh 2 ca:
    - command success + failed delivery
-   - verification success + callback pending retry.
 
-## 8) Tóm tắt 1 câu cho training
-`runner/control_plane` là lớp tích hợp sản xuất giữa runner và backend Linux: nhận/giao lệnh, verify account, publish event có retry-idempotency, và đăng ký năng lực node để scheduler phân tải an toàn.
+## 8) TÃ³m táº¯t 1 cÃ¢u cho training
+`runner/control_plane` lÃ  lá»›p tÃ­ch há»£p sáº£n xuáº¥t giá»¯a runner vÃ  backend Linux: nháº­n/giao lá»‡nh, verify account, publish event cÃ³ retry-idempotency, vÃ  Ä‘Äƒng kÃ½ nÄƒng lá»±c node Ä‘á»ƒ scheduler phÃ¢n táº£i an toÃ n.

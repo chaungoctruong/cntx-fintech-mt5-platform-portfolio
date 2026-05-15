@@ -1542,7 +1542,27 @@ class RuntimeLauncher:
             return None
         runtime_state = str(active.get("runtime_state") or "").strip().lower()
         if runtime_state != "prepared_waiting":
-            return None
+            active_cmd_type = str(active.get("cmd_type") or "").strip().lower()
+            requested_cmd_type = str(active.get("requested_cmd_type") or "").strip().lower()
+            stopped_states = {"stopped", "stopping", "detaching", "detaching_prepared"}
+            prepared_owner_alive = (
+                active_cmd_type == "prepare_account"
+                and requested_cmd_type in {"prepare_account", "reserve_or_login_slot"}
+                and runtime_state not in stopped_states
+                and not runtime_state.startswith("fatal_")
+            )
+            if not prepared_owner_alive:
+                if self._log is not None:
+                    self._log.info(
+                        "[RUNTIME_LAUNCH] prepared_worker_skip account_id=%s deployment_id=%s slot_id=%s state=%s cmd_type=%s requested_cmd_type=%s",
+                        command.account_id,
+                        command.deployment_id,
+                        record.slot_id,
+                        runtime_state,
+                        active_cmd_type,
+                        requested_cmd_type,
+                    )
+                return None
         try:
             worker_pid = int(active.get("pid") or 0)
         except Exception:
@@ -1562,6 +1582,10 @@ class RuntimeLauncher:
         terminal_path = str(active.get("terminal_path") or record.terminal_path or "").strip()
         if not terminal_path:
             return None
+        active_owner_token = str(active.get("runtime_owner_token") or payload.get("runtime_owner_token") or "").strip()
+        active_generation = active.get("runtime_generation")
+        if active_generation in (None, ""):
+            active_generation = payload.get("runtime_generation")
         payload.update(
             {
                 "attach_existing_terminal": True,
@@ -1571,6 +1595,8 @@ class RuntimeLauncher:
                 "pid": worker_pid,
                 "spawn_pending": False,
                 "terminal_path": terminal_path,
+                "runtime_owner_token": active_owner_token,
+                "runtime_generation": active_generation,
             }
         )
         self._write_json(self._pending_start_path(command.account_id), payload)
@@ -1702,9 +1728,16 @@ class RuntimeLauncher:
         self._validate_runtime_credentials_for_start(command)
         self._validate_ipc_ready_for_launch(command, record)
         profile_id = command.profile_id
-        clean_slot_start = bool(getattr(self._env, "kill_terminal_before_start", False))
+        command_payload = dict(command.payload or {})
+        reuse_login_slot = str(
+            command_payload.get("reuse_login_slot")
+            or command_payload.get("runtime_login_already_verified")
+            or ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        clean_slot_start = bool(getattr(self._env, "kill_terminal_before_start", False)) and not reuse_login_slot
         self._clear_detach_artifacts(profile_id)
-        self._pre_start_clean_slot(command, record)
+        if clean_slot_start:
+            self._pre_start_clean_slot(command, record)
         path = self._active_job_path(profile_id)
         attach_existing_terminal = (not clean_slot_start) and self._slot_terminal_running(record.terminal_path)
         prepared_payload = self.build_job_payload(
@@ -1712,6 +1745,15 @@ class RuntimeLauncher:
             record,
             attach_existing_terminal=attach_existing_terminal,
         )
+        if reuse_login_slot:
+            prepared_launch = self._try_start_from_prepared_worker(
+                command=command,
+                record=record,
+                payload=prepared_payload,
+            )
+            if prepared_launch is not None:
+                return prepared_launch
+            raise RuntimeError("login_slot_prepared_runtime_missing")
         if clean_slot_start:
             prepared_payload["clean_slot_start"] = True
             prepared_payload["force_spawn_terminal"] = True

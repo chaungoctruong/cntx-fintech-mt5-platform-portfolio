@@ -134,7 +134,7 @@ def _reusable_ready_without_ipc(record: SlotRuntimeRecord) -> bool:
         return True
     if _safe_float(record.metadata.get("sticky_released_at")) > 0.0:
         return True
-    return str(record.metadata.get("verification_recovered_reason") or "").strip() == "retryable_verification_failure_released"
+    return False
 
 
 def _resident_worker_block_reason(
@@ -180,8 +180,6 @@ def _available_for_new_account(
     # long as there is no active binding.
     if "ipc_ready" in record.metadata and not bool(record.metadata.get("ipc_ready", False)):
         return False
-    if _safe_float(record.metadata.get("verification_retry_after")) > observed_at:
-        return False
     if _resident_worker_block_reason(
         record,
         now=observed_at,
@@ -217,10 +215,6 @@ def _start_block_reason(
         return f"slot_unavailable_state:{record.state.value}"
     if record.binding:
         return "slot_has_active_binding"
-    # Sticky history must not block a new account when the slot has no active binding.
-    retry_after = _safe_float(record.metadata.get("verification_retry_after"))
-    if retry_after > observed_at:
-        return "slot_verification_cooldown"
     resident_reason = _resident_worker_block_reason(
         record,
         now=observed_at,
@@ -260,19 +254,7 @@ def slot_inventory_entry(
     bound_account_id = record.binding.account_id if record.binding else ""
     bound_deployment_id = record.binding.deployment_id if record.binding else ""
     active_account_id = bound_account_id if record.binding and record.state == SlotState.ACTIVE else ""
-    verification_account_id = str(record.metadata.get("verification_account_id") or "").strip()
-    verification_job_id = str(record.metadata.get("verification_job_id") or "").strip()
-    verification_trace_id = str(record.metadata.get("verification_trace_id") or "").strip()
-    verification_status = str(record.metadata.get("verification_status") or "").strip()
-    verification_retry_after = _safe_float(record.metadata.get("verification_retry_after"))
-    verification_retry_pending = verification_retry_after > observed_at
-    verification_quarantine_reason = str(record.metadata.get("verification_quarantine_reason") or "").strip()
-    verification_attach_ready = (
-        slot_control_plane_state(record.state) == "ready"
-        and not verification_retry_pending
-        and not bool(record.binding)
-    )
-    account_id = bound_account_id or (verification_account_id if record.state == SlotState.VERIFYING else "")
+    account_id = bound_account_id
     if not liveness_state and record.failure_category == SlotFailureCategory.MT5:
         liveness_state = "broken" if record.state == SlotState.BROKEN else "degraded"
     if not liveness_reason and record.failure_category == SlotFailureCategory.MT5:
@@ -312,6 +294,9 @@ def slot_inventory_entry(
         resident_worker_freshness_sec=resident_worker_freshness_sec,
         clean_slot_start_allowed=clean_slot_start_allowed,
     )
+    sticky_account_id = str(record.sticky_account_id or "").strip()
+    if available_for_new_account and not record.binding:
+        sticky_account_id = ""
     if clean_slot_start_allowed and "python_mt5_clean_start" not in supported_runtime_adapters:
         supported_runtime_adapters.append("python_mt5_clean_start")
     return {
@@ -323,7 +308,7 @@ def slot_inventory_entry(
         "account_id": account_id,
         "active_account_id": active_account_id,
         "deployment_id": bound_deployment_id,
-        "sticky_account_id": record.sticky_account_id,
+        "sticky_account_id": sticky_account_id,
         "terminal_path": record.terminal_path,
         "worker_pid": record.worker_pid,
         "last_reason": record.last_reason,
@@ -353,16 +338,6 @@ def slot_inventory_entry(
         "terminal_preserved": terminal_preserved,
         "terminal_preserved_account_id": str(record.metadata.get("terminal_preserved_account_id") or "").strip(),
         "terminal_preserved_deployment_id": str(record.metadata.get("terminal_preserved_deployment_id") or "").strip(),
-        "verification_job_id": verification_job_id,
-        "verification_account_id": verification_account_id,
-        "verification_trace_id": verification_trace_id,
-        "verification_status": verification_status,
-        "verification_attempt": int(record.metadata.get("verification_attempt") or 0),
-        "verification_failure_count": int(record.metadata.get("verification_failure_count") or 0),
-        "verification_retry_after": verification_retry_after,
-        "verification_retry_pending": verification_retry_pending,
-        "verification_quarantine_reason": verification_quarantine_reason,
-        "verification_attach_ready": verification_attach_ready,
         "mt5_observed": mt5_observed,
         "mt5_liveness_state": liveness_state,
         "mt5_liveness_reason": liveness_reason,

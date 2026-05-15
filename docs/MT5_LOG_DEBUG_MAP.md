@@ -70,7 +70,6 @@ Dùng để kiểm:
 
 - Watchdog sống chưa.
 - Watchdog có kéo `node_control` chưa.
-- Watchdog có gọi `CntxInteractiveVerificationGuard` chưa.
 - Dọn stale process/node-control có đúng không.
 
 Lệnh xem nhanh:
@@ -83,8 +82,6 @@ Mẫu nhật ký quan trọng:
 
 ```text
 node_control
-interactive_verification_guard
-CntxInteractiveVerificationGuard
 stale
 ERROR
 WARNING
@@ -127,45 +124,6 @@ CLOSE_ORDER
 403
 Unauthorized
 Traceback
-```
-
-## 4. Interactive verification guard log
-
-File:
-
-```text
-C:\hatang\hethongwindownsmt5\logs\interactive_verification_guard.out.log
-C:\hatang\hethongwindownsmt5\logs\interactive_verification_guard.err.log
-```
-
-Dùng để kiểm:
-
-- Guard có chạy trong Session 1 không.
-- Guard có preopen template MT5 không.
-- Runtime launch request có được worker interactive nhận không.
-
-Lưu ý: task phải trỏ đúng script:
-
-```text
-C:\hatang\hethongwindownsmt5\tools\run_interactive_verification_guard.ps1
-```
-
-Lệnh xem nhanh:
-
-```powershell
-Get-Content C:\hatang\hethongwindownsmt5\logs\interactive_verification_guard.out.log -Tail 120
-Get-Content C:\hatang\hethongwindownsmt5\logs\interactive_verification_guard.err.log -Tail 120
-```
-
-Mẫu nhật ký quan trọng:
-
-```text
-template_preopen_status
-started:
-already_running
-terminal_missing
-interactive_verification_guard_session_mismatch
-processed_runtime
 ```
 
 ## 5. Runner manager log
@@ -500,22 +458,6 @@ Get-Service CntxRunnerCluster
 sc.exe qc CntxRunnerCluster
 ```
 
-Interactive guard task:
-
-```powershell
-Get-ScheduledTask -TaskName CntxInteractiveVerificationGuard |
-  Select-Object TaskName,State
-
-Get-ScheduledTask -TaskName CntxInteractiveVerificationGuard |
-  Select-Object -ExpandProperty Actions
-```
-
-Task action phải trỏ đúng:
-
-```text
-C:\hatang\hethongwindownsmt5\tools\run_interactive_verification_guard.ps1
-```
-
 ## 13. Checklist đọc log khi user bật bot
 
 1. Xác định `deployment_id`, `account_id`, `login`, `slot_id` từ `runner_manager.log`.
@@ -577,4 +519,3 @@ Get-Content "$Root\runner\logs\accounts\$Login.log" -Tail 260 |
 Get-Content "$Root\runner\logs\errors\central_errors.log" -Tail 160 |
   Select-String -Pattern "Traceback|ERROR|mt5_initialize_failed|TimeoutError|IPC|10061"
 ```
-

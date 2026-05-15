@@ -84,7 +84,6 @@ def _slot_has_live_work(env: RunnerEnv, slot_id: str) -> tuple[bool, str]:
     checks = (
         ("active_job_present", env.active_jobs_dir()),
         ("pending_job_present", env.pending_jobs_dir()),
-        ("pending_verification_present", env.interactive_verification_requests_dir()),
     )
     for reason, directory in checks:
         if not directory.is_dir():

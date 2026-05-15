@@ -47,16 +47,6 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    text = str(value).strip().lower()
-    if not text:
-        return default
-    return text in {"1", "true", "yes", "on"}
-
-
 def _load_repo_env_for_watchdog() -> None:
     try:
         from runner.app.shared.config import load_env
@@ -119,27 +109,12 @@ def _build_cluster_component() -> RunnerComponent:
     )
 
 
-def _build_template_verification_worker_component() -> RunnerComponent:
-    return RunnerComponent(
-        "template_verification_worker",
-        [
-            _cluster_python_executable(),
-            "-m",
-            "runner.app.template_verification_worker",
-            "--poll-sec",
-            str(_env_float("RUNNER_TEMPLATE_VERIFICATION_WORKER_POLL_SEC", 0.1)),
-        ],
-        REPO_ROOT,
-    )
-
-
 def build_component_catalog() -> dict[str, RunnerComponent]:
     _load_repo_env_for_watchdog()
     return {
         "gateway": RunnerComponent("gateway", [sys.executable, "-m", "gateway.redis_listener"], APP_DIR),
         "orchestrator": RunnerComponent("orchestrator", [sys.executable, "-m", "orchestrator.job_watcher"], APP_DIR),
         "cluster": _build_cluster_component(),
-        "template_verification_worker": _build_template_verification_worker_component(),
     }
 
 
@@ -153,10 +128,7 @@ MODE_COMPONENT_NAMES = {
 
 
 def _component_names_for_mode(mode: str) -> tuple[str, ...]:
-    names = list(MODE_COMPONENT_NAMES[mode])
-    if mode == "cluster" and _env_bool("RUNNER_TEMPLATE_VERIFICATION_WORKER_ENABLED", False):
-        names.append("template_verification_worker")
-    return tuple(names)
+    return tuple(MODE_COMPONENT_NAMES[mode])
 
 
 @dataclass

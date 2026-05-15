@@ -1,91 +1,89 @@
-# runner/models - Nhiệm vụ và chuẩn dữ liệu lõi
+﻿# runner/models - Nhiá»‡m vá»¥ vÃ  chuáº©n dá»¯ liá»‡u lÃµi
 
-Xem chính sách lệnh tổng thể: [`../../AGENTS.md`](../../AGENTS.md) (Redis-only cho intake lệnh; HTTP là API phụ trợ).
+Xem chÃ­nh sÃ¡ch lá»‡nh tá»•ng thá»ƒ: [`../../AGENTS.md`](../../AGENTS.md) (Redis-only cho intake lá»‡nh; HTTP lÃ  API phá»¥ trá»£).
 
-## 1) Mục tiêu của module
-`runner/models` chứa các model lõi cho runtime slot của runner:
-- Chuẩn hóa trạng thái slot và vòng đời slot.
-- Chuẩn hóa binding giữa slot và account/deployment.
-- Chuẩn hóa quy ước tên slot giữa storage nội bộ và contract với backend.
-- Định nghĩa policy tài nguyên theo profile runner (light/normal/heavy).
+## 1) Má»¥c tiÃªu cá»§a module
+`runner/models` chá»©a cÃ¡c model lÃµi cho runtime slot cá»§a runner:
+- Chuáº©n hÃ³a tráº¡ng thÃ¡i slot vÃ  vÃ²ng Ä‘á»i slot.
+- Chuáº©n hÃ³a binding giá»¯a slot vÃ  account/deployment.
+- Chuáº©n hÃ³a quy Æ°á»›c tÃªn slot giá»¯a storage ná»™i bá»™ vÃ  contract vá»›i backend.
+- Äá»‹nh nghÄ©a policy tÃ i nguyÃªn theo profile runner (light/normal/heavy).
 
-Nói ngắn gọn: đây là lớp “domain model” để mọi thành phần khác nói cùng một ngôn ngữ trạng thái.
+NÃ³i ngáº¯n gá»n: Ä‘Ã¢y lÃ  lá»›p â€œdomain modelâ€ Ä‘á»ƒ má»i thÃ nh pháº§n khÃ¡c nÃ³i cÃ¹ng má»™t ngÃ´n ngá»¯ tráº¡ng thÃ¡i.
 
-## 2) File nào làm gì
+## 2) File nÃ o lÃ m gÃ¬
 
 ### `slot_runtime.py`
-Là file quan trọng nhất, định nghĩa:
+LÃ  file quan trá»ng nháº¥t, Ä‘á»‹nh nghÄ©a:
 - `RunnerProfileClass`: `light`, `normal`, `heavy`.
-- `SlotState`: toàn bộ state lifecycle của slot (EMPTY, READY, ACTIVE, DEGRADED, BROKEN, ...).
-- `SlotFailureCategory`: phân loại lỗi (MT5, credential, process, ...).
-- `SlotBinding`: dữ liệu gắn account/deployment/bot vào slot.
-- `SlotRuntimeRecord`: bản ghi runtime đầy đủ của một slot.
-- `SlotStateMachine`: luật chuyển trạng thái hợp lệ + persist/emit hook.
-- `runner_profile_supports(...)`: kiểm tra compatibility bot profile và runner profile.
+- `SlotState`: toÃ n bá»™ state lifecycle cá»§a slot (EMPTY, READY, ACTIVE, DEGRADED, BROKEN, ...).
+- `SlotFailureCategory`: phÃ¢n loáº¡i lá»—i (MT5, credential, process, ...).
+- `SlotBinding`: dá»¯ liá»‡u gáº¯n account/deployment/bot vÃ o slot.
+- `SlotRuntimeRecord`: báº£n ghi runtime Ä‘áº§y Ä‘á»§ cá»§a má»™t slot.
+- `SlotStateMachine`: luáº­t chuyá»ƒn tráº¡ng thÃ¡i há»£p lá»‡ + persist/emit hook.
+- `runner_profile_supports(...)`: kiá»ƒm tra compatibility bot profile vÃ  runner profile.
 
 ---
 
 ### `slot_contract.py`
-Chứa quy ước mapping và dữ liệu contract cho control-plane:
-- `slot_storage_id(...)`: chuẩn hóa id theo dạng storage (ví dụ `slot_01`).
-- `slot_contract_id(...)`: chuẩn hóa id theo dạng contract/backend (ví dụ `slot-01`).
-- `slot_control_plane_state(...)`: gom nhiều state runtime thành nhóm trạng thái control-plane (`ready`, `allocated`, `degraded`, `broken`).
-- `slot_inventory_entry(...)`: dựng payload inventory đầy đủ cho từng slot (start eligibility, IPC, resident worker, verification, recovery MT5...).
-- `summarize_mt5_recovery(...)`: tổng hợp tình trạng recovery MT5 toàn node.
+Chá»©a quy Æ°á»›c mapping vÃ  dá»¯ liá»‡u contract cho control-plane:
+- `slot_storage_id(...)`: chuáº©n hÃ³a id theo dáº¡ng storage (vÃ­ dá»¥ `slot_01`).
+- `slot_contract_id(...)`: chuáº©n hÃ³a id theo dáº¡ng contract/backend (vÃ­ dá»¥ `slot-01`).
+- `slot_control_plane_state(...)`: gom nhiá»u state runtime thÃ nh nhÃ³m tráº¡ng thÃ¡i control-plane (`ready`, `allocated`, `degraded`, `broken`).
+- `summarize_mt5_recovery(...)`: tá»•ng há»£p tÃ¬nh tráº¡ng recovery MT5 toÃ n node.
 
 ---
 
 ### `resource_policy.py`
-Định nghĩa policy tài nguyên runner theo profile:
+Äá»‹nh nghÄ©a policy tÃ i nguyÃªn runner theo profile:
 - `RunnerResourcePolicy`: dataclass policy.
-- `DEFAULT_RESOURCE_POLICIES`: bộ mặc định cho light/normal/heavy.
-- `resolve_runner_resource_policy(...)`: resolve policy hiệu lực theo `runner_profile` và `max_slots`.
+- `DEFAULT_RESOURCE_POLICIES`: bá»™ máº·c Ä‘á»‹nh cho light/normal/heavy.
+- `resolve_runner_resource_policy(...)`: resolve policy hiá»‡u lá»±c theo `runner_profile` vÃ  `max_slots`.
 
 ---
 
 ### `__init__.py`
-Export các model công khai để module khác import thống nhất.
+Export cÃ¡c model cÃ´ng khai Ä‘á»ƒ module khÃ¡c import thá»‘ng nháº¥t.
 
-## 3) Ý nghĩa vận hành thực tế
-`runner/models` là “single source of truth” cho state slot.
-Khi gateway/orchestrator/control_plane/registration báo tình trạng slot, tất cả đều dựa vào các model này để:
-- Tránh lệch nghĩa giữa các service.
-- Tránh bug do đổi tên state hoặc mapping không đồng bộ.
-- Bảo đảm payload gửi backend nhất quán theo contract.
+## 3) Ã nghÄ©a váº­n hÃ nh thá»±c táº¿
+`runner/models` lÃ  â€œsingle source of truthâ€ cho state slot.
+Khi gateway/orchestrator/control_plane/registration bÃ¡o tÃ¬nh tráº¡ng slot, táº¥t cáº£ Ä‘á»u dá»±a vÃ o cÃ¡c model nÃ y Ä‘á»ƒ:
+- TrÃ¡nh lá»‡ch nghÄ©a giá»¯a cÃ¡c service.
+- TrÃ¡nh bug do Ä‘á»•i tÃªn state hoáº·c mapping khÃ´ng Ä‘á»“ng bá»™.
+- Báº£o Ä‘áº£m payload gá»­i backend nháº¥t quÃ¡n theo contract.
 
-## 4) Các điểm quan trọng cần nắm khi train nhân viên
+## 4) CÃ¡c Ä‘iá»ƒm quan trá»ng cáº§n náº¯m khi train nhÃ¢n viÃªn
 
 ### State runtime vs state control-plane
-- Runtime state trong `SlotState` rất chi tiết (ví dụ `IPC_CHECKING`, `RESIDENT_STARTING`, `VERIFYING`...).
-- Control-plane state chỉ là nhóm tổng quát (`ready`, `allocated`, `degraded`, `broken`) để backend/scheduler quyết định nhanh.
+- Runtime state trong `SlotState` ráº¥t chi tiáº¿t (vÃ­ dá»¥ `IPC_CHECKING`, `RESIDENT_STARTING`, `VERIFYING`...).
+- Control-plane state chá»‰ lÃ  nhÃ³m tá»•ng quÃ¡t (`ready`, `allocated`, `degraded`, `broken`) Ä‘á»ƒ backend/scheduler quyáº¿t Ä‘á»‹nh nhanh.
 
-### Start eligibility không chỉ dựa vào “slot rảnh”
-Trong `slot_contract.py`, slot được xem là có thể nhận account mới còn phụ thuộc:
+### Start eligibility khÃ´ng chá»‰ dá»±a vÃ o â€œslot ráº£nhâ€
+Trong `slot_contract.py`, slot Ä‘Æ°á»£c xem lÃ  cÃ³ thá»ƒ nháº­n account má»›i cÃ²n phá»¥ thuá»™c:
 - `ipc_ready`
-- resident worker còn sống/fresh heartbeat
-- verification cooldown
-- binding hiện tại
-- chính sách clean start
+- resident worker cÃ²n sá»‘ng/fresh heartbeat
+- binding hiá»‡n táº¡i
+- chÃ­nh sÃ¡ch clean start
 
-=> Nhìn “READY” chưa đủ, phải nhìn thêm `start_eligible` và `start_block_reason`.
+=> NhÃ¬n â€œREADYâ€ chÆ°a Ä‘á»§, pháº£i nhÃ¬n thÃªm `start_eligible` vÃ  `start_block_reason`.
 
-### Quy ước ID slot
-- Nội bộ file/storage dùng `slot_01`.
-- Contract/backend dùng `slot-01`.
-- Luôn dùng helper chuyển đổi, không hard-code chuỗi.
+### Quy Æ°á»›c ID slot
+- Ná»™i bá»™ file/storage dÃ¹ng `slot_01`.
+- Contract/backend dÃ¹ng `slot-01`.
+- LuÃ´n dÃ¹ng helper chuyá»ƒn Ä‘á»•i, khÃ´ng hard-code chuá»—i.
 
 ## 5) Checklist onboarding nhanh
-1. Thuộc 3 enum chính: `RunnerProfileClass`, `SlotState`, `SlotFailureCategory`.
-2. Hiểu `SlotRuntimeRecord` là record chuẩn của mỗi slot.
-3. Khi debug điều phối slot, ưu tiên đọc:
+1. Thuá»™c 3 enum chÃ­nh: `RunnerProfileClass`, `SlotState`, `SlotFailureCategory`.
+2. Hiá»ƒu `SlotRuntimeRecord` lÃ  record chuáº©n cá»§a má»—i slot.
+3. Khi debug Ä‘iá»u phá»‘i slot, Æ°u tiÃªn Ä‘á»c:
    - `slot_control_plane_state`
    - `start_eligible`
    - `start_block_reason`
-4. Không tự tạo mapping state thủ công ở module khác; dùng hàm trong `slot_contract.py`.
-5. Khi thêm state mới, phải cập nhật:
+4. KhÃ´ng tá»± táº¡o mapping state thá»§ cÃ´ng á»Ÿ module khÃ¡c; dÃ¹ng hÃ m trong `slot_contract.py`.
+5. Khi thÃªm state má»›i, pháº£i cáº­p nháº­t:
    - state machine transition
    - mapping control-plane
-   - logic inventory/recovery nếu liên quan.
+   - logic inventory/recovery náº¿u liÃªn quan.
 
-## 6) Tóm tắt 1 câu để onboarding
-`runner/models` là lớp chuẩn hóa trạng thái slot và policy tài nguyên của runner, giúp toàn hệ thống điều phối và quan sát slot theo cùng một contract.
+## 6) TÃ³m táº¯t 1 cÃ¢u Ä‘á»ƒ onboarding
+`runner/models` lÃ  lá»›p chuáº©n hÃ³a tráº¡ng thÃ¡i slot vÃ  policy tÃ i nguyÃªn cá»§a runner, giÃºp toÃ n há»‡ thá»‘ng Ä‘iá»u phá»‘i vÃ  quan sÃ¡t slot theo cÃ¹ng má»™t contract.

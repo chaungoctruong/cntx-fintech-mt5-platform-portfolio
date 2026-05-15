@@ -84,7 +84,7 @@ def _release_active_job_if_our_pid(profile_id: str, slot_id: str, env: RunnerEnv
         recorded_token = str(data.get("runtime_owner_token") or "").strip()
         my_token = str(os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or "").strip()
         if recorded_token and recorded_token != my_token:
-            log.warning(
+            log.info(
                 "[RUNTIME] phase=ownership_release result=skip reason=owner_token_mismatch profile_id=%s slot_id=%s my_pid=%s",
                 profile_id,
                 slot_id,
@@ -608,6 +608,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
 
 

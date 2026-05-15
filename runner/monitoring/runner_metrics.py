@@ -394,18 +394,6 @@ def _process_snapshot(project_root: Path) -> dict[str, Any]:
     return result
 
 
-def _pending_verification_count(verifications_dir: Path, interactive_requests_dir: Path) -> int:
-    pending = _count_json_files(interactive_requests_dir)
-    for path in _json_files(verifications_dir):
-        payload = _read_json(path)
-        status = str(payload.get("status") or "").strip().lower()
-        completed = bool(payload.get("completed"))
-        callback_pending = bool(payload.get("callback_pending"))
-        if callback_pending or (not completed and status not in TERMINAL_STATES):
-            pending += 1
-    return pending
-
-
 def _pending_command_count(commands_dir: Path) -> int:
     pending = 0
     for path in _json_files(commands_dir):
@@ -472,28 +460,6 @@ def _event_retry_snapshot(events_dir: Path, now: float) -> dict[str, Any]:
     return payload
 
 
-def _verification_latency_snapshot(verifications_dir: Path, *, max_reports: int = 200) -> dict[str, Any]:
-    latencies: list[float] = []
-    files = sorted(_json_files(verifications_dir), key=lambda item: item.stat().st_mtime, reverse=True)[:max_reports]
-    for path in files:
-        payload = _read_json(path)
-        received_at = _safe_float(payload.get("received_at"))
-        finished_at = _safe_float(payload.get("callback_started_at")) or _safe_float(payload.get("completed_at"))
-        if received_at is None or finished_at is None or finished_at < received_at:
-            continue
-        latencies.append((finished_at - received_at) * 1000.0)
-
-    if not latencies:
-        return {"verification_latency_p50_ms": None, "verification_latency_p95_ms": None}
-    latencies.sort()
-    p50 = latencies[len(latencies) // 2] if len(latencies) % 2 else (latencies[len(latencies) // 2 - 1] + latencies[len(latencies) // 2]) / 2.0
-    p95_index = max(0, min(len(latencies) - 1, math.ceil(len(latencies) * 0.95) - 1))
-    return {
-        "verification_latency_p50_ms": _round_ms(p50),
-        "verification_latency_p95_ms": _round_ms(latencies[p95_index]),
-    }
-
-
 def _slot_summary_fallback(slot_summary: dict[str, Any] | None, key: str) -> int | None:
     if not isinstance(slot_summary, dict):
         return None
@@ -521,6 +487,16 @@ def collect_runner_metrics(
     control_plane_dir = storage_dir / "control_plane"
     warm_pool_report, warm_guard_status = _load_warm_reports(root)
     effective_slot_ids = _effective_slot_ids(warm_pool_report, warm_guard_status)
+    if isinstance(slot_summary, dict):
+        summary_slot_ids = _slot_id_list(
+            [
+                item.get("storage_slot_id") or item.get("slot_id")
+                for item in slot_summary.get("slot_inventory", [])
+                if isinstance(item, dict)
+            ]
+        )
+        if summary_slot_ids:
+            effective_slot_ids = summary_slot_ids
     effective_slot_set = set(effective_slot_ids)
     slot_snapshot = _slot_registry_snapshot(
         storage_dir / "slot_registry",
@@ -528,7 +504,6 @@ def collect_runner_metrics(
     )
     process_snapshot = _process_snapshot(root)
     event_snapshot = _event_retry_snapshot(control_plane_dir / "events", now)
-    latency_snapshot = _verification_latency_snapshot(control_plane_dir / "verifications")
 
     runner_id = (
         str(warm_pool_report.get("runner_id") or "").strip()
@@ -591,10 +566,6 @@ def collect_runner_metrics(
         "out_of_policy_slots": _union_strings(warm_pool_report.get("out_of_policy_slots"), warm_guard_status.get("out_of_policy_slots")),
         "active_jobs": _count_json_files(storage_dir / "active_jobs"),
         "pending_jobs": _count_json_files(storage_dir / "pending_jobs"),
-        "pending_verification_requests": _pending_verification_count(
-            control_plane_dir / "verifications",
-            storage_dir / "interactive_verification_requests",
-        ),
         "pending_commands": _pending_command_count(control_plane_dir / "commands"),
         "event_retry_pending": event_snapshot["event_retry_pending"],
         "event_retry_files_scanned": event_snapshot["event_retry_files_scanned"],
@@ -607,8 +578,6 @@ def collect_runner_metrics(
         "total_private_mb": _round_mb(total_private_mb),
         "avg_rss_mb_per_slot": _round_mb(avg_rss_mb_per_slot),
         "mt5_recovery_count_1h": slot_snapshot.get("mt5_recovery_count_1h"),
-        "verification_latency_p50_ms": latency_snapshot["verification_latency_p50_ms"],
-        "verification_latency_p95_ms": latency_snapshot["verification_latency_p95_ms"],
         "runtime_snapshots": _count_json_files(storage_dir / "runtime_snapshots"),
     }
     if isinstance(slot_summary, dict):

@@ -383,13 +383,6 @@ class LinuxBackendClient:
         }
         return self._request("POST", f"{self._env.backend_runner_api_prefix}/commands/{quoted}/delivery", payload=request_body)
 
-    def post_account_verification_result(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._request(
-            "POST",
-            f"{self._env.backend_runner_api_prefix}/account-verifications/result",
-            payload=dict(payload or {}),
-        )
-
     def post_event(self, event: RunnerEvent, *, timeout_sec: float | None = None) -> dict[str, Any]:
         account_id = _optional_identifier(event.account_id)
         deployment_id = _optional_identifier(event.deployment_id)

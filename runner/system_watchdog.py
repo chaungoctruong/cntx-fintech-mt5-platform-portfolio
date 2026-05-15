@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import time
+import ctypes
 from pathlib import Path
 from typing import Iterable
 
@@ -24,8 +25,8 @@ import psutil
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOG_DIR = REPO_ROOT / "logs"
 NODE_MODULE = "runner.services.node_control"
-INTERACTIVE_GUARD_MODULE = "runner.app.interactive_verification_guard"
-INTERACTIVE_GUARD_TASK_DEFAULT = "CntxInteractiveVerificationGuard"
+WARM_GUARD_MODULE = "runner.app.warm_slot_guard"
+WARM_GUARD_TASK_NAME = "CntxWarmSlotGuard"
 
 _running = True
 
@@ -54,10 +55,12 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _env_bool(name: str, default: bool) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+    value = str(os.getenv(name, "1" if default else "0")).strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return default
 
 
 def _python_exe() -> str:
@@ -98,6 +101,18 @@ def _node_control_args() -> list[str]:
     ]
 
 
+def _warm_guard_args() -> list[str]:
+    return ["-m", WARM_GUARD_MODULE]
+
+
+def _warm_guard_python_exe() -> str:
+    python_exe = Path(_python_exe())
+    pythonw_exe = python_exe.with_name("pythonw.exe")
+    if os.name == "nt" and pythonw_exe.exists():
+        return str(pythonw_exe)
+    return str(python_exe)
+
+
 def _build_logger() -> logging.Logger:
     """Bootstrap structured JSON logging for the watchdog.
 
@@ -125,109 +140,40 @@ def _process_cwd(proc: psutil.Process) -> str:
         return ""
 
 
+def _process_session_id(pid: int) -> int | None:
+    if os.name != "nt":
+        return None
+    session_id = ctypes.c_uint()
+    ok = ctypes.windll.kernel32.ProcessIdToSessionId(int(pid), ctypes.byref(session_id))
+    return int(session_id.value) if ok else None
+
+
+def _module_processes(module: str) -> list[psutil.Process]:
+    repo = str(REPO_ROOT.resolve()).casefold()
+    found: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = str(proc.info.get("name") or "").casefold()
+            if "python" not in name:
+                continue
+            cmdline = _process_cmdline(proc)
+            if module not in cmdline:
+                continue
+            cwd = _process_cwd(proc)
+            if cwd and cwd != repo:
+                continue
+            found.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return found
+
+
 def _node_control_processes() -> list[psutil.Process]:
-    repo = str(REPO_ROOT.resolve()).casefold()
-    found: list[psutil.Process] = []
-    for proc in psutil.process_iter(["pid", "name"]):
-        try:
-            name = str(proc.info.get("name") or "").casefold()
-            if "python" not in name:
-                continue
-            cmdline = _process_cmdline(proc)
-            if NODE_MODULE not in cmdline:
-                continue
-            cwd = _process_cwd(proc)
-            if cwd and cwd != repo:
-                continue
-            found.append(proc)
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            continue
-    return found
+    return _module_processes(NODE_MODULE)
 
 
-def _interactive_guard_processes() -> list[psutil.Process]:
-    repo = str(REPO_ROOT.resolve()).casefold()
-    found: list[psutil.Process] = []
-    for proc in psutil.process_iter(["pid", "name"]):
-        try:
-            name = str(proc.info.get("name") or "").casefold()
-            if "python" not in name:
-                continue
-            cmdline = _process_cmdline(proc)
-            if INTERACTIVE_GUARD_MODULE not in cmdline:
-                continue
-            cwd = _process_cwd(proc)
-            if cwd and cwd != repo:
-                continue
-            found.append(proc)
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            continue
-    return found
-
-
-def _interactive_guard_task_name() -> str:
-    return (
-        str(os.getenv("SYSTEM_WATCHDOG_INTERACTIVE_GUARD_TASK") or "").strip()
-        or str(os.getenv("CNTX_INTERACTIVE_GUARD_TASK") or "").strip()
-        or INTERACTIVE_GUARD_TASK_DEFAULT
-    )
-
-
-def _interactive_guard_required() -> bool:
-    return (
-        _env_bool("INTERACTIVE_MT5_HANDOFF_ENABLED", False)
-        or _env_bool("RUNNER_INTERACTIVE_VERIFICATION_HANDOFF_ENABLED", False)
-    )
-
-
-def _ensure_interactive_guard_running(
-    log: logging.Logger,
-    *,
-    last_start_ts: float,
-    cooldown_sec: float,
-) -> float:
-    # Product interactive-session hygiene:
-    # START_BOT is queued to session 1 when MT5 must be visible. If this guard is
-    # not running, queued handoff requests expire and no worker/MT5 process is
-    # spawned. Start only the scheduled task; do not spawn workers directly here.
-    if os.name != "nt" or not _interactive_guard_required():
-        return last_start_ts
-    if _interactive_guard_processes():
-        return last_start_ts
-
-    now = time.monotonic()
-    if last_start_ts and now - last_start_ts < cooldown_sec:
-        return last_start_ts
-
-    task_name = _interactive_guard_task_name()
-    log.warning("interactive guard absent; requesting scheduled task start", extra={"task": task_name})
-    try:
-        completed = subprocess.run(
-            ["schtasks", "/Run", "/TN", task_name],
-            cwd=str(REPO_ROOT),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except Exception:
-        log.exception("interactive guard scheduled task start failed", extra={"task": task_name})
-        return now
-
-    output = " ".join(part.strip() for part in [completed.stdout, completed.stderr] if part and part.strip())
-    if completed.returncode != 0:
-        log.error(
-            "interactive guard scheduled task start returned nonzero",
-            extra={"task": task_name, "rc": completed.returncode, "output": output},
-        )
-    else:
-        log.info(
-            "interactive guard scheduled task start requested",
-            extra={"task": task_name, "output": output},
-        )
-    return now
+def _warm_guard_processes() -> list[psutil.Process]:
+    return [proc for proc in _module_processes(WARM_GUARD_MODULE) if int(_process_session_id(proc.pid) or 0) > 0]
 
 
 def _port_open(port: int, host: str = "127.0.0.1", timeout_sec: float = 1.0) -> bool:
@@ -301,6 +247,33 @@ def _start_node_control_detached(log: logging.Logger) -> bool:
     return True
 
 
+def _start_warm_guard_detached(log: logging.Logger) -> bool:
+    if os.name != "nt":
+        log.warning("interactive warm_slot_guard task is Windows-only")
+        return False
+    user = (
+        os.getenv("RUNNER_INTERACTIVE_TASK_USER", "").strip()
+        or os.getenv("CNTX_INTERACTIVE_TASK_USER", "").strip()
+        or "Administrator"
+    )
+    ps = (
+        "$ErrorActionPreference='Stop';"
+        f"$action=New-ScheduledTaskAction -Execute {_ps_quote(_warm_guard_python_exe())} "
+        f"-Argument {_ps_quote(' '.join(_warm_guard_args()))} -WorkingDirectory {_ps_quote(REPO_ROOT)};"
+        f"$principal=New-ScheduledTaskPrincipal -UserId {_ps_quote(user)} -LogonType Interactive -RunLevel Highest;"
+        "$settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 72);"
+        f"Register-ScheduledTask -TaskName {_ps_quote(WARM_GUARD_TASK_NAME)} -Action $action -Principal $principal -Settings $settings -Force | Out-Null;"
+        f"Start-ScheduledTask -TaskName {_ps_quote(WARM_GUARD_TASK_NAME)};"
+    )
+    try:
+        subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], check=True)
+    except Exception:
+        log.exception("start interactive warm_slot_guard task failed", extra={"task_name": WARM_GUARD_TASK_NAME})
+        return False
+    log.info("started interactive warm_slot_guard task", extra={"task_name": WARM_GUARD_TASK_NAME, "user": user, "python": _warm_guard_python_exe()})
+    return True
+
+
 def _terminate_node_control_only(procs: list[psutil.Process], log: logging.Logger, reason: str) -> None:
     for proc in procs:
         try:
@@ -349,11 +322,16 @@ def main() -> int:
 
     loop_sec = max(1.0, _env_float("SYSTEM_WATCHDOG_LOOP_SEC", 5.0))
     start_cooldown_sec = max(loop_sec, _env_float("SYSTEM_WATCHDOG_START_COOLDOWN_SEC", 15.0))
-    guard_start_cooldown_sec = max(loop_sec, _env_float("SYSTEM_WATCHDOG_GUARD_START_COOLDOWN_SEC", 30.0))
-    unhealthy_limit = max(1, _env_int("SYSTEM_WATCHDOG_UNHEALTHY_LIMIT", 3))
+    health_grace_sec = max(loop_sec, _env_float("SYSTEM_WATCHDOG_HEALTH_GRACE_SEC", 180.0))
+    unhealthy_limit = max(1, _env_int("SYSTEM_WATCHDOG_UNHEALTHY_LIMIT", 12))
     last_start_ts = 0.0
-    last_guard_start_ts = 0.0
+    last_warm_guard_start_ts = 0.0
     unhealthy_count = 0
+    health_grace_logged = False
+    warm_guard_enabled = _env_bool("INTERACTIVE_MT5_HANDOFF_ENABLED", True) and _env_bool(
+        "SYSTEM_WATCHDOG_WARM_SLOT_GUARD_ENABLED",
+        True,
+    )
 
     log.info(
         "system_watchdog started",
@@ -363,6 +341,9 @@ def main() -> int:
             "api_port": _api_port(),
             "bridge_port": _bridge_port(),
             "profile": _profile(),
+            "health_grace_sec": health_grace_sec,
+            "unhealthy_limit": unhealthy_limit,
+            "warm_guard_enabled": warm_guard_enabled,
         },
     )
     log.info(
@@ -372,15 +353,14 @@ def main() -> int:
 
     while _running:
         try:
-            last_guard_start_ts = _ensure_interactive_guard_running(
-                log,
-                last_start_ts=last_guard_start_ts,
-                cooldown_sec=guard_start_cooldown_sec,
-            )
-
             procs = _node_control_processes()
             ports_ok = _ports_healthy()
             if procs and ports_ok:
+                if warm_guard_enabled and not _warm_guard_processes():
+                    now = time.monotonic()
+                    if now - last_warm_guard_start_ts >= start_cooldown_sec:
+                        last_warm_guard_start_ts = now
+                        _start_warm_guard_detached(log)
                 if unhealthy_count > 0:
                     log.info(
                         "node_control recovered",
@@ -388,12 +368,27 @@ def main() -> int:
                             "pids": [proc.pid for proc in procs],
                             "previous_failure_count": unhealthy_count,
                         },
-                    )
+                )
                 unhealthy_count = 0
+                health_grace_logged = False
                 time.sleep(loop_sec)
                 continue
 
             if procs and not ports_ok:
+                now = time.monotonic()
+                if last_start_ts and now - last_start_ts < health_grace_sec:
+                    unhealthy_count = 0
+                    if not health_grace_logged:
+                        log.info(
+                            "node_control health grace active",
+                            extra={
+                                "pids": [proc.pid for proc in procs],
+                                "grace_remaining_sec": round(health_grace_sec - (now - last_start_ts), 1),
+                            },
+                        )
+                        health_grace_logged = True
+                    time.sleep(loop_sec)
+                    continue
                 unhealthy_count += 1
                 # Only log on the first observation of unhealth, on the limit
                 # crossing (escalation point), and once per minute thereafter.
@@ -424,6 +419,7 @@ def main() -> int:
             now = time.monotonic()
             if now - last_start_ts >= start_cooldown_sec:
                 last_start_ts = now
+                health_grace_logged = False
                 _start_node_control_detached(log)
             else:
                 log.info("node_control absent; waiting for cooldown before restart")

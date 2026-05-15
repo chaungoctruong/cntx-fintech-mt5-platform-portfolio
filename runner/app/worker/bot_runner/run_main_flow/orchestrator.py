@@ -258,6 +258,38 @@ def _active_job_path(profile_id: str) -> Path:
     return _runner_env_storage().active_jobs_dir().resolve() / f"{profile_id}.json"
 
 
+def _active_job_current_for_running(profile_id: str, log, *, job: dict[str, Any], slot_id: str) -> bool:
+    path = _active_job_path(profile_id)
+    if not path.exists():
+        log.warning("[ACTIVE_JOB] running guard blocked profile_id=%s slot_id=%s reason=no_active_job", profile_id, slot_id)
+        return False
+    try:
+        data = _read_json_file(path)
+    except Exception as exc:
+        log.warning("[ACTIVE_JOB] running guard blocked profile_id=%s slot_id=%s reason=read_failed err=%s", profile_id, slot_id, exc)
+        return False
+    runtime_state = str(data.get("runtime_state") or "").strip().lower()
+    if runtime_state in {"stopped", "stopping", "detaching", "detaching_prepared"} or runtime_state.startswith("fatal_"):
+        log.warning("[ACTIVE_JOB] running guard blocked profile_id=%s slot_id=%s reason=terminal_state runtime_state=%s", profile_id, slot_id, runtime_state)
+        return False
+    expected_deployment = str(job.get("deployment_id") or "").strip()
+    recorded_deployment = str(data.get("deployment_id") or "").strip()
+    if expected_deployment and recorded_deployment and expected_deployment != recorded_deployment:
+        log.warning("[ACTIVE_JOB] running guard blocked profile_id=%s slot_id=%s reason=deployment_mismatch expected=%s recorded=%s", profile_id, slot_id, expected_deployment, recorded_deployment)
+        return False
+    allowed, recorded_pid_int, _ = can_update_active_job_from_worker(
+        data,
+        profile_id=profile_id,
+        slot_id=slot_id,
+        my_pid=os.getpid(),
+        runtime_owner_token=str(job.get("runtime_owner_token") or os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or ""),
+        runtime_generation=job.get("runtime_generation") or os.getenv("RUNNER_RUNTIME_GENERATION"),
+    )
+    if not allowed:
+        log.warning("[ACTIVE_JOB] running guard blocked profile_id=%s slot_id=%s reason=owner_mismatch recorded_pid=%s", profile_id, slot_id, recorded_pid_int)
+    return bool(allowed)
+
+
 def _update_active_job(profile_id: str, log, **patch: Any) -> None:
     path = _active_job_path(profile_id)
     if not path.exists():
@@ -377,8 +409,10 @@ def _mark_active_job_running(
     slot_id: str,
     terminal_path: str,
     bridge_mode: str = "",
-) -> None:
+) -> bool:
     try:
+        if not _active_job_current_for_running(profile_id, log, job=job, slot_id=slot_id):
+            return False
         _update_active_job(
             profile_id,
             log,
@@ -401,8 +435,10 @@ def _mark_active_job_running(
             slot_id,
             bridge_mode or "",
         )
+        return True
     except Exception as e:
         log.debug("[ACTIVE_JOB] running mark failed profile_id=%s slot_id=%s err=%s", profile_id, slot_id, e)
+        return False
 
 
 def _consume_runtime_password_ref(job: dict[str, Any], log, profile_id: str) -> str:
@@ -811,6 +847,13 @@ def _slot_is_always_on_runtime(slot_id: str, cfg: Any | None = None) -> bool:
 
 
 def _verify_prepared_runtime(job: dict[str, Any], log, profile_id: str, slot_id: str) -> bool:
+    if ea_bridge_enabled("start_bot"):
+        log.info(
+            "[START_RUNTIME_REUSE] prepared_session_ipc_verify_skipped profile_id=%s slot_id=%s reason=ea_bridge_ready_gate",
+            profile_id,
+            slot_id,
+        )
+        return True
     login = _parse_mt5_login(job.get("account_login") or job.get("login") or 0)
     server = str(job.get("account_server") or job.get("server") or "").strip()
     ok_v, why_v = verify_login_session(mt5, int(login), server, log, slot_id, profile_id)
@@ -1459,7 +1502,7 @@ def run_bot(
             _mark_active_job_fatal(profile_id, log, reason=owner_reason, message=owner_reason, owner_job=job)
             _push_event(_make_error_event(job, owner_reason, owner_reason, cmd_type))
             return
-    if runtime_start and not password:
+    if (runtime_start or prepare_only) and not password:
         password = _consume_runtime_password_ref(job, log, profile_id)
     if runtime_start and _strict_db_credential_source_enabled() and not _runtime_credentials_complete(login, password, server):
         log.error(
@@ -1858,6 +1901,47 @@ def run_bot(
                 )
                 return
             _ph("mt5_init_end", "ea_bridge")
+        elif prepare_only:
+            _ph("mt5_init_begin", "terminal_log_ready")
+            if not _spawn_mt5_for_ea_bridge_and_wait(
+                terminal_path=terminal_path,
+                slot_dir=slot_dir,
+                timeout_sec=effective_boot_timeout_sec,
+                config_path=config_path,
+                log=log,
+                login=login,
+                password=password,
+                server=server,
+                log_ready_login=login,
+                log_ready_server=server,
+            ):
+                err_msg = (
+                    "trading_disabled_on_server"
+                    if _slot_terminal_log_contains(slot_dir, "trading has been disabled")
+                    else "prepare_terminal_log_ready_failed"
+                )
+                log.error(
+                    "[PREPARE_ACCOUNT] terminal launch/log-ready failed profile_id=%s slot_id=%s terminal_path=%s slot_dir=%s config_path=%s",
+                    profile_id,
+                    slot_id,
+                    terminal_path,
+                    slot_dir,
+                    config_path,
+                )
+                _mark_active_job_fatal(profile_id, log, reason=err_msg, message=err_msg, owner_job=job)
+                _push_event(_make_error_event(job, err_msg, err_msg, cmd_type))
+                _fail_pending_start_job(profile_id, err_msg, err_msg, log)
+                _cleanup_failed_mt5_session(
+                    job,
+                    log,
+                    terminal_path,
+                    slot_dir,
+                    profile_id,
+                    slot_id,
+                    reason=err_msg,
+                )
+                return
+            _ph("mt5_init_end", "terminal_log_ready")
         else:
             _ph("mt5_init_begin")
             if not _safe_mt5_init_with_retry(
@@ -1902,7 +1986,7 @@ def run_bot(
 
             _ph("mt5_init_end")
         # Always call mt5.login after successful initialize. Hot-swap: timeout + verify; on hang/mismatch, cold restart.
-        if mt5 and not skip_attached_start_checks and not use_ea_bridge:
+        if mt5 and not prepare_only and not skip_attached_start_checks and not use_ea_bridge:
             _ph("mt5_login_begin")
             mode = "hot_swap" if already_initialized else "cold_start"
             login_timeout_sec = float(os.getenv("MT5_LOGIN_TIMEOUT_SEC", "120"))
@@ -2134,6 +2218,8 @@ def run_bot(
 
     if use_ea_bridge:
         _ph("broker_wait_end", "ea_bridge_skipped")
+    elif prepare_only:
+        _ph("broker_wait_end", "terminal_log_ready_skipped")
     elif skip_attached_start_checks:
         _ph("broker_wait_end", "skipped")
     else:
@@ -2161,6 +2247,42 @@ def run_bot(
 
         _ph("broker_wait_end")
     if prepare_only:
+        if use_ea_bridge:
+            _ph("prepare_ea_bridge_ready_begin")
+            if not wait_for_ea_bridge_ready(
+                env=_runner_env_storage(),
+                slot_dir=slot_dir,
+                slot_id=slot_id,
+                account_id=profile_id,
+                expected_login=login,
+                expected_server=server,
+                deployment_id=str(job.get("deployment_id") or ""),
+                runtime_owner_token=str(job.get("runtime_owner_token") or os.getenv("RUNNER_RUNTIME_OWNER_TOKEN") or ""),
+                runtime_generation=job.get("runtime_generation") or os.getenv("RUNNER_RUNTIME_GENERATION"),
+                terminal_path=terminal_path,
+                log=log,
+            ):
+                _ph("prepare_ea_bridge_ready_end", "fail")
+                _mark_active_job_fatal(
+                    profile_id,
+                    log,
+                    reason="ea_bridge_ready_failed",
+                    message="EA bridge heartbeat/account check failed",
+                    owner_job=job,
+                    runtime_state="fatal_ea_bridge_ready_failed",
+                )
+                _push_event(_make_error_event(job, "ea_bridge_ready_failed", "EA bridge heartbeat/account check failed", cmd_type))
+                _cleanup_failed_mt5_session(
+                    job,
+                    log,
+                    terminal_path,
+                    slot_dir,
+                    profile_id,
+                    slot_id,
+                    reason="ea_bridge_ready_failed",
+                )
+                return
+            _ph("prepare_ea_bridge_ready_end")
         cfg_hold = _runner_env_storage()
         prepared_expires_at = int(time.time() + float(getattr(cfg_hold, "prepared_session_ttl_sec", 300.0) or 300.0))
         _update_active_job(
@@ -2174,6 +2296,8 @@ def run_bot(
             requested_cmd_type=job.get("requested_cmd_type") or job.get("_incoming_cmd_type") or "prepare_account",
             slot_id=slot_id,
             terminal_path=terminal_path,
+            bridge_available=True if use_ea_bridge else None,
+            execution_bridge_mode="ea_file_bridge" if use_ea_bridge else None,
         )
         _emit_ready_or_prepared(job, profile_id, slot_id, terminal_path, True, log)
         log.info(
@@ -2257,6 +2381,29 @@ def run_bot(
             slot_id,
             reason="prepared_session_expired",
         )
+        _push_event({
+            "event": "login_slot_released",
+            "event_type": "login_slot_released",
+            "cmd_id": job.get("cmd_id"),
+            "command_id": job.get("cmd_id"),
+            "cmd_type": "prepare_account",
+            "requested_cmd_type": job.get("requested_cmd_type") or job.get("_incoming_cmd_type") or "RESERVE_OR_LOGIN_SLOT",
+            "created_at": job.get("created_at"),
+            "profile_id": profile_id,
+            "account_id": job.get("account_id") or profile_id,
+            "deployment_id": job.get("deployment_id"),
+            "node_id": job.get("node_id"),
+            "slot_id": slot_id,
+            "account_login": job.get("account_login") or job.get("login"),
+            "account_server": job.get("account_server") or job.get("server"),
+            "login_reservation_id": job.get("login_reservation_id") or job.get("reservation_id") or "",
+            "reservation_id": job.get("login_reservation_id") or job.get("reservation_id") or "",
+            "binding_id": job.get("binding_id") or "",
+            "login_slot_ttl_sec": job.get("login_slot_ttl_sec") or "",
+            "status": "released",
+            "reason": "expired_not_claimed",
+            "cleanup_done": True,
+        })
         return None
 
     if runtime_start and use_ea_bridge:
@@ -2275,7 +2422,14 @@ def run_bot(
             log=log,
         ):
             _ph("ea_bridge_ready_end", "fail")
-            _mark_active_job_fatal(profile_id, log, reason="ea_bridge_ready_failed", message="ea_bridge_ready_failed", owner_job=job)
+            _mark_active_job_fatal(
+                profile_id,
+                log,
+                reason="ea_bridge_ready_failed",
+                message="ea_bridge_ready_failed",
+                owner_job=job,
+                runtime_state="fatal_ea_bridge_ready_failed",
+            )
             _push_event(_make_error_event(job, "ea_bridge_ready_failed", "EA bridge heartbeat/account check failed", cmd_type))
             _cleanup_failed_mt5_session(
                 job,
@@ -2288,14 +2442,25 @@ def run_bot(
             )
             return
         _ph("ea_bridge_ready_end")
-        _mark_active_job_running(
+        if not _mark_active_job_running(
             profile_id,
             log,
             job=job,
             slot_id=slot_id,
             terminal_path=terminal_path,
             bridge_mode="ea_file_bridge",
-        )
+        ):
+            _ph("active_job_running_mark", "stale")
+            _cleanup_failed_mt5_session(
+                job,
+                log,
+                terminal_path,
+                slot_dir,
+                profile_id,
+                slot_id,
+                reason="active_job_cancelled_during_bootstrap",
+            )
+            return
 
     if runtime_start and not use_ea_bridge:
         _ph("trade_ready_begin")
@@ -2331,13 +2496,24 @@ def run_bot(
             )
             return
         _ph("trade_ready_end")
-        _mark_active_job_running(
+        if not _mark_active_job_running(
             profile_id,
             log,
             job=job,
             slot_id=slot_id,
             terminal_path=terminal_path,
-        )
+        ):
+            _ph("active_job_running_mark", "stale")
+            _cleanup_failed_mt5_session(
+                job,
+                log,
+                terminal_path,
+                slot_dir,
+                profile_id,
+                slot_id,
+                reason="active_job_cancelled_during_bootstrap",
+            )
+            return
 
     stop_hb = threading.Event()
     worker_exec_bridge_thread: threading.Thread | None = None

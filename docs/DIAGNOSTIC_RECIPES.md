@@ -163,28 +163,28 @@ ls engineer/slots/<id>/Files/Logs/
 
 ---
 
-## Sổ tay 5 — Verification phase failure (`verification phase failure`)
+## Sổ tay 5 — START_BOT login failure
 
 **Mẫu nhật ký**:
 ```json
-{"level":"WARNING","logger":"runner.control_plane.verification","message":"verification phase failure",
- "phase":"mt5_login_failed","account_login":"5205028","mt5_last_error":"..."}
+{"level":"ERROR","message":"[START_BOT] login failed",
+ "reason":"mt5_verify_failed","account_login":"5205028","slot_id":"slot_03"}
 ```
 
-**Bảng mã theo `phase`**:
-| Phase | Nguyên nhân | Cách xử lý |
+**Bảng mã theo `reason`**:
+| Reason | Nguyên nhân | Cách xử lý |
 |---|---|---|
 | `mt5_dirty_credential_state` | Slot có credential cũ kẹt | `recycle_slots --slot <id>` |
 | `mt5_initialize_failed` | MT5 chưa chạy, IPC không dùng được | Đọc `mt5_last_error` để xem mã MT5; thường (-10004) là hết thời gian chờ |
 | `mt5_login_failed` | Sai tên đăng nhập / mật khẩu / máy chủ hoặc môi giới khóa | Kiểm tra thông tin đăng nhập ở máy chủ; thử đăng nhập tay |
 | `verify_login_failed` | Đăng nhập OK nhưng `account_info()` trả None | Mạng không ổn; thử lại sau 30 giây |
-| `template_terminal_lock_timeout` | Slot mẫu đang dùng cho xác minh khác | Đợi hoặc tăng `template_terminal_lock_timeout_sec` |
-| `verification_hard_timeout` | Quá hạn | Tăng `RUNNER_VERIFICATION_HARD_TIMEOUT_SEC` |
+| `fatal_login_error` | START_BOT không xác nhận được tài khoản trong slot thật | Đọc log slot/account, kiểm tra credential và broker server |
 
 **Các bước xử lý**:
-1. Lấy `verification_id` từ nhật ký.
-2. Mở tệp theo dõi: `engineer/storage/control_plane/verifications/<id>.json` — chứa toàn bộ lịch sử các bước.
-3. Tái hiện: `python -m runner.app.template_verification_worker --account-id <id>` (chỉ trên môi trường dev).
+1. Lấy `command_id`, `deployment_id`, `account_login`, `slot_id` từ nhật ký.
+2. Mở `runner/logs/slots/slot_<id>.log` và `runner/logs/accounts/<login>.log`.
+3. Kiểm tra native MT5 log trong `engineer/slots/<slot>/logs`.
+4. Sau khi STOP/cleanup, xác nhận slot quay về `READY`.
 
 ---
 
@@ -252,8 +252,7 @@ cat runner/logs/*.log | jq 'select(.command_id == "<id>")' | sort -k 'ts'
 | `runner.command_channel.listener_api` | `runner/logs/orchestrator.log` | API HTTP nhận lệnh |
 | `runner.audit.commands` | `runner/logs/audit/commands.log` | **Kiểm toán** mọi lệnh từ máy chủ (90 ngày) |
 | `runner.control_plane.client` | (theo thành phần) | Máy khách HTTP máy chủ |
-| `runner.control_plane.service` | (theo thành phần) | Tiêu thụ Redis, xác minh, đăng sự kiện lên máy chủ |
-| `runner.control_plane.verification` | (theo thành phần) | Xác minh thông tin đăng nhập tài khoản |
+| `runner.control_plane.service` | (theo thành phần) | Tiêu thụ Redis command, đăng sự kiện lên máy chủ |
 | `runner.mt5_adapter.file_bridge` | (theo thành phần) | Cầu nối IPC với EA MT5 |
 | `runner.mt5_adapter.worker_managed` | (theo thành phần) | Bật slot / đồng bộ / lệnh |
 | `runner.app.worker.bot_runner.*` | `runner/logs/slots/slot_<id>.log` + `runner/logs/accounts/<login>.log` | Vòng đời bot |

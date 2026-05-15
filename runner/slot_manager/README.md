@@ -1,35 +1,35 @@
-# runner/slot_manager - Quản lý vòng đời slot runtime
+﻿# runner/slot_manager - Quáº£n lÃ½ vÃ²ng Ä‘á»i slot runtime
 
-## 1) Nhiệm vụ chính
-`runner/slot_manager` là trung tâm quản lý trạng thái và vòng đời của từng slot MT5 trên node runner.
+## 1) Nhiá»‡m vá»¥ chÃ­nh
+`runner/slot_manager` lÃ  trung tÃ¢m quáº£n lÃ½ tráº¡ng thÃ¡i vÃ  vÃ²ng Ä‘á»i cá»§a tá»«ng slot MT5 trÃªn node runner.
 
-Module này chịu trách nhiệm:
-- Theo dõi và persist trạng thái slot (`EMPTY`, `READY`, `ACTIVE`, `DEGRADED`, `BROKEN`, ...).
-- Chọn slot phù hợp khi nhận `START_BOT`.
-- Điều phối `START_BOT` / `STOP_BOT` / `UPDATE_BOT_CONFIG`.
-- Chuyển tiếp lệnh execution (`PLACE_ORDER`, `CLOSE_ORDER`, `SYNC_STATE`) tới adapter.
-- Đối soát định kỳ để phát hiện tiến trình lỗi và degrade/break slot.
-- Tự động rebuild slot hỏng và auto-recovery MT5 khi đủ điều kiện.
+Module nÃ y chá»‹u trÃ¡ch nhiá»‡m:
+- Theo dÃµi vÃ  persist tráº¡ng thÃ¡i slot (`EMPTY`, `READY`, `ACTIVE`, `DEGRADED`, `BROKEN`, ...).
+- Chá»n slot phÃ¹ há»£p khi nháº­n `START_BOT`.
+- Äiá»u phá»‘i `START_BOT` / `STOP_BOT` / `UPDATE_BOT_CONFIG`.
+- Chuyá»ƒn tiáº¿p lá»‡nh execution (`PLACE_ORDER`, `CLOSE_ORDER`, `SYNC_STATE`) tá»›i adapter.
+- Äá»‘i soÃ¡t Ä‘á»‹nh ká»³ Ä‘á»ƒ phÃ¡t hiá»‡n tiáº¿n trÃ¬nh lá»—i vÃ  degrade/break slot.
+- Tá»± Ä‘á»™ng rebuild slot há»ng vÃ  auto-recovery MT5 khi Ä‘á»§ Ä‘iá»u kiá»‡n.
 
-Nói ngắn gọn: đây là “bộ não trạng thái slot” của runner.
+NÃ³i ngáº¯n gá»n: Ä‘Ã¢y lÃ  â€œbá»™ nÃ£o tráº¡ng thÃ¡i slotâ€ cá»§a runner.
 
-**Giới hạn node:** cấu hình `max_slots` bị **clamp tối đa 10** slot MT5 / một máy Windows (SaaS); muốn nhiều MT5 song song → thêm node runner.
+**Giá»›i háº¡n node:** cáº¥u hÃ¬nh `max_slots` bá»‹ **clamp tá»‘i Ä‘a 10** slot MT5 / má»™t mÃ¡y Windows (SaaS); muá»‘n nhiá»u MT5 song song â†’ thÃªm node runner.
 
-## 2) File chính và vai trò
+## 2) File chÃ­nh vÃ  vai trÃ²
 
 ### `manager.py`
-Lớp `SlotManager` chứa toàn bộ điều phối cho slot:
-- Quản lý danh sách `SlotRuntimeRecord` trong memory + đồng bộ với state store.
-- Dùng `SlotStateMachine` để chuyển trạng thái có kiểm soát.
-- Đăng sự kiện trạng thái (`SLOT_STATE_CHANGED`, `SLOT_DEGRADED`, `SLOT_BROKEN`) và nhật ký runtime.
-- Tạo/duy trì `LocalRiskGuard` theo từng slot cho execution command.
-- Tích hợp:
+Lá»›p `SlotManager` chá»©a toÃ n bá»™ Ä‘iá»u phá»‘i cho slot:
+- Quáº£n lÃ½ danh sÃ¡ch `SlotRuntimeRecord` trong memory + Ä‘á»“ng bá»™ vá»›i state store.
+- DÃ¹ng `SlotStateMachine` Ä‘á»ƒ chuyá»ƒn tráº¡ng thÃ¡i cÃ³ kiá»ƒm soÃ¡t.
+- ÄÄƒng sá»± kiá»‡n tráº¡ng thÃ¡i (`SLOT_STATE_CHANGED`, `SLOT_DEGRADED`, `SLOT_BROKEN`) vÃ  nháº­t kÃ½ runtime.
+- Táº¡o/duy trÃ¬ `LocalRiskGuard` theo tá»«ng slot cho execution command.
+- TÃ­ch há»£p:
   - `RuntimeLauncher` (launch/stop/update runtime)
   - `StateSyncService` (sync state/position)
-  - `MT5TerminalLivenessWatchdog` (đánh giá tình trạng MT5)
-  - `MT5RecoveryCoordinator` (lập kế hoạch/phục hồi MT5).
+  - `MT5TerminalLivenessWatchdog` (Ä‘Ã¡nh giÃ¡ tÃ¬nh tráº¡ng MT5)
+  - `MT5RecoveryCoordinator` (láº­p káº¿ hoáº¡ch/phá»¥c há»“i MT5).
 
-Các API vận hành quan trọng:
+CÃ¡c API váº­n hÃ nh quan trá»ng:
 - `start_bot(command)`
 - `stop_bot(command, keep_sticky=True)`
 - `update_bot_config(command)`
@@ -39,98 +39,95 @@ Các API vận hành quan trọng:
 - `recover_mt5_failures()`
 - `resume_pending_starts()`
 - `resume_pending_recoveries()`
-- `can_run_verification(slot_id, account_id)`
 
 ---
 
 ### `state_store.py`
-Lớp `SlotStateStore` lưu/đọc trạng thái slot trên file JSON:
-- Lưu theo file `slot_xx.json`.
-- Ghi an toàn bằng file tạm + `replace` (giảm rủi ro file hỏng khi ghi dở).
-- Tự bootstrap record mặc định nếu slot chưa có dữ liệu.
-- Hỗ trợ load từng slot, load toàn bộ, và iterate record.
+Lá»›p `SlotStateStore` lÆ°u/Ä‘á»c tráº¡ng thÃ¡i slot trÃªn file JSON:
+- LÆ°u theo file `slot_xx.json`.
+- Ghi an toÃ n báº±ng file táº¡m + `replace` (giáº£m rá»§i ro file há»ng khi ghi dá»Ÿ).
+- Tá»± bootstrap record máº·c Ä‘á»‹nh náº¿u slot chÆ°a cÃ³ dá»¯ liá»‡u.
+- Há»— trá»£ load tá»«ng slot, load toÃ n bá»™, vÃ  iterate record.
 
-Đây là nguồn dữ liệu bền vững để khôi phục trạng thái slot qua lần restart.
+ÄÃ¢y lÃ  nguá»“n dá»¯ liá»‡u bá»n vá»¯ng Ä‘á»ƒ khÃ´i phá»¥c tráº¡ng thÃ¡i slot qua láº§n restart.
 
 ---
 
 ### `__init__.py`
-Export lazy `SlotManager` và `SlotStateStore` để import thống nhất.
+Export lazy `SlotManager` vÃ  `SlotStateStore` Ä‘á»ƒ import thá»‘ng nháº¥t.
 
-## 3) Luồng start bot (cốt lõi)
-1. `start_bot` kiểm tra `CommandType`, bot bị disable hay không, profile runner có đủ năng lực không.
-2. Kiểm tra account đã active chưa (idempotent replay nếu cùng deployment).
-3. Áp dụng quyết định scale VPS (`allow_start_on_this_runner`).
-4. Chọn slot theo ưu tiên:
-   - sticky slot đúng account (và khớp credential nếu có),
-   - slot neutral chưa sticky,
+## 3) Luá»“ng start bot (cá»‘t lÃµi)
+1. `start_bot` kiá»ƒm tra `CommandType`, bot bá»‹ disable hay khÃ´ng, profile runner cÃ³ Ä‘á»§ nÄƒng lá»±c khÃ´ng.
+2. Kiá»ƒm tra account Ä‘Ã£ active chÆ°a (idempotent replay náº¿u cÃ¹ng deployment).
+3. Ãp dá»¥ng quyáº¿t Ä‘á»‹nh scale VPS (`allow_start_on_this_runner`).
+4. Chá»n slot theo Æ°u tiÃªn:
+   - sticky slot Ä‘Ãºng account (vÃ  khá»›p credential náº¿u cÃ³),
+   - slot neutral chÆ°a sticky,
    - slot reusable.
-5. Gắn binding + chuyển slot sang `PREPARING`.
-6. Gọi `RuntimeLauncher.launch_start(...)`.
-7. Nếu launch thành công:
-   - phát `BOT_WORKER_STARTED`,
-   - active slot và watch state sync.
-8. Nếu lỗi:
-   - phát `BOT_START_FAILED` (runtime log),
+5. Gáº¯n binding + chuyá»ƒn slot sang `PREPARING`.
+6. Gá»i `RuntimeLauncher.launch_start(...)`.
+7. Náº¿u launch thÃ nh cÃ´ng:
+   - phÃ¡t `BOT_WORKER_STARTED`,
+   - active slot vÃ  watch state sync.
+8. Náº¿u lá»—i:
+   - phÃ¡t `BOT_START_FAILED` (runtime log),
    - cleanup runtime snapshot/job,
-   - đưa slot về trạng thái an toàn (`READY`/`REBUILDING` tùy ngữ cảnh).
+   - Ä‘Æ°a slot vá» tráº¡ng thÃ¡i an toÃ n (`READY`/`REBUILDING` tÃ¹y ngá»¯ cáº£nh).
 
-## 4) Luồng stop/update/execute
+## 4) Luá»“ng stop/update/execute
 - **`stop_bot`**
-  - Tìm active slot theo account/deployment (có fallback active job).
-  - Chuyển `STOPPING`, phát `BOT_STOP_REQUESTED`.
-  - Gọi launcher stop và unwatch state sync.
-  - Chuyển về `WARM_IDLE` / `IPC_READY` / `READY` tùy cấu hình + metadata.
-  - Phát `BOT_STOPPED`.
-  - Có nhánh idempotent cleanup nếu account không còn active.
+  - TÃ¬m active slot theo account/deployment (cÃ³ fallback active job).
+  - Chuyá»ƒn `STOPPING`, phÃ¡t `BOT_STOP_REQUESTED`.
+  - Gá»i launcher stop vÃ  unwatch state sync.
+  - Chuyá»ƒn vá» `WARM_IDLE` / `IPC_READY` / `READY` tÃ¹y cáº¥u hÃ¬nh + metadata.
+  - PhÃ¡t `BOT_STOPPED`.
+  - CÃ³ nhÃ¡nh idempotent cleanup náº¿u account khÃ´ng cÃ²n active.
 
 - **`update_bot_config`**
-  - Chỉ cho slot active/warm-bound hợp lệ.
-  - Hot-update runtime config không cần stop worker/MT5.
-  - Ghi metadata cập nhật và phát `RUNTIME_LOG` (`BOT_CONFIG_UPDATED`).
+  - Chá»‰ cho slot active/warm-bound há»£p lá»‡.
+  - Hot-update runtime config khÃ´ng cáº§n stop worker/MT5.
+  - Ghi metadata cáº­p nháº­t vÃ  phÃ¡t `RUNTIME_LOG` (`BOT_CONFIG_UPDATED`).
 
 - **`route_execution_command`**
-  - Chỉ nhận khi slot `ACTIVE`.
-  - Chạy `LocalRiskGuard` trước khi gửi lệnh.
-  - Bổ sung `trace_id`, `command_id`, `runtime_owner_token`, `runtime_generation` vào request.
-  - Chuyển tiếp sang adapter (`place/close/sync`) và phát sự kiện kết quả.
+  - Chá»‰ nháº­n khi slot `ACTIVE`.
+  - Cháº¡y `LocalRiskGuard` trÆ°á»›c khi gá»­i lá»‡nh.
+  - Bá»• sung `trace_id`, `command_id`, `runtime_owner_token`, `runtime_generation` vÃ o request.
+  - Chuyá»ƒn tiáº¿p sang adapter (`place/close/sync`) vÃ  phÃ¡t sá»± kiá»‡n káº¿t quáº£.
 
-## 5) Reconcile và tự chữa lỗi
+## 5) Reconcile vÃ  tá»± chá»¯a lá»—i
 - **`reconcile_slots()`**
-  - Kiểm tra worker/adapter/terminal theo slot.
-  - Đánh dấu `DEGRADED` khi lỗi mới phát sinh.
-  - Nếu đã degraded mà lỗi kéo dài -> chuyển `BROKEN`.
+  - Kiá»ƒm tra worker/adapter/terminal theo slot.
+  - ÄÃ¡nh dáº¥u `DEGRADED` khi lá»—i má»›i phÃ¡t sinh.
+  - Náº¿u Ä‘Ã£ degraded mÃ  lá»—i kÃ©o dÃ i -> chuyá»ƒn `BROKEN`.
 
 - **`rebuild_broken_slots()`**
-  - Tự rebuild slot `BROKEN` (trừ một số trường hợp MT5 cần recovery riêng).
+  - Tá»± rebuild slot `BROKEN` (trá»« má»™t sá»‘ trÆ°á»ng há»£p MT5 cáº§n recovery riÃªng).
   - Cleanup runtime + clear binding.
-  - Chuyển `REBUILDING` -> `READY`.
+  - Chuyá»ƒn `REBUILDING` -> `READY`.
 
 - **`recover_mt5_failures()`**
-  - Dựa trên liveness report để quyết định có recycle/recover.
-  - Quản lý ngân sách thử lại, thời gian nguội, siêu dữ liệu lỗi.
-  - Có thể phục hồi về `ACTIVE` nếu MT5/worker/adapter ổn định lại.
-  - Khi quá ngân sách recovery sẽ đưa slot về `BROKEN`.
+  - Dá»±a trÃªn liveness report Ä‘á»ƒ quyáº¿t Ä‘á»‹nh cÃ³ recycle/recover.
+  - Quáº£n lÃ½ ngÃ¢n sÃ¡ch thá»­ láº¡i, thá»i gian nguá»™i, siÃªu dá»¯ liá»‡u lá»—i.
+  - CÃ³ thá»ƒ phá»¥c há»“i vá» `ACTIVE` náº¿u MT5/worker/adapter á»•n Ä‘á»‹nh láº¡i.
+  - Khi quÃ¡ ngÃ¢n sÃ¡ch recovery sáº½ Ä‘Æ°a slot vá» `BROKEN`.
 
-## 6) Cơ chế an toàn quan trọng
-- Chuyển trạng thái đi qua `SlotStateMachine` để tránh nhảy trạng thái sai.
-- Persist state thường xuyên vào file store để chống mất trạng thái khi khởi động lại tiến trình.
-- Gate verification (`can_run_verification`) chặn slot busy/unhealthy/đang cooldown.
-- Sticky account chỉ là affinity lịch sử, không được chặn vô lý slot sạch cho account mới.
-- Risk guard per-slot chống lệnh trade nguy hiểm/lặp lại.
-- Event/runtime log đầy đủ để truy vết nguyên nhân fail/start/stop/recovery.
+## 6) CÆ¡ cháº¿ an toÃ n quan trá»ng
+- Chuyá»ƒn tráº¡ng thÃ¡i Ä‘i qua `SlotStateMachine` Ä‘á»ƒ trÃ¡nh nháº£y tráº¡ng thÃ¡i sai.
+- Persist state thÆ°á»ng xuyÃªn vÃ o file store Ä‘á»ƒ chá»‘ng máº¥t tráº¡ng thÃ¡i khi khá»Ÿi Ä‘á»™ng láº¡i tiáº¿n trÃ¬nh.
+- Sticky account chá»‰ lÃ  affinity lá»‹ch sá»­, khÃ´ng Ä‘Æ°á»£c cháº·n vÃ´ lÃ½ slot sáº¡ch cho account má»›i.
+- Risk guard per-slot chá»‘ng lá»‡nh trade nguy hiá»ƒm/láº·p láº¡i.
+- Event/runtime log Ä‘áº§y Ä‘á»§ Ä‘á»ƒ truy váº¿t nguyÃªn nhÃ¢n fail/start/stop/recovery.
 
-## 7) Checklist onboard nhân viên mới
-1. Đọc `SlotState`/`SlotStateMachine` trong `runner/models` trước.
-2. Đọc `start_bot`, `stop_bot`, `route_execution_command` để nắm flow chính.
-3. Đọc `reconcile_slots`, `rebuild_broken_slots`, `recover_mt5_failures` để hiểu self-healing.
-4. Đọc `state_store.py` để hiểu cơ chế persist và khởi tạo slot mặc định.
-5. Kiểm tra metadata quan trọng trong record:
+## 7) Checklist onboard nhÃ¢n viÃªn má»›i
+1. Äá»c `SlotState`/`SlotStateMachine` trong `runner/models` trÆ°á»›c.
+2. Äá»c `start_bot`, `stop_bot`, `route_execution_command` Ä‘á»ƒ náº¯m flow chÃ­nh.
+3. Äá»c `reconcile_slots`, `rebuild_broken_slots`, `recover_mt5_failures` Ä‘á»ƒ hiá»ƒu self-healing.
+4. Äá»c `state_store.py` Ä‘á»ƒ hiá»ƒu cÆ¡ cháº¿ persist vÃ  khá»Ÿi táº¡o slot máº·c Ä‘á»‹nh.
+5. Kiá»ƒm tra metadata quan trá»ng trong record:
    - `ipc_ready`, `resident_worker_*`
    - `runtime_generation`, `runtime_owner_token_present`
    - `mt5_recovery_*`
-   - `verification_*`
-6. Thực hành: gửi chuỗi START -> PLACE_ORDER -> STOP và đối chiếu event/state theo từng bước.
+6. Thá»±c hÃ nh: gá»­i chuá»—i START -> PLACE_ORDER -> STOP vÃ  Ä‘á»‘i chiáº¿u event/state theo tá»«ng bÆ°á»›c.
 
-## 8) Tóm tắt 1 câu cho training
-`runner/slot_manager` là lớp điều phối trạng thái slot đầu-cuối: chọn slot, chạy/dừng bot, route execution, và tự chữa lỗi để node runner giữ được tính ổn định production.
+## 8) TÃ³m táº¯t 1 cÃ¢u cho training
+`runner/slot_manager` lÃ  lá»›p Ä‘iá»u phá»‘i tráº¡ng thÃ¡i slot Ä‘áº§u-cuá»‘i: chá»n slot, cháº¡y/dá»«ng bot, route execution, vÃ  tá»± chá»¯a lá»—i Ä‘á»ƒ node runner giá»¯ Ä‘Æ°á»£c tÃ­nh á»•n Ä‘á»‹nh production.

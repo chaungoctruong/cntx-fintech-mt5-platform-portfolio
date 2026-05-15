@@ -104,7 +104,7 @@ def prepare_idle_template_for_warm_boot(log, cfg: Any) -> bool:
 
 
 def verify_idle_template_matches_cfg(log, cfg: Any) -> bool:
-    log.info("[IDLE_TEMPLATE_MODE] no standby account verification required")
+    log.info("[IDLE_TEMPLATE_MODE] no standby account login check required")
     return False
 
 

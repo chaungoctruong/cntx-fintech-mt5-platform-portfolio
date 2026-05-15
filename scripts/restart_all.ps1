@@ -37,8 +37,42 @@ function Wait-ServiceRunning([string]$Name, [int]$TimeoutSeconds) {
 
 function Get-RunnerPythonProcess {
     Get-CimInstance Win32_Process -Filter "name='python.exe'" |
-        Where-Object { $_.CommandLine -match "runner\.system_watchdog|runner\.services\.node_control|interactive_verification_guard|runner\.app\.worker\.bootstrap" } |
+        Where-Object { $_.CommandLine -match "runner\.system_watchdog|runner\.services\.node_control|runner\.app\.worker\.bootstrap" } |
         Select-Object ProcessId, CreationDate, CommandLine
+}
+
+function Start-CntxTaskIfNeeded([string]$Name) {
+    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    if (-not $task) { return "missing" }
+    if ($task.State -ne "Running") { Start-ScheduledTask -TaskName $Name }
+    return (Get-ScheduledTask -TaskName $Name).State
+}
+
+function Get-DotEnvValue([string]$Path, [string]$Name) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $pattern = "^\s*$([regex]::Escape($Name))\s*=\s*(.*)\s*$"
+    foreach ($line in Get-Content -LiteralPath $Path) {
+        if ($line -match $pattern) { return $Matches[1].Trim() }
+    }
+    return $null
+}
+
+function Invoke-ProductPreflight {
+    $envPath = Join-Path $RepoRoot ".env"
+    $boot = [double](Get-DotEnvValue $envPath "MT5_BOOT_TIMEOUT_SEC")
+    $logReady = [double](Get-DotEnvValue $envPath "MT5_LOG_READY_TIMEOUT_SEC")
+    $consumers = Get-DotEnvValue $envPath "RUNNER_QUEUE_CONSUMERS"
+    $spawnInterval = Get-DotEnvValue $envPath "MT5_SPAWN_INTERVAL_SEC"
+    if ($boot -le $logReady) {
+        Write-Warning "MT5_BOOT_TIMEOUT_SEC should be greater than MT5_LOG_READY_TIMEOUT_SEC so outer startup does not cut off log readiness."
+    }
+    [pscustomobject]@{
+        EnvPath = $envPath
+        MT5BootTimeoutSec = $boot
+        MT5LogReadyTimeoutSec = $logReady
+        RunnerQueueConsumers = $consumers
+        MT5SpawnIntervalSec = $spawnInterval
+    }
 }
 
 try {
@@ -56,8 +90,20 @@ try {
 
     Write-Section "Preflight"
     $startedAt = Get-Date
+    if (-not $WhatIfPreference) {
+        & (Join-Path $RepoRoot "scripts\install_system_watchdog_nssm.ps1") -ServiceName $ServiceName -RepoRoot $RepoRoot
+    }
     $service = Get-Service -Name $ServiceName -ErrorAction Stop
     [pscustomobject]@{ Time = $startedAt; RepoRoot = $RepoRoot; ServiceName = $service.Name; ServiceStatus = $service.Status; StartType = $service.StartType } | Format-List
+
+    Write-Section "Product Preflight"
+    Invoke-ProductPreflight | Format-List
+
+    Write-Section "Redis Tunnel Guard"
+    if (-not $WhatIfPreference) {
+        [pscustomobject]@{ TaskName = "CntxRedisTunnelGuard"; State = Start-CntxTaskIfNeeded "CntxRedisTunnelGuard" } | Format-List
+        Start-Sleep -Seconds 3
+    }
 
     Write-Section "Restart"
     if ($PSCmdlet.ShouldProcess($ServiceName, "Restart Windows runner service")) {
@@ -69,6 +115,8 @@ try {
 
     Write-Section "Service"
     Get-Service -Name $ServiceName | Select-Object Name, DisplayName, Status, StartType | Format-Table -AutoSize
+    Write-Section "Scheduled Tasks"
+    Get-ScheduledTask -TaskName CntxRedisTunnelGuard -ErrorAction SilentlyContinue | Select-Object TaskName, State | Format-Table -AutoSize
     Write-Section "Runner Python Processes"
     Get-RunnerPythonProcess | Format-List
     Write-Section "MT5 Terminals"
