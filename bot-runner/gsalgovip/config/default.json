@@ -1,0 +1,7 @@
+{
+  "bot_id": "gsalgovip",
+  "version": "0.3.0",
+  "execution_owner": "linux_backend",
+  "windows_role": "catalog_and_execution_stub",
+  "trading_enabled_on_windows": false
+}

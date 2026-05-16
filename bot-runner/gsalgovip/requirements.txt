@@ -1,0 +1,1 @@
+# Catalog-only stub. No Windows runtime dependencies.

@@ -1,0 +1,25 @@
+{
+  "bot_id": "replace_me",
+  "bot_code": "replace_me",
+  "bot_name": "Replace Me",
+  "version": "0.0.0",
+  "runtime_language": "python",
+  "entrypoint": "app.runner_impl:run",
+  "config_path": "config/default.json",
+  "profile_class": "normal",
+  "bot_type": "backend_webhook_signal",
+  "execution_owner": "linux_backend",
+  "windows_role": "mt5_executor_only",
+  "tradingview_webhook_owner": "linux",
+  "requires_executor_slot": true,
+  "strategy_tags": ["tradingview", "backend-owned"],
+  "resource_hints": {
+    "windows_runtime": false,
+    "mt5_launch_required_for_catalog": false,
+    "webhook_server_on_windows": false,
+    "bot_type": "backend_webhook_signal",
+    "execution_owner": "linux_backend",
+    "windows_role": "mt5_executor_only",
+    "requires_executor_slot": true
+  }
+}

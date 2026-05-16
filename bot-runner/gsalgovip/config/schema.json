@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gsalgovip catalog config",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "bot_id": {
+      "const": "gsalgovip"
+    },
+    "version": {
+      "const": "0.3.0"
+    },
+    "execution_owner": {
+      "const": "linux_backend"
+    },
+    "windows_role": {
+      "const": "catalog_and_execution_stub"
+    },
+    "trading_enabled_on_windows": {
+      "const": false
+    }
+  },
+  "required": [
+    "bot_id",
+    "version",
+    "execution_owner",
+    "windows_role",
+    "trading_enabled_on_windows"
+  ]
+}

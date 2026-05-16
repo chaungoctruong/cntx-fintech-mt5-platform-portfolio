@@ -359,6 +359,36 @@ bool WaitValidTick(const string symbol, MqlTick &tick)
    return false;
 }
 
+string UpperText(string value)
+{
+   StringToUpper(value);
+   return value;
+}
+
+bool IsGoldSymbol(const string symbol)
+{
+   string upper = UpperText(symbol);
+   return StringFind(upper, "XAUUSD") == 0 || StringFind(upper, "GOLD") == 0;
+}
+
+string ResolveTradeSymbol(const string requested_symbol)
+{
+   if(StringLen(requested_symbol) > 0 && SymbolSelect(requested_symbol, true))
+      return requested_symbol;
+   if(!IsGoldSymbol(requested_symbol))
+      return "";
+   if(IsGoldSymbol(_Symbol) && SymbolSelect(_Symbol, true))
+      return _Symbol;
+   int total = SymbolsTotal(false);
+   for(int i = 0; i < total; i++)
+   {
+      string candidate = SymbolName(i, false);
+      if(IsGoldSymbol(candidate) && SymbolSelect(candidate, true))
+         return candidate;
+   }
+   return "";
+}
+
 bool IsDistanceUnit(string unit)
 {
    StringToLower(unit);
@@ -412,7 +442,8 @@ bool StopsAreValid(const string side, const double sl, const double tp, const Mq
 
 bool HandlePlaceOrder(const string json, string &reason, string &payload)
 {
-   string symbol = JsonStringValue(json, "symbol", "");
+   string requested_symbol = JsonStringValue(json, "symbol", "");
+   string symbol = ResolveTradeSymbol(requested_symbol);
    string side = JsonStringValue(json, "side", JsonStringValue(json, "type", ""));
    StringToUpper(side);
    double volume = JsonNumberValue(json, "volume", JsonNumberValue(json, "lot", 0.0));
@@ -423,10 +454,16 @@ bool HandlePlaceOrder(const string json, string &reason, string &payload)
    int deviation = (int)JsonLongValue(json, "deviation", 20);
    string comment = JsonStringValue(json, "comment", "CNTX_EABridge");
 
-   if(StringLen(symbol) <= 0)
+   if(StringLen(requested_symbol) <= 0)
    {
       reason = "missing_symbol";
       payload = "{}";
+      return false;
+   }
+   if(StringLen(symbol) <= 0)
+   {
+      reason = IsGoldSymbol(requested_symbol) ? "broker_symbol_not_mapped" : "symbol_not_found";
+      payload = "{\"requested_symbol\":\"" + JsonEscape(requested_symbol) + "\",\"chart_symbol\":\"" + JsonEscape(_Symbol) + "\",\"server\":\"" + JsonEscape(AccountInfoString(ACCOUNT_SERVER)) + "\"}";
       return false;
    }
    if(volume <= 0.0)
@@ -445,7 +482,7 @@ bool HandlePlaceOrder(const string json, string &reason, string &payload)
     if(!WaitValidTick(symbol, tick))
     {
        reason = "no_valid_tick";
-       payload = "{\"preflight\":" + TradePreflightJson(tick, 0.0, 0, 0, 0) + "}";
+       payload = "{\"requested_symbol\":\"" + JsonEscape(requested_symbol) + "\",\"symbol\":\"" + JsonEscape(symbol) + "\",\"preflight\":" + TradePreflightJson(tick, 0.0, 0, 0, 0) + "}";
        return false;
     }
     double point = SymbolInfoDouble(symbol, SYMBOL_POINT);
@@ -484,7 +521,7 @@ bool HandlePlaceOrder(const string json, string &reason, string &payload)
    if(!check_ok || !CheckRetcodeAccepted(check.retcode))
    {
       reason = check_ok ? "order_check_rejected" : "order_check_failed";
-      payload = "{\"check\":" + TradeCheckJson(check) + ",\"preflight\":" + TradePreflightJson(tick, point, digits, stops_level, freeze_level) + "}";
+      payload = "{\"requested_symbol\":\"" + JsonEscape(requested_symbol) + "\",\"symbol\":\"" + JsonEscape(symbol) + "\",\"check\":" + TradeCheckJson(check) + ",\"preflight\":" + TradePreflightJson(tick, point, digits, stops_level, freeze_level) + "}";
       return false;
    }
 
@@ -496,7 +533,7 @@ bool HandlePlaceOrder(const string json, string &reason, string &payload)
       if(position_id == 0 && result.order > 0)
          position_id = (ulong)result.order;
    }
-    payload = "{\"result\":" + TradeResultJson(result) + ",\"position_id\":" + IntegerToString((long)position_id) + ",\"position\":" + IntegerToString((long)position_id) + ",\"ticket\":" + IntegerToString((long)position_id) + ",\"preflight\":" + TradePreflightJson(tick, point, digits, stops_level, freeze_level) + "}";
+    payload = "{\"result\":" + TradeResultJson(result) + ",\"requested_symbol\":\"" + JsonEscape(requested_symbol) + "\",\"symbol\":\"" + JsonEscape(symbol) + "\",\"position_id\":" + IntegerToString((long)position_id) + ",\"position\":" + IntegerToString((long)position_id) + ",\"ticket\":" + IntegerToString((long)position_id) + ",\"preflight\":" + TradePreflightJson(tick, point, digits, stops_level, freeze_level) + "}";
    if(!sent)
    {
       reason = "order_send_failed";

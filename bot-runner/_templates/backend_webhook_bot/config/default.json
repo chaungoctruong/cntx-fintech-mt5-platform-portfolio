@@ -1,0 +1,7 @@
+{
+  "bot_id": "replace_me",
+  "execution_owner": "linux_backend",
+  "windows_role": "mt5_executor_only",
+  "requires_executor_slot": true,
+  "trading_enabled_on_windows": false
+}

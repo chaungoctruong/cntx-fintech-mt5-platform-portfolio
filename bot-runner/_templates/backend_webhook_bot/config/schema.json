@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Backend webhook bot catalog stub",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "bot_id": {
+      "type": "string"
+    },
+    "execution_owner": {
+      "const": "linux_backend"
+    },
+    "windows_role": {
+      "const": "mt5_executor_only"
+    },
+    "requires_executor_slot": {
+      "const": true
+    },
+    "trading_enabled_on_windows": {
+      "const": false
+    }
+  },
+  "required": ["bot_id", "execution_owner", "windows_role", "requires_executor_slot"]
+}

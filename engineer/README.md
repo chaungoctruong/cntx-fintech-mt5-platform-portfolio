@@ -1,51 +1,110 @@
-# Engineer runtime wrappers
+# Engineer Runtime: Template và Slot
 
-**Trạng thái:** bề mặt runtime **đang dùng** — thư mục này được worker Windows load trực tiếp. Không coi mọi thư mục con là dữ liệu thử nghiệm có thể xóa tùy tiện.
+Thư mục `engineer/` chỉ dùng để lưu **template MT5 gốc** và **slot MT5 production** cho Windows runner. Khi scale thêm node, nhân viên hoặc agent chỉ cần bám theo hai phần này.
 
-## Thuộc về sản phẩm gì
+## 1. Template
 
-Mỗi bot production cần một **wrapper** nhỏ dưới `engineer/<bot_code>/` để `START_BOT` resolve `strategy_id` hoặc `bot_code`. Logic chiến lược thật nằm ở package bot ngoài repo runner (đường dẫn triển khai do tổ chức quy định).
-
-Cấu trúc wrapper tối thiểu:
+Đường dẫn chính:
 
 ```text
-engineer/<bot_code>/src/app/bootstrap.py
-engineer/<bot_code>/src/app/runner_impl.py
+engineer/templates/templates
 ```
 
-## Quy tắc bắt buộc
+Template là bản MT5 gốc để clone ra các slot. Không chạy user thật trực tiếp trong template.
 
-- **Không** xóa các file wrapper đang được liệt kê inventory khi “dọn dẹp”.  
-- **Không** nhét logic chiến lược đầy đủ vào wrapper — chỉ bootstrap / định tuyến.  
-- **Không** đặt mật khẩu, token, API key, `.env`, hay vật liệu DPAPI trong `engineer/`.  
-- **Không** clone `templates/verify-*` làm wrapper bot runtime.  
-- **Không** dùng thư mục này để bypass slot lock, khớp login account, hay guard START.
-
-## Inventory hiện tại (ví dụ)
+Template bắt buộc phải có:
 
 ```text
-gsalgo_mt5_bot
-  package bot thật: do triển khai cấu hình (thường dưới thư mục bot-trading riêng)
-  required by: START_BOT cho GsAlgo
+engineer/templates/templates/terminal64.exe
+engineer/templates/templates/Config/servers.dat
 ```
 
-Cập nhật inventory khi thêm/bớt bot wrapper.
+Quy tắc:
 
-## Kiểm tra trước khi xóa / di chuyển
+- Chỉ dùng template để làm nguồn clone slot.
+- Không đăng nhập tài khoản user thật trong template.
+- Không bật bot trong template.
+- Không xóa `Config/servers.dat`, vì thiếu file này MT5 có thể không tìm được broker/server.
+- Khi cần cập nhật broker/server, mở template để cấu hình xong rồi mới đồng bộ lại slot theo runbook vận hành.
 
-Từ thư mục gốc repo (có venv đã cài dependency runner):
+## 2. Slot
+
+Đường dẫn chính:
+
+```text
+engineer/slots
+```
+
+Mỗi slot là một bản MT5 riêng cho một user/bot runtime.
+
+Node production hiện dùng tối đa 10 slot:
+
+```text
+slot_01
+slot_02
+slot_03
+slot_04
+slot_05
+slot_06
+slot_07
+slot_08
+slot_09
+slot_10
+```
+
+Quy tắc:
+
+- Mỗi user đang chạy bot chỉ được giữ một slot active.
+- Không copy, xóa, đổi tên slot khi runner đang chạy.
+- Không dùng chung một thư mục slot cho nhiều user.
+- Khi user tắt bot, runner phải cleanup đúng slot đó và trả slot về trạng thái sẵn sàng.
+- Không tạo slot ngoài giới hạn node nếu backend đang cấu hình node 10 slot.
+
+## 3. Bootstrap node mới
+
+Sau khi pull code về VPS mới và sửa `.env` cho đúng runner mới, chạy:
 
 ```powershell
-.\.venv\Scripts\python.exe -c "from runner.app.engine_loader import get_available_bot_codes; print(get_available_bot_codes())"
+cd C:\cntxlab-windows-runner-v1\hethongwindownsmt5
+.\scripts\bootstrap_new_node.ps1 -SlotCount 10
 ```
 
-Nếu bot còn được Linux/backend gọi, `bot_code` tương ứng phải còn xuất hiện trong danh sách.
+Script này sẽ:
 
-## Đọc thêm (trong repo này)
+- kiểm tra template;
+- tạo slot thiếu từ template;
+- compile EA Bridge nếu đủ MetaEditor;
+- cài và start runner service.
 
-- [README.md](../README.md) — tổng quan sản phẩm Windows runner.  
-- [runner/README.md](../runner/README.md) — luồng lệnh và module `runner/`.  
-- [docs/DOCS_INDEX.md](../docs/DOCS_INDEX.md) — mục lục runbook và kiến trúc.  
-- [runner/app/worker/bot_runner/run_main_flow/README.md](../runner/app/worker/bot_runner/run_main_flow/README.md) — map luồng START_BOT.
+Nếu VPS mới bị popup trắng/Open Account vì broker server list chưa sẵn sàng, chạy một lần trước bootstrap:
 
-*Tài liệu contract wrapper từng có thể nằm ở path khác trong monorepo; nếu không thấy file trong `docs/` của repo này, làm theo quy trình nội bộ tổ chức.*
+```powershell
+.\engineer\prepare_template_first_run.ps1 -Server "Exness-MT5Trial17"
+```
+
+Script này chỉ chuẩn bị template và tạo marker `.cntx_template_prepared`; không dùng user thật và không chạy lại nếu đã có marker, trừ khi thêm `-Force`.
+
+## 4. Kiểm tra sau khi tạo node
+
+Kỳ vọng:
+
+```text
+10 slot sẵn sàng
+0 slot broken
+0 command pending
+0 event retry pending
+```
+
+Kiểm tra nhanh:
+
+```powershell
+Get-Service CntxRunnerCluster
+python -c "from runner.monitoring.runner_metrics import collect_runner_metrics; import json; print(json.dumps(collect_runner_metrics(), indent=2, default=str))"
+```
+
+## 5. Không được làm
+
+- Không lưu password, API key, Redis password, token trong `engineer/`.
+- Không đưa lại logic verification cũ vào template hoặc slot.
+- Không đăng nhập user trực tiếp bằng tay trong slot production nếu runner đang quản lý slot đó.
+- Không chỉnh template/slot khi đang có MT5 terminal thuộc `engineer/slots` chạy.
