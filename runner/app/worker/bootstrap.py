@@ -60,6 +60,17 @@ except Exception:
     _snapshot_spec.loader.exec_module(_snapshot_module)
     peek_snapshot_metadata = _snapshot_module.peek_snapshot_metadata
 
+try:
+    from worker.bot_runner.active_job_owner import (
+        active_job_pid_matches_current_process,
+        preserve_launcher_pid_on_foreign_update,
+    )
+except Exception:
+    from runner.app.worker.bot_runner.active_job_owner import (
+        active_job_pid_matches_current_process,
+        preserve_launcher_pid_on_foreign_update,
+    )
+
 
 def _read_job(path: Path) -> dict:
     with open(path, "r", encoding="utf-8") as f:
@@ -102,7 +113,7 @@ def _release_active_job_if_our_pid(profile_id: str, slot_id: str, env: RunnerEnv
             )
             return
         rec = data.get("pid")
-        if rec is not None and int(rec) != my_pid:
+        if not active_job_pid_matches_current_process(data, my_pid=my_pid):
             log.warning(
                 "[RUNTIME] phase=ownership_release result=skip reason=foreign_owner profile_id=%s slot_id=%s my_pid=%s recorded_pid=%s",
                 profile_id,
@@ -177,15 +188,24 @@ def _acquire_active_job_ownership_if_eligible(profile_id: str, slot_id: str, env
             my_pid,
         )
         return
-    if rec_int > 0 and rec_int != my_pid:
+    if rec_int > 0 and not active_job_pid_matches_current_process(data, my_pid=my_pid):
         return
+    foreign_owner = bool(rec_int > 0 and rec_int != my_pid)
     if my_token and not recorded_token:
         data["runtime_owner_token"] = my_token
     if my_generation and not data.get("runtime_generation"):
         data["runtime_generation"] = my_generation
-    data["pid"] = my_pid
-    data["worker_pid"] = my_pid
-    data["launcher_pid"] = my_pid
+    if foreign_owner:
+        preserve_launcher_pid_on_foreign_update(
+            data,
+            my_pid=my_pid,
+            recorded_pid=rec_int,
+            foreign_owner=True,
+        )
+    else:
+        data["pid"] = my_pid
+        data["worker_pid"] = my_pid
+        data["launcher_pid"] = my_pid
     data["slot_id"] = slot_id
     data["spawn_pending"] = False
     data["runtime_state"] = "bootstrapping"

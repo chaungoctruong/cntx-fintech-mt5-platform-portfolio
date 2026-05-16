@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
+try:
+    import psutil
+except Exception:  # pragma: no cover - psutil is a runtime dependency, but keep a safe fallback.
+    psutil = None
+
 
 INTERACTIVE_BOOTSTRAP_STATES = {
     "bootstrapping",
@@ -13,6 +18,67 @@ INTERACTIVE_BOOTSTRAP_STATES = {
     "spawn_pending_attached_terminal",
     "starting_from_prepared",
 }
+
+
+def _pid(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except Exception:
+        return 0
+
+
+def _parent_pid(pid: int) -> int:
+    pid_int = _pid(pid)
+    if pid_int <= 0:
+        return 0
+    if psutil is not None:
+        try:
+            return int(psutil.Process(pid_int).ppid() or 0)
+        except Exception:
+            return 0
+    return 0
+
+
+def _is_direct_child_pid(*, child_pid: int, parent_pid: int) -> bool:
+    child_pid_int = _pid(child_pid)
+    parent_pid_int = _pid(parent_pid)
+    if child_pid_int <= 0 or parent_pid_int <= 0 or child_pid_int == parent_pid_int:
+        return False
+    return _parent_pid(child_pid_int) == parent_pid_int
+
+
+def active_job_pid_matches_current_process(data: dict[str, Any], *, my_pid: int) -> bool:
+    """Return whether the current worker matches the active-job owner PID.
+
+    On Windows Python 3.14 venvs, ``.venv\\Scripts\\python.exe`` is a launcher
+    process that stays alive while the real interpreter runs as its child. The
+    orchestrator records the launcher PID from ``Popen.pid``; worker code sees
+    the child PID from ``os.getpid()``. Treat that direct child as the same
+    runtime owner, while still preserving the launcher PID for process-tree stop.
+    """
+    my_pid_int = _pid(my_pid)
+    if my_pid_int <= 0:
+        return False
+
+    recorded_pid_int = _pid(data.get("pid"))
+    runtime_worker_pid_int = _pid(data.get("runtime_worker_pid"))
+    worker_pid_int = _pid(data.get("worker_pid"))
+    launcher_pid_int = _pid(data.get("launcher_pid")) or recorded_pid_int
+
+    if recorded_pid_int <= 0 and runtime_worker_pid_int <= 0 and worker_pid_int <= 0 and launcher_pid_int <= 0:
+        return True
+    if my_pid_int in {recorded_pid_int, runtime_worker_pid_int, worker_pid_int, launcher_pid_int}:
+        return True
+    if _is_direct_child_pid(child_pid=my_pid_int, parent_pid=recorded_pid_int):
+        return True
+    if launcher_pid_int != recorded_pid_int and _is_direct_child_pid(child_pid=my_pid_int, parent_pid=launcher_pid_int):
+        return True
+    if worker_pid_int not in {recorded_pid_int, launcher_pid_int} and _is_direct_child_pid(
+        child_pid=my_pid_int,
+        parent_pid=worker_pid_int,
+    ):
+        return True
+    return False
 
 
 def _slot_key(value: Any) -> str:
@@ -47,10 +113,7 @@ def can_update_active_job_from_worker(
     running/fatal without stealing the launcher PID used for process-tree stop.
     """
     recorded_pid = data.get("pid")
-    try:
-        recorded_pid_int = int(recorded_pid) if recorded_pid is not None else 0
-    except Exception:
-        recorded_pid_int = 0
+    recorded_pid_int = _pid(recorded_pid)
 
     recorded_token = _owner_token(data.get("runtime_owner_token"))
     supplied_token = _owner_token(runtime_owner_token)
@@ -64,8 +127,9 @@ def can_update_active_job_from_worker(
     if recorded_generation > 0 and supplied_generation > 0 and recorded_generation != supplied_generation:
         return False, recorded_pid_int, True
 
-    if recorded_pid_int <= 0 or recorded_pid_int == int(my_pid or 0):
-        return True, recorded_pid_int, False
+    my_pid_int = _pid(my_pid)
+    if active_job_pid_matches_current_process(data, my_pid=my_pid_int):
+        return True, recorded_pid_int, bool(recorded_pid_int > 0 and recorded_pid_int != my_pid_int)
 
     data_profile = str(data.get("profile_id") or profile_id or "").strip()
     if profile_id and data_profile and data_profile != profile_id:
@@ -97,3 +161,4 @@ def preserve_launcher_pid_on_foreign_update(
         return
     data.setdefault("launcher_pid", recorded_pid)
     data["runtime_worker_pid"] = int(my_pid or 0)
+    data["worker_pid"] = int(my_pid or 0)

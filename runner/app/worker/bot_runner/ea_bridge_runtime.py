@@ -33,6 +33,11 @@ except Exception:
         write_json_atomic,
     )
 
+try:
+    from .active_job_owner import active_job_pid_matches_current_process
+except Exception:
+    from runner.app.worker.bot_runner.active_job_owner import active_job_pid_matches_current_process
+
 
 EA_NAME = "CNTX_EABridge_Lab"
 EA_RELATIVE = Path("MQL5") / "Experts" / "CNTX" / f"{EA_NAME}.mq5"
@@ -227,6 +232,23 @@ def _bridge_roots(slot_dir: str, bridge_id: str) -> list[Path]:
     return deduped
 
 
+def _cleanup_bridge_runtime_artifacts(root: Path, log) -> None:
+    for name in ("heartbeat.json", "init_seen.json", "init_ready.json"):
+        try:
+            (root / name).unlink(missing_ok=True)
+        except Exception as exc:
+            log.debug("[EA_BRIDGE] runtime artifact cleanup skipped path=%s err=%s", root / name, exc)
+    for subdir in ("requests", "responses"):
+        path = root / subdir
+        if not path.is_dir():
+            continue
+        for artifact in path.glob("*.json*"):
+            try:
+                artifact.unlink(missing_ok=True)
+            except Exception as exc:
+                log.debug("[EA_BRIDGE] runtime artifact cleanup skipped path=%s err=%s", artifact, exc)
+
+
 def _redact_log_tail(text: str) -> str:
     text = re.sub(r"(?i)(password\s*[:=]\s*)\S+", r"\1***redacted***", text or "")
     text = re.sub(r"'(\d{2})\d{3,}(\d{2})'", r"'\1***\2'", text)
@@ -314,6 +336,7 @@ def prepare_ea_bridge_slot(
             _upsert_terminal_experts_enabled(terminal_ini)
     roots = _bridge_roots(str(slot), bridge_id)
     for root in roots:
+        _cleanup_bridge_runtime_artifacts(root, log)
         (root / "requests").mkdir(parents=True, exist_ok=True)
         (root / "responses").mkdir(parents=True, exist_ok=True)
     log.info(
@@ -368,6 +391,75 @@ def _snapshot_from_heartbeat(
     }
 
 
+def check_ea_bridge_ready_once(
+    *,
+    env: RunnerEnv,
+    slot_dir: str,
+    slot_id: str,
+    account_id: str,
+    expected_login: int | str,
+    expected_server: str,
+    deployment_id: str = "",
+    runtime_owner_token: str = "",
+    runtime_generation: object = None,
+    terminal_path: str = "",
+    min_mtime: float = 0.0,
+    log=None,
+) -> tuple[bool, str]:
+    bridge_id = bridge_id_for_slot(slot_id)
+    heartbeat_paths = [root / "heartbeat.json" for root in _bridge_roots(slot_dir, bridge_id)]
+    expected_login_text = str(int(expected_login or 0)) if str(expected_login or "").strip() else ""
+    expected_server_text = str(expected_server or "").strip().lower()
+    last_reason = "heartbeat_missing"
+    for heartbeat_path in heartbeat_paths:
+        try:
+            if not heartbeat_path.is_file():
+                continue
+            try:
+                heartbeat_mtime = heartbeat_path.stat().st_mtime
+            except OSError:
+                heartbeat_mtime = 0.0
+            if min_mtime > 0 and heartbeat_mtime + 0.001 < min_mtime:
+                last_reason = "heartbeat_stale"
+                continue
+            heartbeat = read_json(heartbeat_path)
+            account = dict(heartbeat.get("account") or {})
+            current_login = str(int(account.get("login") or 0)) if account.get("login") else ""
+            current_server = str(account.get("server") or "").strip().lower()
+            if expected_login_text and current_login != expected_login_text:
+                last_reason = "account_login_mismatch"
+            elif expected_server_text and current_server != expected_server_text:
+                last_reason = "account_server_mismatch"
+            elif not bool(account.get("terminal_connected")):
+                last_reason = "terminal_not_connected"
+            elif not bool(account.get("mql_trade_allowed")):
+                last_reason = "mql_trade_not_allowed"
+            else:
+                snapshot = _snapshot_from_heartbeat(
+                    heartbeat,
+                    slot_id=slot_id,
+                    account_id=account_id,
+                    deployment_id=deployment_id,
+                    runtime_owner_token=runtime_owner_token,
+                    runtime_generation=runtime_generation,
+                    terminal_path=terminal_path,
+                )
+                write_json_atomic(env.execution_snapshots_dir() / f"{normalize_slot_id(slot_id)}.json", snapshot)
+                if log is not None:
+                    log.info(
+                        "[EA_BRIDGE] ready slot_id=%s bridge_id=%s login=%s server=%s heartbeat=%s source=heartbeat",
+                        slot_id,
+                        bridge_id,
+                        current_login[:2] + "***" + current_login[-2:] if len(current_login) >= 4 else current_login,
+                        account.get("server") or "",
+                        heartbeat_path,
+                    )
+                return True, "ready"
+        except Exception as exc:
+            last_reason = f"heartbeat_read_failed:{exc}"
+    return False, last_reason
+
+
 def wait_for_ea_bridge_ready(
     *,
     env: RunnerEnv,
@@ -386,48 +478,24 @@ def wait_for_ea_bridge_ready(
     heartbeat_paths = [root / "heartbeat.json" for root in _bridge_roots(slot_dir, bridge_id)]
     timeout = max(3.0, float(os.getenv("RUNNER_EA_BRIDGE_READY_TIMEOUT_SEC", "45") or 45))
     deadline = time.monotonic() + timeout
-    expected_login_text = str(int(expected_login or 0)) if str(expected_login or "").strip() else ""
-    expected_server_text = str(expected_server or "").strip().lower()
     last_reason = "heartbeat_missing"
     while time.monotonic() < deadline:
-        for heartbeat_path in heartbeat_paths:
-            try:
-                if not heartbeat_path.is_file():
-                    continue
-                heartbeat = read_json(heartbeat_path)
-                account = dict(heartbeat.get("account") or {})
-                current_login = str(int(account.get("login") or 0)) if account.get("login") else ""
-                current_server = str(account.get("server") or "").strip().lower()
-                if expected_login_text and current_login != expected_login_text:
-                    last_reason = "account_login_mismatch"
-                elif expected_server_text and current_server != expected_server_text:
-                    last_reason = "account_server_mismatch"
-                elif not bool(account.get("terminal_connected")):
-                    last_reason = "terminal_not_connected"
-                elif not bool(account.get("mql_trade_allowed")):
-                    last_reason = "mql_trade_not_allowed"
-                else:
-                    snapshot = _snapshot_from_heartbeat(
-                        heartbeat,
-                        slot_id=slot_id,
-                        account_id=account_id,
-                        deployment_id=deployment_id,
-                        runtime_owner_token=runtime_owner_token,
-                        runtime_generation=runtime_generation,
-                        terminal_path=terminal_path,
-                    )
-                    write_json_atomic(env.execution_snapshots_dir() / f"{normalize_slot_id(slot_id)}.json", snapshot)
-                    log.info(
-                        "[EA_BRIDGE] ready slot_id=%s bridge_id=%s login=%s server=%s heartbeat=%s",
-                        slot_id,
-                        bridge_id,
-                        current_login[:2] + "***" + current_login[-2:] if len(current_login) >= 4 else current_login,
-                        account.get("server") or "",
-                        heartbeat_path,
-                    )
-                    return True
-            except Exception as exc:
-                last_reason = f"heartbeat_read_failed:{exc}"
+        ready, reason = check_ea_bridge_ready_once(
+            env=env,
+            slot_dir=slot_dir,
+            slot_id=slot_id,
+            account_id=account_id,
+            expected_login=expected_login,
+            expected_server=expected_server,
+            deployment_id=deployment_id,
+            runtime_owner_token=runtime_owner_token,
+            runtime_generation=runtime_generation,
+            terminal_path=terminal_path,
+            log=log,
+        )
+        if ready:
+            return True
+        last_reason = reason
         time.sleep(0.25)
     marker_paths = {
         "init_seen": [root / "init_seen.json" for root in _bridge_roots(slot_dir, bridge_id)],
@@ -513,11 +581,7 @@ class EAFileExecutionBridge:
         my_generation = str(self.runtime_generation or "").strip()
         if recorded_generation and my_generation and recorded_generation != my_generation:
             return False
-        try:
-            recorded_pid = int(data.get("pid") or data.get("worker_pid") or 0)
-        except Exception:
-            recorded_pid = 0
-        return recorded_pid <= 0 or recorded_pid == os.getpid()
+        return active_job_pid_matches_current_process(data, my_pid=os.getpid())
 
     def _select_bridge_root(self) -> Path:
         for root in self.bridge_roots:

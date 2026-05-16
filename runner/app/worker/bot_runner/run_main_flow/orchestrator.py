@@ -24,6 +24,7 @@ from ..env_helpers import _runner_env_storage, _warm_inbox_after_detach
 from ..events import _make_error_event, _push_event
 from ..execution_bridge import start_worker_execution_bridge
 from ..ea_bridge_runtime import (
+    check_ea_bridge_ready_once,
     ea_bridge_enabled,
     prepare_ea_bridge_slot,
     start_ea_file_execution_bridge,
@@ -1853,6 +1854,30 @@ def run_bot(
             _ph("mt5_init_begin", "skipped")
             _ph("mt5_init_end", "skipped")
         elif use_ea_bridge:
+            ea_bridge_ready_probe = None
+            if _env_flag("RUNNER_EA_BRIDGE_HEARTBEAT_READY_BEFORE_LOG", True):
+                probe_min_mtime = time.time()
+
+                def ea_bridge_ready_probe() -> tuple[bool, str]:
+                    return check_ea_bridge_ready_once(
+                        env=_runner_env_storage(),
+                        slot_dir=slot_dir,
+                        slot_id=slot_id,
+                        account_id=profile_id,
+                        expected_login=login,
+                        expected_server=server,
+                        deployment_id=str(job.get("deployment_id") or ""),
+                        runtime_owner_token=str(
+                            job.get("runtime_owner_token")
+                            or os.getenv("RUNNER_RUNTIME_OWNER_TOKEN")
+                            or ""
+                        ),
+                        runtime_generation=job.get("runtime_generation") or os.getenv("RUNNER_RUNTIME_GENERATION"),
+                        terminal_path=terminal_path,
+                        min_mtime=probe_min_mtime,
+                        log=log,
+                    )
+
             _ph("mt5_init_begin", "ea_bridge")
             if not _spawn_mt5_for_ea_bridge_and_wait(
                 terminal_path=terminal_path,
@@ -1865,6 +1890,7 @@ def run_bot(
                 server=server,
                 log_ready_login=login,
                 log_ready_server=server,
+                ready_probe=ea_bridge_ready_probe,
             ):
                 err_msg = (
                     "trading_disabled_on_server"

@@ -9,6 +9,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 try:
     import psutil
@@ -1491,6 +1492,7 @@ def _wait_for_terminal_log_ready(
     login: object | None,
     server: str,
     cursor: tuple[Path | None, int],
+    ready_probe: Callable[[], tuple[bool, str]] | None = None,
 ) -> bool:
     if not login or not server:
         return False
@@ -1531,6 +1533,19 @@ def _wait_for_terminal_log_ready(
     poll_index = 0
     last_tail = ""
     while time.monotonic() < deadline:
+        if ready_probe is not None:
+            try:
+                probe_ready, probe_reason = ready_probe()
+            except Exception as exc:
+                probe_ready, probe_reason = False, f"ready_probe_failed:{exc}"
+            if probe_ready:
+                log.info(
+                    "[MT5_INIT] terminal_log_ready bypassed login=%s server=%s ready_source=ea_bridge_heartbeat reason=%s",
+                    login_log,
+                    server_text,
+                    probe_reason,
+                )
+                return True
         snapshot = _read_terminal_log_window(
             slot_dir,
             read_cursor,
@@ -1995,6 +2010,7 @@ def _spawn_mt5_for_ea_bridge_and_wait(
     server: str = "",
     log_ready_login: object | None = None,
     log_ready_server: str = "",
+    ready_probe: Callable[[], tuple[bool, str]] | None = None,
 ) -> bool:
     """Launch MT5 and wait for native log readiness only.
 
@@ -2018,6 +2034,7 @@ def _spawn_mt5_for_ea_bridge_and_wait(
                 login=log_ready_login,
                 server=log_ready_server,
                 cursor=cursor,
+                ready_probe=ready_probe,
             )
         finally:
             if previous_timeout is None:
