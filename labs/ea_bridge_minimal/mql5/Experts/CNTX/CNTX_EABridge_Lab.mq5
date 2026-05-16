@@ -11,6 +11,8 @@ string g_requests;
 string g_responses;
 string g_bridge_id;
 ulong  g_last_heartbeat_ms = 0;
+string g_processed_requests[64];
+int    g_processed_cursor = 0;
 
 string CleanBridgeId(string value)
 {
@@ -108,6 +110,24 @@ bool WriteTextFile(const string path, const string data)
    FileFlush(handle);
    FileClose(handle);
    return true;
+}
+
+bool SeenRequestId(const string request_id)
+{
+   if(StringLen(request_id) <= 0)
+      return false;
+   for(int i = 0; i < ArraySize(g_processed_requests); i++)
+      if(g_processed_requests[i] == request_id)
+         return true;
+   return false;
+}
+
+void RememberRequestId(const string request_id)
+{
+   if(StringLen(request_id) <= 0)
+      return;
+   g_processed_requests[g_processed_cursor % ArraySize(g_processed_requests)] = request_id;
+   g_processed_cursor++;
 }
 
 string JsonStringValue(const string json, const string key, const string fallback = "")
@@ -212,6 +232,37 @@ string AccountSnapshotJson()
       + "}";
 }
 
+string PositionsSnapshotJson()
+{
+   string out = "[";
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+      long type = PositionGetInteger(POSITION_TYPE);
+      if(out != "[")
+         out += ",";
+      out += "{"
+         + "\"ticket\":" + IntegerToString((long)ticket) + ","
+         + "\"position_id\":" + IntegerToString((long)ticket) + ","
+         + "\"position\":" + IntegerToString((long)ticket) + ","
+         + "\"identifier\":" + IntegerToString((long)PositionGetInteger(POSITION_IDENTIFIER)) + ","
+         + "\"symbol\":\"" + JsonEscape(PositionGetString(POSITION_SYMBOL)) + "\","
+         + "\"type\":" + IntegerToString(type) + ","
+         + "\"side\":\"" + (type == POSITION_TYPE_BUY ? "BUY" : "SELL") + "\","
+         + "\"volume\":" + DoubleToString(PositionGetDouble(POSITION_VOLUME), 2) + ","
+         + "\"price_open\":" + DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), 8) + ","
+         + "\"price_current\":" + DoubleToString(PositionGetDouble(POSITION_PRICE_CURRENT), 8) + ","
+         + "\"sl\":" + DoubleToString(PositionGetDouble(POSITION_SL), 8) + ","
+         + "\"tp\":" + DoubleToString(PositionGetDouble(POSITION_TP), 8) + ","
+         + "\"profit\":" + DoubleToString(PositionGetDouble(POSITION_PROFIT), 2) + ","
+         + "\"magic\":" + IntegerToString((long)PositionGetInteger(POSITION_MAGIC))
+         + "}";
+   }
+   return out + "]";
+}
+
 string ResponseJson(const string request_id, const string command_type, const bool accepted, const string reason, const string payload_json)
 {
    return "{"
@@ -244,6 +295,33 @@ bool TradeRetcodeAccepted(const uint retcode)
    return retcode == TRADE_RETCODE_DONE
       || retcode == TRADE_RETCODE_PLACED
       || retcode == TRADE_RETCODE_DONE_PARTIAL;
+}
+
+bool CheckRetcodeAccepted(const uint retcode) { return retcode == 0 || TradeRetcodeAccepted(retcode); }
+
+string TradeCheckJson(const MqlTradeCheckResult &check)
+{
+   return "{"
+      + "\"retcode\":" + IntegerToString((long)check.retcode) + ","
+      + "\"balance\":" + DoubleToString(check.balance, 2) + ","
+      + "\"equity\":" + DoubleToString(check.equity, 2) + ","
+      + "\"margin\":" + DoubleToString(check.margin, 2) + ","
+      + "\"margin_free\":" + DoubleToString(check.margin_free, 2) + ","
+      + "\"comment\":\"" + JsonEscape(check.comment) + "\""
+      + "}";
+}
+
+ENUM_ORDER_TYPE_FILLING ResolveFillingMode(const string symbol)
+{
+   long filling = SymbolInfoInteger(symbol, SYMBOL_FILLING_MODE);
+   long execution = SymbolInfoInteger(symbol, SYMBOL_TRADE_EXEMODE);
+   if((filling & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK)
+      return ORDER_FILLING_FOK;
+   if((filling & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC)
+      return ORDER_FILLING_IOC;
+   if(execution != SYMBOL_TRADE_EXECUTION_MARKET)
+      return ORDER_FILLING_RETURN;
+   return ORDER_FILLING_FOK;
 }
 
 ulong LatestPositionTicket(const string symbol, const long magic)
@@ -302,9 +380,11 @@ double StopPrice(const string side, const double entry_price, const double raw, 
 
 string TradePreflightJson(const MqlTick &tick, const double point, const int digits, const int stops_level, const int freeze_level)
 {
+   double spread_points = point > 0.0 ? (tick.ask - tick.bid) / point : 0.0;
    return "{"
       + "\"bid\":" + DoubleToString(tick.bid, 8) + ","
       + "\"ask\":" + DoubleToString(tick.ask, 8) + ","
+      + "\"spread_points\":" + DoubleToString(spread_points, 1) + ","
       + "\"point\":" + DoubleToString(point, 10) + ","
       + "\"digits\":" + IntegerToString(digits) + ","
       + "\"stops_level\":" + IntegerToString(stops_level) + ","
@@ -394,9 +474,19 @@ bool HandlePlaceOrder(const string json, string &reason, string &payload)
    request.deviation = deviation;
    request.magic = magic;
    request.comment = comment;
-   request.type_filling = ORDER_FILLING_FOK;
+   request.type_filling = ResolveFillingMode(symbol);
    if(sl > 0.0) request.sl = sl;
    if(tp > 0.0) request.tp = tp;
+
+   MqlTradeCheckResult check;
+   ZeroMemory(check);
+   bool check_ok = OrderCheck(request, check);
+   if(!check_ok || !CheckRetcodeAccepted(check.retcode))
+   {
+      reason = check_ok ? "order_check_rejected" : "order_check_failed";
+      payload = "{\"check\":" + TradeCheckJson(check) + ",\"preflight\":" + TradePreflightJson(tick, point, digits, stops_level, freeze_level) + "}";
+      return false;
+   }
 
    bool sent = OrderSend(request, result);
    ulong position_id = 0;
@@ -457,7 +547,17 @@ bool HandleCloseOrder(const string json, string &reason, string &payload)
    request.price = position_type == POSITION_TYPE_BUY ? tick.bid : tick.ask;
    request.deviation = deviation;
    request.comment = JsonStringValue(json, "comment", "CNTX_EABridge close");
-   request.type_filling = ORDER_FILLING_FOK;
+   request.type_filling = ResolveFillingMode(symbol);
+
+   MqlTradeCheckResult check;
+   ZeroMemory(check);
+   bool check_ok = OrderCheck(request, check);
+   if(!check_ok || !CheckRetcodeAccepted(check.retcode))
+   {
+      reason = check_ok ? "order_check_rejected" : "order_check_failed";
+      payload = "{\"check\":" + TradeCheckJson(check) + "}";
+      return false;
+   }
 
    bool sent = OrderSend(request, result);
    payload = "{\"result\":" + TradeResultJson(result) + "}";
@@ -476,6 +576,7 @@ bool WriteHeartbeat()
       + "\"bridge_id\":\"" + JsonEscape(g_bridge_id) + "\","
       + "\"status\":\"alive\","
       + "\"updated_at\":" + IntegerToString((long)TimeLocal()) + ","
+      + "\"positions\":" + PositionsSnapshotJson() + ","
       + "\"account\":" + AccountSnapshotJson()
       + "}";
    bool local_ok = WriteTextFile(PathJoin(g_root, "heartbeat.json"), payload);
@@ -508,6 +609,13 @@ void HandleRequestFile(const string req_name)
    StringToUpper(command_type);
    if(StringLen(request_id) <= 0)
       request_id = StringSubstr(req_name, 0, StringLen(req_name) - 5);
+   if(SeenRequestId(request_id))
+   {
+      string duplicate_resp = ResponseJson(request_id, command_type, false, "duplicate_request", "{}");
+      WriteTextFile(PathJoin(g_responses, request_id + ".json"), duplicate_resp);
+      FileDelete(req_path);
+      return;
+   }
 
    string payload = "{}";
    bool accepted = true;
@@ -515,11 +623,11 @@ void HandleRequestFile(const string req_name)
 
    if(command_type == "PING")
    {
-      payload = "{\"pong\":true,\"account\":" + AccountSnapshotJson() + "}";
+      payload = "{\"pong\":true,\"positions\":" + PositionsSnapshotJson() + ",\"account\":" + AccountSnapshotJson() + "}";
    }
     else if(command_type == "SYNC_STATE" || command_type == "HEALTH")
     {
-       payload = "{\"account\":" + AccountSnapshotJson() + "}";
+       payload = "{\"positions\":" + PositionsSnapshotJson() + ",\"account\":" + AccountSnapshotJson() + "}";
     }
     else if(command_type == "PLACE_ORDER")
     {
@@ -538,6 +646,7 @@ void HandleRequestFile(const string req_name)
 
    string resp = ResponseJson(request_id, command_type, accepted, reason, payload);
    WriteTextFile(PathJoin(g_responses, request_id + ".json"), resp);
+   RememberRequestId(request_id);
    FileDelete(req_path);
 }
 

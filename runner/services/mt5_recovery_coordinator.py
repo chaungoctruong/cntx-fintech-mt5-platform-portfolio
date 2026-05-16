@@ -85,6 +85,7 @@ class MT5RecoveryCoordinator:
         execution_adapter,
         publisher=None,
         state_sync=None,
+        backend_client=None,
         log=None,
         sleeper=time.sleep,
     ) -> None:
@@ -98,6 +99,7 @@ class MT5RecoveryCoordinator:
         self._execution_adapter = execution_adapter
         self._publisher = publisher
         self._state_sync = state_sync
+        self._backend_client = backend_client
         self._log = log
         self._sleep = sleeper
 
@@ -170,6 +172,9 @@ class MT5RecoveryCoordinator:
         non_recoverable = self._non_recoverable_active_job(active_job)
         if non_recoverable:
             return self._blocked(record, plan, non_recoverable)
+        backend_block = self._backend_recovery_block_reason(active_job, plan)
+        if backend_block:
+            return self._blocked(record, plan, backend_block)
 
         self._publish_runtime_log(record, plan, "recovery_started", message="MT5 recovery started")
         handoff_required, target_session_id = self._runtime_launcher.interactive_handoff_decision()
@@ -289,6 +294,29 @@ class MT5RecoveryCoordinator:
         if runtime_state.startswith("fatal_") and not bool(getattr(self._env, "mt5_recover_fatal_runtime_state", False)):
             return "fatal_runtime_state"
         return ""
+
+    def _backend_recovery_block_reason(self, active_job: dict[str, Any], plan: MT5RecoveryPlan) -> str:
+        client = self._backend_client
+        deployment_id = str(plan.deployment_id or active_job.get("deployment_id") or "").strip()
+        if not deployment_id:
+            return "backend_desired_state_missing_deployment"
+        if client is None or not bool(getattr(client, "enabled", False)):
+            return "backend_desired_state_unavailable"
+        try:
+            package = client.fetch_deployment_package(deployment_id)
+        except Exception as exc:
+            return f"backend_desired_state_fetch_failed:{type(exc).__name__}"
+        if isinstance(package.get("data"), dict):
+            package = {**package["data"], **package}
+        deployment = dict(package.get("deployment") or {})
+        states = [
+            str(deployment.get(key) or package.get(key) or "").strip().lower()
+            for key in ("desired_state", "state", "status", "runtime_status")
+        ]
+        if "running" in states:
+            return ""
+        observed = ",".join(state for state in states if state) or "missing"
+        return f"backend_desired_state_not_running:{observed}"
 
     def _apply_pre_stop_updates(self, active_job: dict[str, Any], plan: MT5RecoveryPlan) -> None:
         profile_id = str(active_job.get("profile_id") or active_job.get("account_id") or "").strip()

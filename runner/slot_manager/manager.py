@@ -79,6 +79,7 @@ class SlotManager:
         state_sync: StateSyncService | None = None,
         mt5_liveness: MT5TerminalLivenessWatchdog | None = None,
         mt5_recovery: MT5RecoveryCoordinator | None = None,
+        backend_client=None,
     ) -> None:
         self._env = env
         self._runner_id = runner_id
@@ -101,6 +102,7 @@ class SlotManager:
             execution_adapter=self._execution_adapter,
             publisher=self._publisher,
             state_sync=self._state_sync,
+            backend_client=backend_client,
             log=self._log,
         )
         self._lock = threading.RLock()

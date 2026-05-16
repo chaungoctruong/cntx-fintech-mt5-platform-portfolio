@@ -342,6 +342,8 @@ def _snapshot_from_heartbeat(
     terminal_path: str = "",
 ) -> dict[str, Any]:
     account = dict(heartbeat.get("account") or {})
+    positions = heartbeat.get("positions") if isinstance(heartbeat.get("positions"), list) else []
+    orders = heartbeat.get("orders") if isinstance(heartbeat.get("orders"), list) else []
     return {
         "slot_id": normalize_slot_id(slot_id),
         "account_id": str(account_id or "").strip(),
@@ -353,8 +355,8 @@ def _snapshot_from_heartbeat(
         "terminal_running": True,
         "bridge_available": True,
         "slot_adapter_ready": True,
-        "positions": [],
-        "orders": [],
+        "positions": positions,
+        "orders": orders,
         "account_info": account,
         "terminal_info": {
             "path": str(terminal_path or ""),

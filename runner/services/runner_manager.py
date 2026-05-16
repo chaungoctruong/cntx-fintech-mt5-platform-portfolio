@@ -125,6 +125,7 @@ class RunnerManager:
             publisher=self.publisher,
             log=self.log,
             state_sync=self.state_sync,
+            backend_client=self.backend_client,
         )
         self.heartbeat_agent = HeartbeatAgent(
             self.publisher,
