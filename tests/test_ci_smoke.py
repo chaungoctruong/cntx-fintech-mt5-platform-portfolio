@@ -19,6 +19,7 @@ from runner.app.shared.execution_bridge_files import write_json_atomic
 from runner.models.slot_contract import slot_contract_id, slot_storage_id
 from runner.control_plane.service import RunnerControlPlaneService
 from runner.control_plane.registration import build_runner_registration_payload
+from runner.monitoring.heartbeat import HeartbeatAgent
 from runner.scale_vps_bridge import evaluate_scale_vps
 from runner.schemas.events import EventType
 from runner.tools.print_version import main as print_version_main
@@ -261,6 +262,184 @@ class RunnerCiSmokeTests(unittest.TestCase):
             self.assertEqual(len(submitted), 1)
             self.assertEqual(deliveries[0][1], "dispatched")
             self.assertEqual(deliveries[-1][1], "acknowledged")
+
+    def test_control_plane_dispatches_supported_exness_login_broker(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            env = SimpleNamespace(
+                node_id="runner-win-03",
+                redis_url="redis://127.0.0.1:1/0",
+                runner_command_queue_key="mt5:runner:runner-win-03:commands",
+                storage_dir=Path(tmp_dir),
+                command_execution_timeout_sec=10.0,
+                runner_pool="exness",
+                supported_brokers=["exness"],
+                supported_mt5_servers=["Exness-MT5Trial17"],
+            )
+            deliveries = []
+            submitted = []
+
+            class Backend:
+                enabled = True
+
+                def post_command_delivery(self, command_id, status, *, payload=None):
+                    deliveries.append((command_id, status, dict(payload or {})))
+                    return {}
+
+            class Manager:
+                def submit_and_wait(self, command, *, timeout_sec=None):
+                    submitted.append(command)
+                    return {"accepted": True, "slot_id": "slot-01"}
+
+            service = RunnerControlPlaneService(env, Manager(), backend_client=Backend(), publisher=None)
+            result = service.handle_command_message(
+                {
+                    "command_type": "RESERVE_OR_LOGIN_SLOT",
+                    "command_id": "cmd-exness-ok",
+                    "account": {
+                        "account_id": "acct-exness",
+                        "broker": "Exness",
+                        "server": "Exness-MT5Trial17",
+                    },
+                    "deployment_id": "dep-exness",
+                    "runner_id": "runner-win-03",
+                }
+            )
+
+            self.assertEqual(result.status, "acknowledged")
+            self.assertEqual(len(submitted), 1)
+            self.assertEqual(deliveries[0][1], "dispatched")
+            self.assertEqual(deliveries[-1][1], "acknowledged")
+
+    def test_control_plane_rejects_dbg_login_on_exness_runner(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            env = SimpleNamespace(
+                node_id="runner-win-03",
+                redis_url="redis://127.0.0.1:1/0",
+                runner_command_queue_key="mt5:runner:runner-win-03:commands",
+                storage_dir=Path(tmp_dir),
+                command_execution_timeout_sec=10.0,
+                runner_pool="exness",
+                supported_brokers=["exness"],
+                supported_mt5_servers=["Exness-MT5Trial17"],
+            )
+            deliveries = []
+
+            class Backend:
+                enabled = True
+
+                def post_command_delivery(self, command_id, status, *, payload=None):
+                    deliveries.append((command_id, status, dict(payload or {})))
+                    return {}
+
+            class Manager:
+                def submit_and_wait(self, *args, **kwargs):
+                    raise AssertionError("unsupported broker should not dispatch")
+
+            service = RunnerControlPlaneService(env, Manager(), backend_client=Backend(), publisher=None)
+            result = service.handle_command_message(
+                {
+                    "command_type": "RESERVE_OR_LOGIN_SLOT",
+                    "command_id": "cmd-dbg-on-exness",
+                    "account": {
+                        "account_id": "acct-dbg",
+                        "broker": "DBG Markets",
+                        "server": "DBGMarkets-Live",
+                    },
+                    "deployment_id": "dep-dbg",
+                    "runner_id": "runner-win-03",
+                }
+            )
+
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.payload["reason"], "broker_not_supported_on_runner")
+            self.assertEqual(deliveries[-1][1], "failed")
+
+    def test_control_plane_does_not_broker_guard_stop_bot(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            env = SimpleNamespace(
+                node_id="runner-win-02",
+                redis_url="redis://127.0.0.1:1/0",
+                runner_command_queue_key="mt5:runner:runner-win-02:commands",
+                storage_dir=Path(tmp_dir),
+                command_execution_timeout_sec=10.0,
+                runner_pool="dbg",
+                supported_brokers=["dbg"],
+                supported_mt5_servers=["DBGMarkets-Live"],
+            )
+            submitted = []
+
+            class Backend:
+                enabled = True
+
+                def post_command_delivery(self, command_id, status, *, payload=None):
+                    return {}
+
+            class Manager:
+                def submit_and_wait(self, command, *, timeout_sec=None):
+                    submitted.append(command)
+                    return {"accepted": True, "slot_id": "slot-01"}
+
+            service = RunnerControlPlaneService(env, Manager(), backend_client=Backend(), publisher=None)
+            result = service.handle_command_message(
+                {
+                    "command_type": "STOP_BOT",
+                    "command_id": "cmd-stop-exness-on-dbg",
+                    "account": {
+                        "account_id": "acct-exness",
+                        "broker": "Exness",
+                        "server": "Exness-MT5Trial17",
+                    },
+                    "deployment_id": "dep-exness",
+                    "runner_id": "runner-win-02",
+                }
+            )
+
+            self.assertEqual(result.status, "acknowledged")
+            self.assertEqual(len(submitted), 1)
+
+    def test_heartbeat_includes_broker_capabilities_and_slot_metadata(self) -> None:
+        env = SimpleNamespace(
+            runner_pool="dbg",
+            supported_brokers=["dbg"],
+            supported_mt5_servers=["DBGMarkets-Live"],
+        )
+        events = []
+
+        class Publisher:
+            def __init__(self):
+                self.agent = None
+
+            def publish_async(self, event):
+                events.append(event)
+                self.agent._stop.set()
+
+        class SlotManager:
+            def metrics_snapshot(self):
+                return {
+                    "slots_total": 1,
+                    "slot_inventory": [
+                        {"slot_id": "slot-01", "status": "ready"},
+                    ],
+                }
+
+        publisher = Publisher()
+        agent = HeartbeatAgent(
+            publisher,
+            SlotManager(),
+            runner_id="runner-win-02",
+            interval_sec=3.0,
+            capability_provider=lambda: broker_capabilities_payload(env),
+        )
+        publisher.agent = agent
+        agent._run()
+
+        heartbeat = events[-1]
+        self.assertEqual(heartbeat.event_type, EventType.HEARTBEAT)
+        self.assertEqual(heartbeat.payload["runner_pool"], "dbg")
+        self.assertEqual(heartbeat.payload["supported_brokers"], ["dbg"])
+        self.assertEqual(heartbeat.payload["supported_mt5_servers"], ["DBGMarkets-Live"])
+        self.assertEqual(heartbeat.payload["slot_inventory"][0]["runner_pool"], "dbg")
+        self.assertEqual(heartbeat.payload["slot_inventory"][0]["supported_brokers"], ["dbg"])
 
     def test_print_version_cli(self) -> None:
         out = StringIO()

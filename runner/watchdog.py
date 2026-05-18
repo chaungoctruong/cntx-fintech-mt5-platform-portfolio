@@ -75,8 +75,13 @@ def _cluster_python_executable() -> str:
         sys.executable,
     ]
     for candidate in candidates:
-        if candidate and os.path.isfile(candidate):
-            return candidate
+        if not candidate:
+            continue
+        path = candidate
+        if not os.path.isabs(path):
+            path = os.path.join(REPO_ROOT, path)
+        if os.path.isfile(path):
+            return os.path.abspath(path)
     return sys.executable
 
 

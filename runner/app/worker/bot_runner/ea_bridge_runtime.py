@@ -68,7 +68,10 @@ def _repo_root() -> Path:
 def _source_mq5() -> Path:
     configured = str(os.getenv("RUNNER_EA_BRIDGE_SOURCE_MQ5") or "").strip()
     if configured:
-        return Path(configured).resolve()
+        path = Path(configured).expanduser()
+        if not path.is_absolute():
+            path = _repo_root() / path
+        return path.resolve()
     return (_repo_root() / "labs" / "ea_bridge_minimal" / "mql5" / "Experts" / "CNTX" / f"{EA_NAME}.mq5").resolve()
 
 

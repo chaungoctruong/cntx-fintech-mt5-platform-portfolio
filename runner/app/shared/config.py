@@ -530,9 +530,14 @@ class RunnerEnv:
         )
         self.runner_verify_workers_per_broker = max(0, _env_int("RUNNER_VERIFY_WORKERS_PER_BROKER", 0))
         self.runner_interactive_session_required = _env_bool("RUNNER_INTERACTIVE_SESSION_REQUIRED", True)
-        self.template_terminal_path = _env(
-            "RUNNER_TEMPLATE_TERMINAL_PATH",
-            str((Path(self.templates_root).resolve() / "terminal64.exe").resolve()),
+        self.template_terminal_path = str(
+            _resolve_config_path(
+                _env(
+                    "RUNNER_TEMPLATE_TERMINAL_PATH",
+                    str((Path(self.templates_root).resolve() / "terminal64.exe").resolve()),
+                ),
+                Path(self.templates_root).resolve() / "terminal64.exe",
+            )
         )
         self.session_shard_id = current_shard_name(_env("SESSION_SHARD_ID") or _env("CNTX_MT5_SHARD_NAME"))
         self.session_shard_manifest_path = str(default_manifest_path()) if self.session_shard_id else _env("SESSION_SHARD_MANIFEST_PATH")
@@ -621,10 +626,14 @@ class RunnerEnv:
         self.cntx_root = Path(_env("CNTX_ROOT", str(find_project_root()))).resolve()
         worker_python_raw = _env("RUNNER_MT5_WORKER_PYTHON") or _env("RUNNER_WORKER_PYTHON")
         default_worker_python = (self.cntx_root / ".runtime" / "Python312" / "python.exe").resolve()
-        worker_python = Path(worker_python_raw).expanduser().resolve() if worker_python_raw else default_worker_python
+        worker_python = (
+            _resolve_config_path(worker_python_raw, default_worker_python)
+            if worker_python_raw
+            else default_worker_python
+        )
         self.worker_python = str(worker_python if worker_python.exists() else Path(sys.executable).resolve())
         default_bot_trading_root = (find_project_root() / "bot-trading").resolve()
-        self.bot_trading_root = str(Path(_env("BOT_TRADING_ROOT", str(default_bot_trading_root))).expanduser().resolve())
+        self.bot_trading_root = str(_resolve_config_path(_env("BOT_TRADING_ROOT", str(default_bot_trading_root)), default_bot_trading_root))
         self.runner_bot_catalog_enabled = _env_bool("RUNNER_BOT_CATALOG_ENABLED", True)
         # XAU-60 is retired from the product catalog by default. Keep this as a config list so
         # future removals do not require editing the bot package or Linux backend from Windows.
@@ -634,7 +643,7 @@ class RunnerEnv:
         project_root = Path(__file__).resolve().parents[2]
 
         env_storage = _env("RUNNER_STORAGE_DIR")
-        self.storage_dir = Path(env_storage).resolve() if env_storage else (app_dir / "storage").resolve()
+        self.storage_dir = _resolve_config_path(env_storage, app_dir / "storage") if env_storage else (app_dir / "storage").resolve()
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         env_runtime_secrets = _env("RUNNER_RUNTIME_SECRETS_DIR")
         self.runtime_secrets_dir = (
@@ -657,7 +666,7 @@ class RunnerEnv:
         (self.storage_dir / "interactive_launch_responses").mkdir(parents=True, exist_ok=True)
 
         env_logs = _env("RUNNER_LOGS_DIR")
-        self._logs_dir = Path(env_logs).resolve() if env_logs else (project_root / "logs").resolve()
+        self._logs_dir = _resolve_config_path(env_logs, project_root / "logs") if env_logs else (project_root / "logs").resolve()
         self._logs_dir.mkdir(parents=True, exist_ok=True)
         (self._logs_dir / "slots").mkdir(parents=True, exist_ok=True)
 

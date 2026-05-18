@@ -70,8 +70,13 @@ def _python_exe() -> str:
         sys.executable,
     ]
     for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return str(Path(candidate).resolve())
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if not path.is_absolute():
+            path = REPO_ROOT / path
+        if path.is_file():
+            return str(path.resolve())
     return sys.executable
 
 

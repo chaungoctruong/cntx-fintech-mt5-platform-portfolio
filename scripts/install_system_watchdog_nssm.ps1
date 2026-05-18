@@ -19,12 +19,18 @@ function Get-DotEnvValue([string]$Name) {
   return (($line -split "=", 2)[1]).Trim().Trim('"').Trim("'")
 }
 
+function Resolve-RepoPath([string]$PathValue) {
+  if (-not $PathValue) { return "" }
+  if ([System.IO.Path]::IsPathRooted($PathValue)) { return $PathValue }
+  return (Join-Path $repo $PathValue)
+}
+
 if (-not (Test-Path -LiteralPath $nssm)) {
   throw "nssm.exe not found: $nssm"
 }
 $python = @(
-  $env:RUNNER_NODE_PYTHON,
-  (Get-DotEnvValue "RUNNER_NODE_PYTHON"),
+  (Resolve-RepoPath $env:RUNNER_NODE_PYTHON),
+  (Resolve-RepoPath (Get-DotEnvValue "RUNNER_NODE_PYTHON")),
   (Join-Path $repo ".venv\Scripts\python.exe"),
   "C:\Python312\python.exe"
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1

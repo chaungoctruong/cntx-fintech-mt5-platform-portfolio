@@ -20,6 +20,11 @@ function EnvValue([string]$Name) {
     }
     return ""
 }
+function Resolve-RepoPath([string]$PathValue) {
+    if (-not $PathValue) { return "" }
+    if ([System.IO.Path]::IsPathRooted($PathValue)) { return $PathValue }
+    return (Join-Path $RepoRoot $PathValue)
+}
 function Assert-Admin {
     $p = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw "Run from elevated PowerShell." }
@@ -36,14 +41,18 @@ Require-File $EnvPath ".env"
 Require-File (Join-Path $RepoRoot "nssm-2.24\win64\nssm.exe") "nssm.exe"
 $python = EnvValue "RUNNER_NODE_PYTHON"
 if (-not $python) { $python = "C:\Python312\python.exe" }
+$python = Resolve-RepoPath $python
 Require-File $python "RUNNER_NODE_PYTHON"
-$missing = @("RUNNER_ID", "REDIS_URL", "BACKEND_API_KEY", "RUNNER_MAX_SLOTS", "MT5_MAX_INSTANCES", "MAX_SLOTS") | Where-Object { -not (EnvValue $_) }
+$missing = @("REDIS_URL", "BACKEND_API_KEY", "RUNNER_MAX_SLOTS", "MT5_MAX_INSTANCES", "MAX_SLOTS") | Where-Object { -not (EnvValue $_) }
+if (-not (EnvValue "NODE_ID") -and -not (EnvValue "RUNNER_ID")) { $missing += "NODE_ID or RUNNER_ID" }
 if ($missing.Count -gt 0) { throw "Missing required .env keys: $($missing -join ', ')" }
 
 $TemplateRoot = EnvValue "RUNNER_TEMPLATES_ROOT"
 if (-not $TemplateRoot) { $TemplateRoot = Join-Path $RepoRoot "engineer\templates\templates" }
+$TemplateRoot = Resolve-RepoPath $TemplateRoot
 $SlotsRoot = EnvValue "RUNNER_SLOTS_ROOT"
 if (-not $SlotsRoot) { $SlotsRoot = Join-Path $RepoRoot "engineer\slots" }
+$SlotsRoot = Resolve-RepoPath $SlotsRoot
 Require-Dir $TemplateRoot "MT5 template root"
 Require-File (Join-Path $TemplateRoot "terminal64.exe") "MT5 template terminal"
 New-Item -ItemType Directory -Force -Path $SlotsRoot, (Join-Path $RepoRoot "logs\ops") | Out-Null
