@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib import error, parse, request
 
+from runner.app.shared.broker_routing import broker_capabilities_payload
 from runner.app.shared.config import RunnerEnv
 from runner.models.slot_contract import slot_contract_id
 from runner.app.shared.runner_paths import canonical_broker_name
@@ -162,7 +163,7 @@ def _risk_policy(value: Any) -> RiskPolicy:
 
 def _build_command_from_linux_row(raw: dict[str, Any]) -> RunnerCommand:
     payload = _extract_payload(raw)
-    command_type = CommandType(_string(raw.get("command_type") or payload.get("command_type") or ""))
+    command_type = CommandType(_string(raw.get("command_type") or raw.get("cmd_type") or payload.get("command_type") or payload.get("cmd_type") or ""))
     account_id = _string(raw.get("account_id") or payload.get("account_id"))
     broker = _string(payload.get("broker") or raw.get("broker"))
     login = _string(payload.get("login"))
@@ -390,9 +391,15 @@ class LinuxBackendClient:
         account_id = _optional_identifier(event.account_id)
         deployment_id = _optional_identifier(event.deployment_id)
         if event.event_type == EventType.HEARTBEAT:
+            heartbeat_event_payload = dict(event.payload or {})
+            broker_caps = broker_capabilities_payload(self._env)
+            heartbeat_event_payload.update(broker_caps)
+            for item in heartbeat_event_payload.get("slot_inventory") or []:
+                if isinstance(item, dict):
+                    item.update(broker_caps)
             payload = {
                 "runner_id": event.runner_id,
-                "payload": dict(event.payload or {}),
+                "payload": heartbeat_event_payload,
             }
             if event.slot_id:
                 payload["slot_id"] = slot_contract_id(event.slot_id)

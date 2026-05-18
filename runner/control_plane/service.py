@@ -13,6 +13,12 @@ except ImportError:
     redis_lib = None
 
 from runner.app.runner_live_status import policy_target_session_id
+from runner.app.shared.broker_routing import (
+    broker_capabilities_payload,
+    command_broker_key,
+    command_server,
+    runner_supports_command_broker,
+)
 from runner.app.shared.config import RunnerEnv
 from runner.alerts.telegram import TelegramErrorNotifier
 from runner.control_plane.client import LinuxBackendClient, hydrate_start_command, resolve_runner_command
@@ -51,6 +57,7 @@ _IMMEDIATE_BACKEND_EVENT_TYPES = frozenset(
 )
 _BACKEND_INACTIVE_DEPLOYMENT_STATES = frozenset({"stopped", "cancelled", "canceled", "failed"})
 _BACKEND_RELEASED_BINDING_STATES = frozenset({"released", "stopped", "cancelled", "canceled", "failed"})
+_BROKER_GUARDED_COMMAND_TYPES = frozenset({CommandType.START_BOT, CommandType.RESERVE_OR_LOGIN_SLOT})
 
 globals()["_" + "policy_target_session_id"] = policy_target_session_id
 
@@ -593,6 +600,65 @@ class RunnerControlPlaneService:
             payload["error_text"] = error
         return payload
 
+    def _hydrate_account_credentials_for_guard(self, command: RunnerCommand) -> RunnerCommand:
+        if command.command_type != CommandType.RESERVE_OR_LOGIN_SLOT:
+            return command
+        if command.account.broker or command.account.server:
+            return command
+        if not self._backend_client.enabled or not command.account_id:
+            return command
+        bundle = self._backend_client.fetch_account_bundle(command.account_id, timeout_sec=5.0)
+        data = bundle.get("data") if isinstance(bundle.get("data"), dict) else bundle
+        account = dict(data.get("account") or {}) if isinstance(data, dict) else {}
+        login = str(account.get("login") or data.get("login") or command.login or "").strip()
+        password = str(account.get("password") or data.get("password") or command.account.password or "").strip()
+        server = str(account.get("server") or data.get("server") or command.server or "").strip()
+        broker = str(account.get("broker") or data.get("broker") or command.account.broker or "").strip()
+        if not (login or password or server or broker):
+            return command
+        return command.model_copy(
+            update={
+                "account": AccountCredentials(
+                    account_id=command.account_id,
+                    login=login,
+                    password=password,
+                    server=server,
+                    broker=broker,
+                )
+            }
+        )
+
+    def _prepare_command_for_broker_guard(self, command: RunnerCommand) -> RunnerCommand:
+        if command.command_type == CommandType.START_BOT:
+            package_payload = self._backend_client.fetch_deployment_package(command.deployment_id)
+            return hydrate_start_command(command, package_payload)
+        if command.command_type == CommandType.RESERVE_OR_LOGIN_SLOT:
+            return self._hydrate_account_credentials_for_guard(command)
+        return command
+
+    def _broker_reject_payload(self, command: RunnerCommand) -> dict[str, Any]:
+        return {
+            "reason": "broker_not_supported_on_runner",
+            "command_type": command.command_type.value,
+            "command_broker": command_broker_key(command),
+            "command_server": command_server(command),
+            **broker_capabilities_payload(self._env),
+        }
+
+    def _fail_command(
+        self,
+        command: RunnerCommand,
+        reason: str,
+        *,
+        payload: dict[str, Any] | None = None,
+    ) -> DeliveryResult:
+        failed_payload = self._delivery_payload(command, error=reason)
+        failed_payload.update(dict(payload or {}))
+        self._command_store.put(command.command_id, {"status": "failed", "reason": reason, **failed_payload})
+        self._post_command_delivery(command.command_id, "failed", failed_payload)
+        self._emit_failure(command, reason, payload=failed_payload)
+        return DeliveryResult("failed", failed_payload)
+
     def _replayed_delivery_payload(self, command: RunnerCommand, existing: dict[str, Any]) -> dict[str, Any]:
         payload = {
             key: value
@@ -630,7 +696,6 @@ class RunnerControlPlaneService:
             return DeliveryResult("ignored", {"runner_id": self._env.node_id, "reason": "runner_id_mismatch"})
         if command.command_type == CommandType.START_BOT:
             self._release_backend_stopped_deployments("before_start")
-        self._publish_command_trace(command)
 
         existing = self._command_store.get(command.command_id)
         if existing and str(existing.get("status") or "") in {"acknowledged", "failed"}:
@@ -646,6 +711,31 @@ class RunnerControlPlaneService:
                 self._post_command_delivery(command.command_id, "dispatched", payload)
                 return DeliveryResult("dispatched", payload)
 
+        try:
+            command = self._prepare_command_for_broker_guard(command)
+        except Exception as exc:
+            reason = str(exc)
+            failed_payload = self._delivery_payload(command, error=reason)
+            self._command_store.put(command.command_id, {"status": "failed", "reason": reason, **failed_payload})
+            self._post_command_delivery(command.command_id, "failed", failed_payload)
+            self._emit_failure(command, reason, payload=failed_payload)
+            return DeliveryResult("failed", failed_payload)
+
+        if command.command_type in _BROKER_GUARDED_COMMAND_TYPES and not runner_supports_command_broker(command, self._env):
+            reason = "broker_not_supported_on_runner"
+            log.warning(
+                "command rejected broker_not_supported_on_runner command_id=%s command_type=%s command_broker=%s command_server=%s runner_pool=%s supported_brokers=%s supported_mt5_servers=%s",
+                command.command_id,
+                command.command_type.value,
+                command_broker_key(command),
+                command_server(command),
+                getattr(self._env, "runner_pool", ""),
+                getattr(self._env, "supported_brokers", []),
+                getattr(self._env, "supported_mt5_servers", []),
+            )
+            return self._fail_command(command, reason, payload=self._broker_reject_payload(command))
+
+        self._publish_command_trace(command)
         dispatched_payload = self._delivery_payload(command)
         self._command_store.put(command.command_id, {"status": "dispatched", **dispatched_payload})
         try:
@@ -658,9 +748,6 @@ class RunnerControlPlaneService:
             return DeliveryResult("failed", failed_payload)
 
         try:
-            if command.command_type == CommandType.START_BOT:
-                package_payload = self._backend_client.fetch_deployment_package(command.deployment_id)
-                command = hydrate_start_command(command, package_payload)
             result = self._manager.submit_and_wait(command, timeout_sec=self._env.command_execution_timeout_sec)
             acknowledged_payload = self._delivery_payload(command, result=result)
             self._command_store.put(command.command_id, {"status": "acknowledged", **acknowledged_payload})

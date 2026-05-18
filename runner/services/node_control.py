@@ -92,6 +92,12 @@ def main() -> None:
             "node_id": getattr(env, "node_id", None),
         },
     )
+    log.info(
+        "broker routing capability runner_pool=%s supported_brokers=%s supported_mt5_servers=%s",
+        getattr(env, "runner_pool", ""),
+        getattr(env, "supported_brokers", []),
+        getattr(env, "supported_mt5_servers", []),
+    )
 
     # Warm-create per-slot log files for every physical slot directory so
     # operators can `tail -f runner/logs/slots/slot_NN.log` from the moment the

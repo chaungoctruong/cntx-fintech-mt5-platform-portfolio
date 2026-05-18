@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from runner.app.orchestrator.process_manager import ProcessManager
+from runner.app.shared.broker_routing import broker_capabilities_payload
 from runner.app.shared.config import RunnerEnv, load_env, ensure_required_env
 from runner.app.shared.logger import close_logger_handlers, setup_isolated_logger
 from runner.command_channel.local_queue import AccountCommandQueue
@@ -137,6 +138,7 @@ class RunnerManager:
                 enabled=bool(self.env.runner_bot_catalog_enabled),
                 excluded_bots=getattr(self.env, "runner_bot_catalog_excluded_bots", []),
             ),
+            capability_provider=lambda: broker_capabilities_payload(self.env),
         )
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []

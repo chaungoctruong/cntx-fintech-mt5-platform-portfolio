@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from runner.app.shared.broker_routing import normalize_broker_key
+
 try:
     from runner.app.session_shards import current_shard_name, default_manifest_path, shard_slot_ids, shard_target_session_id
 except Exception:
@@ -411,6 +413,15 @@ class RunnerEnv:
 
         self.runner_id = _env("RUNNER_ID", _env("NODE_ID", self.node_id))
         self.runner_broker = _env("RUNNER_BROKER")
+        self.runner_pool = _env("RUNNER_POOL").lower()
+        self.supported_brokers = [normalize_broker_key(item) for item in _env_list("SUPPORTED_BROKERS")]
+        self.supported_mt5_servers = _env_list("SUPPORTED_MT5_SERVERS")
+        logging.getLogger(__name__).info(
+            "broker routing configured runner_pool=%s supported_brokers=%s supported_mt5_servers=%s",
+            self.runner_pool,
+            self.supported_brokers,
+            self.supported_mt5_servers,
+        )
         # RUNNER_MAX_SLOTS is the operator-facing capacity knob. Set
         # RUNNER_NODE_SLOT_CEILING only when this node needs an extra hard cap.
         _requested_max_slots = _env_int("RUNNER_MAX_SLOTS", _env_int("MT5_MAX_INSTANCES", _env_int("MAX_SLOTS", 40)))

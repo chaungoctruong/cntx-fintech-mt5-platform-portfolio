@@ -7,6 +7,7 @@ import threading
 import time
 from typing import Any, Iterable
 
+from runner.app.shared.broker_routing import broker_capabilities_payload, broker_capability_tags
 from runner._version import runner_version_info
 from runner.control_plane.bot_catalog import bot_catalog_payload_fields, discover_bot_catalog
 from runner.models.slot_contract import slot_contract_id, slot_control_plane_state, slot_inventory_entry
@@ -109,6 +110,7 @@ def build_runner_registration_payload(
         excluded_bots=getattr(env, "runner_bot_catalog_excluded_bots", []),
     )
     catalog_fields = bot_catalog_payload_fields(bot_catalog)
+    broker_caps = broker_capabilities_payload(env)
     capabilities = {
         "control_plane_consumer_count": int(env.control_plane_consumer_count),
         "heartbeat_sec": int(env.heartbeat_sec),
@@ -120,7 +122,22 @@ def build_runner_registration_payload(
         "runner_git_sha": version["runner_git_sha"],
         "runner_build_time": version["runner_build_time"],
         **catalog_fields,
+        **broker_caps,
     }
+    capability_tags = list(dict.fromkeys([
+        "windows",
+        "runner-cluster",
+        "mt5",
+        "python",
+        "watchdog",
+        f"profile:{str(runner_profile or '').lower()}",
+        f"version:{version['runner_version']}",
+        *broker_capability_tags(env),
+    ]))
+    for slot in slots:
+        metadata = dict(slot.get("metadata") or {})
+        metadata.update(broker_caps)
+        slot["metadata"] = metadata
     return {
         "runner_id": runner_id,
         "label": str(env.runner_label or runner_id),
@@ -128,15 +145,7 @@ def build_runner_registration_payload(
         "status": _runner_status(scale),
         "supported_profiles": _supported_profiles(runner_profile),
         **catalog_fields,
-        "capability_tags": [
-            "windows",
-            "runner-cluster",
-            "mt5",
-            "python",
-            "watchdog",
-            f"profile:{str(runner_profile or '').lower()}",
-            f"version:{version['runner_version']}",
-        ],
+        "capability_tags": capability_tags,
         "capabilities": capabilities,
         "max_slots": int(env.max_slots),
         "slots": slots,

@@ -17,12 +17,14 @@ class HeartbeatAgent:
         runner_id: str,
         interval_sec: float = 10.0,
         bot_catalog_provider: Callable[[], dict[str, Any]] | None = None,
+        capability_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._publisher = publisher
         self._slot_manager = slot_manager
         self._runner_id = runner_id
         self._interval_sec = max(3.0, float(interval_sec))
         self._bot_catalog_provider = bot_catalog_provider
+        self._capability_provider = capability_provider
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_scale_signature: tuple[bool, bool, bool, str] | None = None
@@ -53,6 +55,17 @@ class HeartbeatAgent:
                     summary["available_bot_names"] = []
                     summary["bot_codes"] = []
                     summary["bot_names"] = []
+            if self._capability_provider is not None:
+                try:
+                    summary = dict(summary)
+                    caps = dict(self._capability_provider() or {})
+                    summary.update(caps)
+                    for item in summary.get("slot_inventory") or []:
+                        if isinstance(item, dict):
+                            item.update(caps)
+                except Exception as exc:
+                    summary = dict(summary)
+                    summary["broker_capabilities_error"] = str(exc)
             self._publish_scale_vps_transition(summary)
             self._publish_mt5_recovery_transition(summary)
             self._publish_event(

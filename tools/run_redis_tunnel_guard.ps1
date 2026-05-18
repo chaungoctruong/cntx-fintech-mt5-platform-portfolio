@@ -18,7 +18,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LogPath) | Out-Nu
 function Write-GuardLog {
     param([string]$Message)
     $ts = (Get-Date).ToString("s")
-    Add-Content -LiteralPath $LogPath -Value "[$ts] $Message"
+    Add-Content -LiteralPath $LogPath -Value "[$ts] $Message" -Encoding UTF8
 }
 
 function Test-LocalRedisPort {
@@ -70,7 +70,10 @@ while ($true) {
         $target
     )
     Write-GuardLog "starting ssh tunnel $forward -> $target"
-    & $SshExe @args 1>> $LogPath 2>&1
+    & $SshExe @args 2>&1 | ForEach-Object {
+        $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" }
+        Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    }
     Write-GuardLog "ssh tunnel exited code=$LASTEXITCODE"
     Start-Sleep -Seconds $CheckIntervalSec
 }

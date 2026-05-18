@@ -6,12 +6,21 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from runner._version import reset_cache_for_tests, runner_version_info
+from runner.app.shared.broker_routing import (
+    broker_capabilities_payload,
+    command_broker_key,
+    runner_supports_command_broker,
+)
 from runner.app.shared.execution_bridge_files import write_json_atomic
 from runner.models.slot_contract import slot_contract_id, slot_storage_id
+from runner.control_plane.service import RunnerControlPlaneService
+from runner.control_plane.registration import build_runner_registration_payload
 from runner.scale_vps_bridge import evaluate_scale_vps
+from runner.schemas.events import EventType
 from runner.tools.print_version import main as print_version_main
 
 
@@ -44,6 +53,214 @@ class RunnerCiSmokeTests(unittest.TestCase):
         self.assertIn("runner_version", encoded)
         self.assertIn("runner_git_sha", encoded)
         self.assertIn("runner_build_time", encoded)
+
+    def test_broker_capability_payload_and_guard(self) -> None:
+        env = SimpleNamespace(
+            runner_pool="dbg",
+            supported_brokers=["dbg"],
+            supported_mt5_servers=["DBGMarkets-Live"],
+        )
+
+        self.assertEqual(broker_capabilities_payload(env)["runner_pool"], "dbg")
+        self.assertEqual(command_broker_key({"payload": {"broker": "Exness"}}), "exness")
+        self.assertFalse(runner_supports_command_broker({"payload": {"broker": "Exness"}}, env))
+        self.assertTrue(
+            runner_supports_command_broker(
+                {"payload": {"broker": "DBG Markets", "server": "DBGMarkets-Live"}},
+                env,
+            )
+        )
+
+    def test_registration_includes_broker_capabilities(self) -> None:
+        env = SimpleNamespace(
+            control_plane_consumer_count=1,
+            heartbeat_sec=10,
+            mt5_auto_recovery_enabled=True,
+            bot_snapshot_sec=0.0,
+            max_slots=2,
+            runner_label="ci-runner",
+            runner_host="ci-host",
+            runner_pool="dbg",
+            supported_brokers=["dbg"],
+            supported_mt5_servers=["DBGMarkets-Live"],
+            bot_trading_root="",
+            runner_bot_catalog_enabled=False,
+            runner_bot_catalog_excluded_bots=[],
+        )
+
+        payload = build_runner_registration_payload(
+            env=env,
+            runner_id="ci-runner",
+            runner_profile="normal",
+            records=[],
+        )
+
+        self.assertEqual(payload["capabilities"]["runner_pool"], "dbg")
+        self.assertEqual(payload["capabilities"]["supported_brokers"], ["dbg"])
+        self.assertEqual(payload["capabilities"]["supported_mt5_servers"], ["DBGMarkets-Live"])
+        self.assertIn("broker:dbg", payload["capability_tags"])
+
+    def test_control_plane_rejects_unsupported_login_broker(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            env = SimpleNamespace(
+                node_id="runner-win-02",
+                redis_url="redis://127.0.0.1:1/0",
+                runner_command_queue_key="mt5:runner:runner-win-02:commands",
+                storage_dir=Path(tmp_dir),
+                command_execution_timeout_sec=10.0,
+                runner_pool="dbg",
+                supported_brokers=["dbg"],
+                supported_mt5_servers=["DBGMarkets-Live"],
+            )
+            deliveries = []
+            events = []
+
+            class Backend:
+                enabled = True
+
+                def post_command_delivery(self, command_id, status, *, payload=None):
+                    deliveries.append((command_id, status, dict(payload or {})))
+                    return {}
+
+            class Manager:
+                def submit_and_wait(self, *args, **kwargs):
+                    raise AssertionError("unsupported broker should not dispatch")
+
+            class Publisher:
+                def publish_async(self, event):
+                    events.append(event)
+
+            service = RunnerControlPlaneService(env, Manager(), backend_client=Backend(), publisher=Publisher())
+            result = service.handle_command_message(
+                {
+                    "command_type": "RESERVE_OR_LOGIN_SLOT",
+                    "command_id": "cmd-exness",
+                    "trace_id": "trace-exness",
+                    "account": {
+                        "account_id": "acct-exness",
+                        "broker": "Exness",
+                        "server": "Exness-MT5Trial17",
+                    },
+                    "deployment_id": "dep-exness",
+                    "runner_id": "runner-win-02",
+                }
+            )
+
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.payload["reason"], "broker_not_supported_on_runner")
+            self.assertEqual(deliveries[-1][1], "failed")
+            self.assertEqual(events[-1].event_type, EventType.COMMAND_REJECTED)
+            self.assertEqual(events[-1].payload["command_broker"], "exness")
+
+    def test_control_plane_rejects_unsupported_start_broker_after_hydration(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            env = SimpleNamespace(
+                node_id="runner-win-02",
+                redis_url="redis://127.0.0.1:1/0",
+                runner_command_queue_key="mt5:runner:runner-win-02:commands",
+                storage_dir=Path(tmp_dir),
+                command_execution_timeout_sec=10.0,
+                runner_pool="dbg",
+                supported_brokers=["dbg"],
+                supported_mt5_servers=["DBGMarkets-Live"],
+            )
+            events = []
+
+            class Backend:
+                enabled = True
+
+                def fetch_deployment_package(self, deployment_id):
+                    return {
+                        "account": {
+                            "account_id": "acct-exness",
+                            "login": "1001",
+                            "password": "pw",
+                            "broker": "Exness",
+                            "server": "Exness-MT5Trial17",
+                        },
+                        "deployment": {"deployment_id": deployment_id, "runner_id": "runner-win-02"},
+                        "binding": {"runner_id": "runner-win-02", "slot_id": "slot-01"},
+                        "bot": {"bot_name": "demo", "runtime_entry": "main.py", "language": "python"},
+                    }
+
+                def post_command_delivery(self, command_id, status, *, payload=None):
+                    return {}
+
+            class Manager:
+                def __init__(self):
+                    self.slot_manager = SimpleNamespace(list_records=lambda: [], metrics_snapshot=lambda: {})
+
+                def submit_and_wait(self, *args, **kwargs):
+                    raise AssertionError("unsupported broker should not dispatch")
+
+            class Publisher:
+                def publish_async(self, event):
+                    events.append(event)
+
+            manager = Manager()
+            service = RunnerControlPlaneService(env, manager, backend_client=Backend(), publisher=Publisher())
+            result = service.handle_command_message(
+                {
+                    "command_type": "START_BOT",
+                    "command_id": "cmd-start-exness",
+                    "account": {"account_id": "acct-exness"},
+                    "deployment_id": "dep-exness",
+                    "runner_id": "runner-win-02",
+                    "bot": {"bot_name": "demo", "entrypoint": "main.py"},
+                }
+            )
+
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.payload["reason"], "broker_not_supported_on_runner")
+            self.assertEqual(events[-1].event_type, EventType.COMMAND_REJECTED)
+            self.assertEqual(events[-1].payload["command_server"], "Exness-MT5Trial17")
+
+    def test_control_plane_dispatches_supported_login_broker(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            env = SimpleNamespace(
+                node_id="runner-win-02",
+                redis_url="redis://127.0.0.1:1/0",
+                runner_command_queue_key="mt5:runner:runner-win-02:commands",
+                storage_dir=Path(tmp_dir),
+                command_execution_timeout_sec=10.0,
+                runner_pool="dbg",
+                supported_brokers=["dbg"],
+                supported_mt5_servers=["DBGMarkets-Live"],
+            )
+            deliveries = []
+            submitted = []
+
+            class Backend:
+                enabled = True
+
+                def post_command_delivery(self, command_id, status, *, payload=None):
+                    deliveries.append((command_id, status, dict(payload or {})))
+                    return {}
+
+            class Manager:
+                def submit_and_wait(self, command, *, timeout_sec=None):
+                    submitted.append(command)
+                    return {"accepted": True, "slot_id": "slot-01"}
+
+            service = RunnerControlPlaneService(env, Manager(), backend_client=Backend(), publisher=None)
+            result = service.handle_command_message(
+                {
+                    "command_type": "RESERVE_OR_LOGIN_SLOT",
+                    "command_id": "cmd-dbg",
+                    "account": {
+                        "account_id": "acct-dbg",
+                        "broker": "DBG Markets",
+                        "server": "DBGMarkets-Live",
+                    },
+                    "deployment_id": "dep-dbg",
+                    "runner_id": "runner-win-02",
+                }
+            )
+
+            self.assertEqual(result.status, "acknowledged")
+            self.assertEqual(len(submitted), 1)
+            self.assertEqual(deliveries[0][1], "dispatched")
+            self.assertEqual(deliveries[-1][1], "acknowledged")
 
     def test_print_version_cli(self) -> None:
         out = StringIO()
