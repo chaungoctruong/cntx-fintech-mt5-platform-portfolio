@@ -1,0 +1,11 @@
+{
+  "bot_id": "replace_me",
+  "catalog_lane": "bot_ea",
+  "execution_owner": "windows_runner",
+  "windows_role": "mt5_ea_runtime",
+  "requires_executor_slot": true,
+  "trading_enabled_on_catalog_scan": false,
+  "default_symbol": "",
+  "default_timeframe": "M1",
+  "input_defaults": {}
+}

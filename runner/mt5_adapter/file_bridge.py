@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,16 @@ from runner.mt5_adapter.base import MT5SlotSession
 log = logging.getLogger("runner.mt5_adapter.file_bridge")
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw in (None, ""):
+        return float(default)
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 @dataclass(slots=True)
 class BridgeResponse:
     accepted: bool
@@ -28,8 +39,8 @@ class BridgeResponse:
 class FileBridgeClient:
     def __init__(self, env: RunnerEnv, *, timeout_sec: float = 10.0, poll_sec: float = 0.1) -> None:
         self._env = env
-        self._timeout_sec = max(1.0, float(timeout_sec))
-        self._poll_sec = max(0.05, float(poll_sec))
+        self._timeout_sec = max(1.0, _env_float("RUNNER_FILE_BRIDGE_TIMEOUT_SEC", timeout_sec))
+        self._poll_sec = max(0.01, _env_float("RUNNER_FILE_BRIDGE_POLL_SEC", poll_sec))
 
     def _write_json(self, path: Path, payload: dict[str, Any]) -> None:
         write_json_atomic(path, payload)
@@ -216,16 +227,26 @@ class FileBridgeClient:
                 time.sleep(self._poll_sec)
             duration_ms = int((time.monotonic() - t0) * 1000)
             remove_request_artifact(req_path)
-            log.error(
-                "mt5 ipc request timed out waiting for responder",
+            sync_state_timeout = cmd_norm == "SYNC_STATE"
+            timeout_log = log.warning if sync_state_timeout else log.error
+            timeout_log(
+                "mt5 ipc sync_state timeout; using degraded snapshot"
+                if sync_state_timeout
+                else "mt5 ipc request timed out waiting for responder",
                 extra={
                     **log_extra_base,
-                    "reason": "ipc_timeout",
+                    "reason": "sync_state_bridge_timeout" if sync_state_timeout else "ipc_timeout",
                     "duration_ms": duration_ms,
                     "hint": (
-                        "no response file written within timeout; check that MT5 responder/EA is alive,"
-                        " terminal not frozen, and watch /Files/<slot>/responses dir for stale entries"
+                        "SYNC_STATE is degraded only; caller will use the last persisted snapshot"
+                        if sync_state_timeout
+                        else (
+                            "no response file written within timeout; check that MT5 responder/EA is alive,"
+                            " terminal not frozen, and watch /Files/<slot>/responses dir for stale entries"
+                        )
                     ),
                 },
             )
+            if sync_state_timeout:
+                raise TimeoutError(f"sync_state_bridge_timeout slot={slot_id}")
             raise TimeoutError(f"execution bridge timeout slot={slot_id} command={command_type}")

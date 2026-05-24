@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import http.client
+import json
 import signal
 import socket
 import subprocess
@@ -27,6 +28,9 @@ LOG_DIR = REPO_ROOT / "logs"
 NODE_MODULE = "runner.services.node_control"
 WARM_GUARD_MODULE = "runner.app.warm_slot_guard"
 WARM_GUARD_TASK_NAME = "CntxWarmSlotGuard"
+CODE_RELOAD_DIR = REPO_ROOT / "runner" / "app" / "storage" / "code_reload"
+CODE_RELOAD_REQUEST_NAME = "runner_code_reload.request.json"
+CODE_RELOAD_STATE_NAME = "runner_code_reload.state.json"
 
 _running = True
 
@@ -63,6 +67,31 @@ def _env_bool(name: str, default: bool) -> bool:
     return default
 
 
+def _resolve_repo_path(raw: str, default: Path) -> Path:
+    text = str(raw or "").strip()
+    path = Path(text) if text else default
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+    return path.resolve()
+
+
+def _read_json_file(path: Path) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        return {}
+    return dict(payload) if isinstance(payload, dict) else {}
+
+
+def _write_json_file(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
 def _python_exe() -> str:
     candidates = [
         os.getenv("RUNNER_NODE_PYTHON", "").strip(),
@@ -91,6 +120,107 @@ def _api_port() -> int:
 
 def _bridge_port() -> int:
     return _env_int("RUNNER_BRIDGE_PORT", 18811)
+
+
+def _code_reload_enabled() -> bool:
+    return _env_bool("RUNNER_CODE_RELOAD_ENABLED", True)
+
+
+def _code_reload_request_path() -> Path:
+    return _resolve_repo_path(
+        os.getenv("RUNNER_CODE_RELOAD_REQUEST_PATH", "").strip(),
+        CODE_RELOAD_DIR / CODE_RELOAD_REQUEST_NAME,
+    )
+
+
+def _code_reload_state_path() -> Path:
+    return _resolve_repo_path(
+        os.getenv("RUNNER_CODE_RELOAD_STATE_PATH", "").strip(),
+        CODE_RELOAD_DIR / CODE_RELOAD_STATE_NAME,
+    )
+
+
+def _reload_request_identity(path: Path, payload: dict, stat_result: os.stat_result) -> str:
+    request_id = str(payload.get("request_id") or payload.get("reload_id") or "").strip()
+    if request_id:
+        return request_id
+    return f"mtime_ns:{int(stat_result.st_mtime_ns)}:size:{int(stat_result.st_size)}"
+
+
+def _reload_request_snapshot(path: Path) -> dict | None:
+    try:
+        stat_result = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    payload = _read_json_file(path)
+    if not payload:
+        payload = {}
+    if str(payload.get("enabled", "true")).strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    identity = _reload_request_identity(path, payload, stat_result)
+    return {
+        "request_id": identity,
+        "mtime_ns": int(stat_result.st_mtime_ns),
+        "size": int(stat_result.st_size),
+        "payload": payload,
+        "path": str(path),
+    }
+
+
+def _reload_request_ready(
+    *,
+    log: logging.Logger,
+    pending: dict | None,
+    processed_request_id: str,
+) -> tuple[dict | None, dict | None]:
+    if not _code_reload_enabled():
+        return None, None
+    path = _code_reload_request_path()
+    snapshot = _reload_request_snapshot(path)
+    if snapshot is None:
+        return None, None
+    request_id = str(snapshot.get("request_id") or "")
+    if request_id and request_id == processed_request_id:
+        return None, None
+
+    now = time.monotonic()
+    debounce_sec = max(0.0, _env_float("RUNNER_CODE_RELOAD_DEBOUNCE_SEC", 5.0))
+    if not pending or pending.get("request_id") != request_id or pending.get("mtime_ns") != snapshot.get("mtime_ns"):
+        snapshot["first_seen_monotonic"] = now
+        log.info(
+            "code reload request observed",
+            extra={
+                "request_id": request_id,
+                "request_path": str(path),
+                "debounce_sec": debounce_sec,
+                "reason": str(snapshot.get("payload", {}).get("reason") or "code_reload_requested"),
+            },
+        )
+        return snapshot, None
+
+    pending["payload"] = snapshot.get("payload") or {}
+    pending["mtime_ns"] = snapshot.get("mtime_ns")
+    pending["size"] = snapshot.get("size")
+    first_seen = float(pending.get("first_seen_monotonic") or now)
+    if now - first_seen < debounce_sec:
+        return pending, None
+    return None, pending
+
+
+def _record_code_reload_processed(request: dict, *, ok: bool, error: str = "") -> None:
+    payload = dict(request.get("payload") or {})
+    state = {
+        "last_request_id": str(request.get("request_id") or ""),
+        "last_request_path": str(request.get("path") or ""),
+        "last_reason": str(payload.get("reason") or "code_reload_requested"),
+        "last_ok": bool(ok),
+        "last_error": str(error or ""),
+        "last_processed_at": time.time(),
+        "last_pid": os.getpid(),
+    }
+    _write_json_file(_code_reload_state_path(), state)
 
 
 def _node_control_args() -> list[str]:
@@ -266,7 +396,9 @@ def _start_warm_guard_detached(log: logging.Logger) -> bool:
         f"$action=New-ScheduledTaskAction -Execute {_ps_quote(_warm_guard_python_exe())} "
         f"-Argument {_ps_quote(' '.join(_warm_guard_args()))} -WorkingDirectory {_ps_quote(REPO_ROOT)};"
         f"$principal=New-ScheduledTaskPrincipal -UserId {_ps_quote(user)} -LogonType Interactive -RunLevel Highest;"
-        "$settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 72);"
+        "$settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew "
+        "-ExecutionTimeLimit (New-TimeSpan -Seconds 0) "
+        "-RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable;"
         f"Register-ScheduledTask -TaskName {_ps_quote(WARM_GUARD_TASK_NAME)} -Action $action -Principal $principal -Settings $settings -Force | Out-Null;"
         f"Start-ScheduledTask -TaskName {_ps_quote(WARM_GUARD_TASK_NAME)};"
     )
@@ -333,6 +465,10 @@ def main() -> int:
     last_warm_guard_start_ts = 0.0
     unhealthy_count = 0
     health_grace_logged = False
+    reload_state = _read_json_file(_code_reload_state_path())
+    processed_reload_request_id = str(reload_state.get("last_request_id") or "").strip()
+    pending_reload_request: dict | None = None
+    last_reload_ts = 0.0
     warm_guard_enabled = _env_bool("INTERACTIVE_MT5_HANDOFF_ENABLED", True) and _env_bool(
         "SYSTEM_WATCHDOG_WARM_SLOT_GUARD_ENABLED",
         True,
@@ -349,6 +485,8 @@ def main() -> int:
             "health_grace_sec": health_grace_sec,
             "unhealthy_limit": unhealthy_limit,
             "warm_guard_enabled": warm_guard_enabled,
+            "code_reload_enabled": _code_reload_enabled(),
+            "code_reload_request_path": str(_code_reload_request_path()),
         },
     )
     log.info(
@@ -359,6 +497,65 @@ def main() -> int:
     while _running:
         try:
             procs = _node_control_processes()
+            pending_reload_request, ready_reload_request = _reload_request_ready(
+                log=log,
+                pending=pending_reload_request,
+                processed_request_id=processed_reload_request_id,
+            )
+            if ready_reload_request is not None:
+                now = time.monotonic()
+                reload_cooldown_sec = max(
+                    loop_sec,
+                    _env_float("RUNNER_CODE_RELOAD_COOLDOWN_SEC", 30.0),
+                )
+                if last_reload_ts and now - last_reload_ts < reload_cooldown_sec:
+                    ready_reload_request["first_seen_monotonic"] = now
+                    pending_reload_request = ready_reload_request
+                    log.info(
+                        "code reload request waiting for cooldown",
+                        extra={
+                            "request_id": str(ready_reload_request.get("request_id") or ""),
+                            "cooldown_remaining_sec": round(reload_cooldown_sec - (now - last_reload_ts), 1),
+                        },
+                    )
+                else:
+                    request_payload = dict(ready_reload_request.get("payload") or {})
+                    reason = str(request_payload.get("reason") or "code_reload_requested").strip()
+                    drain_grace_sec = max(
+                        0.0,
+                        float(request_payload.get("drain_grace_sec") or _env_float("RUNNER_CODE_RELOAD_DRAIN_GRACE_SEC", 3.0)),
+                    )
+                    log.warning(
+                        "code reload request accepted; restarting node_control only",
+                        extra={
+                            "request_id": str(ready_reload_request.get("request_id") or ""),
+                            "reason": reason,
+                            "pids": [proc.pid for proc in procs],
+                            "drain_grace_sec": drain_grace_sec,
+                            "note": "MT5 slot terminals are left untouched",
+                        },
+                    )
+                    if drain_grace_sec > 0:
+                        time.sleep(min(drain_grace_sec, 300.0))
+                    try:
+                        refreshed_procs = _node_control_processes()
+                        if refreshed_procs:
+                            _terminate_node_control_only(refreshed_procs, log, reason or "code_reload_requested")
+                        _record_code_reload_processed(ready_reload_request, ok=True)
+                        processed_reload_request_id = str(ready_reload_request.get("request_id") or "").strip()
+                        last_reload_ts = time.monotonic()
+                        last_start_ts = 0.0
+                        unhealthy_count = 0
+                        health_grace_logged = False
+                    except Exception as exc:
+                        _record_code_reload_processed(ready_reload_request, ok=False, error=str(exc))
+                        log.exception(
+                            "code reload request failed",
+                            extra={"request_id": str(ready_reload_request.get("request_id") or "")},
+                        )
+                    time.sleep(loop_sec)
+                    continue
+
             ports_ok = _ports_healthy()
             if procs and ports_ok:
                 if warm_guard_enabled and not _warm_guard_processes():
@@ -373,7 +570,7 @@ def main() -> int:
                             "pids": [proc.pid for proc in procs],
                             "previous_failure_count": unhealthy_count,
                         },
-                )
+                    )
                 unhealthy_count = 0
                 health_grace_logged = False
                 time.sleep(loop_sec)

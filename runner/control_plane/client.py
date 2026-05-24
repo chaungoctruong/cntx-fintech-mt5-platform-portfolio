@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib import error, parse, request
 
-from runner.app.shared.broker_routing import broker_capabilities_payload
+from runner.app.shared.broker_routing import broker_capabilities_payload, broker_capability_tags
 from runner.app.shared.config import RunnerEnv
 from runner.models.slot_contract import slot_contract_id
 from runner.app.shared.runner_paths import canonical_broker_name
@@ -393,10 +393,27 @@ class LinuxBackendClient:
         if event.event_type == EventType.HEARTBEAT:
             heartbeat_event_payload = dict(event.payload or {})
             broker_caps = broker_capabilities_payload(self._env)
+            capability_tags = broker_capability_tags(self._env)
             heartbeat_event_payload.update(broker_caps)
+            heartbeat_event_payload["capabilities"] = {
+                **dict(heartbeat_event_payload.get("capabilities") or {}),
+                **broker_caps,
+            }
+            heartbeat_event_payload["capability_tags"] = list(dict.fromkeys([
+                *list(heartbeat_event_payload.get("capability_tags") or []),
+                *capability_tags,
+            ]))
             for item in heartbeat_event_payload.get("slot_inventory") or []:
                 if isinstance(item, dict):
                     item.update(broker_caps)
+                    item["capabilities"] = {
+                        **dict(item.get("capabilities") or {}),
+                        **broker_caps,
+                    }
+                    item["capability_tags"] = list(dict.fromkeys([
+                        *list(item.get("capability_tags") or []),
+                        *capability_tags,
+                    ]))
             payload = {
                 "runner_id": event.runner_id,
                 "payload": heartbeat_event_payload,
@@ -511,7 +528,13 @@ def hydrate_start_command(command: RunnerCommand, package_payload: dict[str, Any
         slot_contract_id(binding.get("slot_id")),
         slot_contract_id(deployment.get("slot_id")),
     ]
-    if command_slot_id and any(slot_id and slot_id != command_slot_id for slot_id in package_slot_ids):
+    trace_text = _string(command.trace_id or package_payload.get("trace_id") or deployment.get("trace_id")).lower()
+    backend_recovery_start = "mt5_recovery" in trace_text or "manual-recovery" in trace_text
+    if (
+        command_slot_id
+        and not backend_recovery_start
+        and any(slot_id and slot_id != command_slot_id for slot_id in package_slot_ids)
+    ):
         raise RuntimeError("command_slot_mismatch")
     # The queued command is the scheduler decision for this execution attempt.
     # Package binding can lag behind during retries/reconciliation, so it must

@@ -59,6 +59,11 @@ def broker_capabilities_payload(env: Any | None = None) -> dict[str, Any]:
         "supported_brokers": supported_brokers(env),
         "supported_mt5_servers": supported_mt5_servers(env),
         "broker_routing_version": 1,
+        "supports_pending_limit_orders": True,
+        "supports_limit_orders": True,
+        "supports_pending_orders": True,
+        "runner_order_contract_version": 3,
+        "supported_sl_tp_units": ["price_distance"],
     }
 
 
@@ -69,6 +74,7 @@ def broker_capability_tags(env: Any | None = None) -> list[str]:
         tags.append(f"pool:{pool}")
     for broker in supported_brokers(env):
         tags.append(f"broker:{broker}")
+    tags.extend(["pending_limit_orders", "limit_orders"])
     return tags
 
 

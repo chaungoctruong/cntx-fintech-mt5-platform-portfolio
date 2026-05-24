@@ -13,13 +13,42 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 from pathlib import Path
+from collections.abc import Iterable
 
 log = logging.getLogger(__name__)
 
 
 _SKIP_DIRS = frozenset({"__pycache__", "node_modules", "venv", ".venv", ".git", "runtime"})
+
+
+def _clean_bot_code(value: object) -> str:
+    return str(value or "").strip().strip("/\\")
+
+
+def _slug_bot_code(value: object) -> str:
+    text = _clean_bot_code(value).casefold()
+    text = re.sub(r"[^a-z0-9]+", "-", text)
+    return text.strip("-")
+
+
+def _candidate_bot_codes(bot_code: str, aliases: Iterable[object] | None = None) -> list[str]:
+    result: list[str] = []
+
+    def add(value: object) -> None:
+        text = _clean_bot_code(value)
+        if text and text not in result:
+            result.append(text)
+        slug = _slug_bot_code(value)
+        if slug and slug not in result:
+            result.append(slug)
+
+    add(bot_code)
+    for alias in aliases or ():
+        add(alias)
+    return result
 
 
 def get_base_dir(this_file: Path) -> Path:
@@ -104,20 +133,23 @@ def get_available_bot_codes() -> list[str]:
     return sorted(result)
 
 
-def get_engine_src_path(bot_code: str) -> Path:
+def get_engine_src_path(bot_code: str, aliases: Iterable[object] | None = None) -> Path:
     """Return bot-trading/<bot_code>, the root of one runnable bot package."""
     bot_root = get_bot_trading_dir()
-    package_root = _resolve_bot_root(bot_root, bot_code)
-    if package_root is None:
-        raise FileNotFoundError(
-            f"[CRITICAL] Khong tim thay bot '{bot_code}' trong bot-trading root: {bot_root}"
-        )
-    return package_root
+    for candidate in _candidate_bot_codes(bot_code, aliases):
+        package_root = _resolve_bot_root(bot_root, candidate)
+        if package_root is not None:
+            return package_root
+    candidates = ", ".join(_candidate_bot_codes(bot_code, aliases)) or _clean_bot_code(bot_code)
+    raise FileNotFoundError(
+        f"[CRITICAL] Khong tim thay bot '{bot_code}' trong bot-trading root: {bot_root} "
+        f"(candidates: {candidates})"
+    )
 
 
-def add_engine_to_syspath(bot_code: str) -> None:
+def add_engine_to_syspath(bot_code: str, aliases: Iterable[object] | None = None) -> Path:
     """Add bot package root and its src/ directory to sys.path."""
-    package_root = get_engine_src_path(bot_code)
+    package_root = get_engine_src_path(bot_code, aliases=aliases)
     paths = [package_root]
     src_dir = package_root / "src"
     if src_dir.is_dir():
@@ -128,3 +160,4 @@ def add_engine_to_syspath(bot_code: str) -> None:
         if path_str in sys.path:
             sys.path.remove(path_str)
         sys.path.insert(0, path_str)
+    return package_root

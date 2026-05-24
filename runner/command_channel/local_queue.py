@@ -41,7 +41,21 @@ class AccountCommandQueue:
             raise ValueError("command.account_id is required for queue routing")
         with self._lock:
             bucket = self._queues.setdefault(account_key, collections.deque())
-            bucket.append(QueuedCommand(command=command, completion=completion))
+            queued = QueuedCommand(command=command, completion=completion)
+            if _is_sync_state_command(command):
+                bucket.append(queued)
+            else:
+                # State refreshes are telemetry. They must not sit in front of
+                # trade/lifecycle work for the same account, while FIFO among
+                # non-SYNC commands is preserved.
+                inserted = False
+                for idx, item in enumerate(bucket):
+                    if _is_sync_state_command(item.command):
+                        bucket.insert(idx, queued)
+                        inserted = True
+                        break
+                if not inserted:
+                    bucket.append(queued)
             if account_key not in self._inflight and account_key not in self._ready_set:
                 self._ready_set.add(account_key)
                 self._ready_accounts.put(account_key)
@@ -68,3 +82,9 @@ class AccountCommandQueue:
                     self._queues.pop(account_key, None)
 
         return CommandLease(command=queued.command, completion=queued.completion, _ack=_ack)
+
+
+def _is_sync_state_command(command: RunnerCommand) -> bool:
+    command_type = getattr(command, "command_type", "")
+    value = getattr(command_type, "value", command_type)
+    return str(value or "").strip().upper() == "SYNC_STATE"

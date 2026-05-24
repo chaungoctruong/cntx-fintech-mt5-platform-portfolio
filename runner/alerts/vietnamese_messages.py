@@ -43,6 +43,9 @@ ALERT_TEXT_TOKENS = (
     "identity_mismatch",
     "account_identity_mismatch",
     "deployment_identity_mismatch",
+    "ea_bridge_heartbeat_stale",
+    "ea_bridge_heartbeat_missing",
+    "ea_bridge_unavailable",
     "duplicate_account",
     "duplicate active",
     "duplicate deployment",
@@ -212,6 +215,13 @@ def _classify(text: str, *, event_type: str = "") -> AlertCopy:
             title="Worker bot đã dừng",
             summary="Tiến trình bot không còn chạy hoặc đã thoát bất thường.",
             action="Kiểm tra slot hiện tại; nếu không tự khôi phục thì STOP/START lại một lần.",
+            severity="Cao",
+        )
+    if _has_any(lowered, ("ea_bridge_heartbeat_stale", "ea_bridge_heartbeat_missing", "ea_bridge_unavailable")):
+        return AlertCopy(
+            title="EA Bridge khong con san sang",
+            summary="MT5 con chay nhung EA Bridge khong cap nhat heartbeat hoac khong san sang nhan lenh.",
+            action="De runner tu recovery slot; neu lap lai, kiem tra EA da gan chart va AutoTrading dang bat.",
             severity="Cao",
         )
     if _has_any(lowered, ("mt5_terminal_not_running", "terminal64.exe missing", "missing_terminal")):

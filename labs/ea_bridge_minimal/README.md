@@ -23,10 +23,14 @@
 ```text
 labs/ea_bridge_minimal/
   mql5/Experts/CNTX/CNTX_EABridge_Lab.mq5
+  mql5/Experts/CNTX/CNTX_EABridge_Lab.ex5
   python/cntx_ea_bridge_client.py
   tools/Install-EABridgeToSlot.ps1
   tools/Start-EABridgeSlot.ps1
 ```
+
+Production rule: keep `.mq5` source in `labs` only. Slots should receive
+`CNTX_EABridge_Lab.ex5` only, so MT5 does not spawn MetaEditor on startup.
 
 ## Cài vào slot thử nghiệm
 
@@ -81,6 +85,7 @@ python .\labs\ea_bridge_minimal\python\cntx_ea_bridge_client.py `
 ## Gỡ lab khỏi slot
 
 ```powershell
+Remove-Item .\engineer\slots\slot_10\MQL5\Experts\CNTX\CNTX_EABridge_Lab.ex5 -Force -ErrorAction SilentlyContinue
 Remove-Item .\engineer\slots\slot_10\MQL5\Experts\CNTX\CNTX_EABridge_Lab.mq5 -Force -ErrorAction SilentlyContinue
 Remove-Item .\engineer\slots\slot_10\MQL5\Files\CNTXBridge\runner-win-test-01_slot_10 -Recurse -Force -ErrorAction SilentlyContinue
 ```

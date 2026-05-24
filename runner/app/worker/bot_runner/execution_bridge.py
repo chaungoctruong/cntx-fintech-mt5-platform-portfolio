@@ -12,6 +12,8 @@ try:
     from shared.execution_bridge_logic import (
         ExecutionState,
         build_unavailable_snapshot,
+        cancel_order,
+        cancel_pending_orders,
         close_order,
         place_order,
         sync_state_payload,
@@ -23,6 +25,8 @@ except Exception:
     from runner.app.shared.execution_bridge_logic import (
         ExecutionState,
         build_unavailable_snapshot,
+        cancel_order,
+        cancel_pending_orders,
         close_order,
         place_order,
         sync_state_payload,
@@ -182,6 +186,9 @@ class WorkerExecutionBridge:
         ready, reason = self._ensure_mt5_ready()
         command_type = str(request.get("command_type") or "").strip().upper()
         payload = dict(request.get("payload") or {})
+        payload.setdefault("command_type", command_type)
+        payload.setdefault("command_id", request.get("command_id"))
+        payload.setdefault("trace_id", request.get("trace_id"))
         if command_type == "SYNC_STATE":
             snapshot = self._sync_state() if ready else self._unavailable_snapshot(reason)
             self._write_snapshot(snapshot)
@@ -194,6 +201,10 @@ class WorkerExecutionBridge:
             accepted, reason, result_payload = place_order(mt5, payload)
         elif command_type == "CLOSE_ORDER":
             accepted, reason, result_payload = close_order(mt5, payload)
+        elif command_type == "CANCEL_ORDER":
+            accepted, reason, result_payload = cancel_order(mt5, payload)
+        elif command_type in {"CANCEL_ALL_PENDING_BY_MAGIC", "CANCEL_PENDING_BY_SYMBOL_ACCOUNT"}:
+            accepted, reason, result_payload = cancel_pending_orders(mt5, payload)
         else:
             return False, "unsupported_command", {}
         self._state.record(request, accepted=accepted, reason=reason, result_payload=result_payload)

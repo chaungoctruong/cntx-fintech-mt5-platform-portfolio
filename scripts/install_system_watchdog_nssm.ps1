@@ -45,6 +45,7 @@ if (-not $existing) {
   & $nssm install $ServiceName $python "-m runner.system_watchdog"
 }
 
+& $nssm set $ServiceName Application $python
 & $nssm set $ServiceName AppDirectory $repo
 & $nssm set $ServiceName AppParameters "-m runner.system_watchdog"
 & $nssm set $ServiceName AppStdout (Join-Path $logs "nssm-system-watchdog.out.log")
@@ -63,24 +64,48 @@ if (-not $existing) {
 # runner.system_watchdog, so NSSM stopping this service only stops the watchdog.
 & $nssm set $ServiceName AppStopMethodSkip 0
 
+try {
+  sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+  sc.exe failureflag $ServiceName 1 | Out-Null
+}
+catch {
+  Write-Warning "Could not configure SCM failure actions for ${ServiceName}: $($_.Exception.Message)"
+}
+
 Write-Host "Configured $ServiceName"
 & $nssm status $ServiceName
 
 function Set-CntxTask([string]$Name, [string]$ScriptPath, [bool]$AtStartup) {
-  $existing = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
-  if ($existing -and $existing.State -eq "Running") {
-    Write-Host "Task $Name is running; keeping current registration"
-    return
-  }
   $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
   $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest
-  $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 72)
+  $settings = New-ScheduledTaskSettingsSet `
+    -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+    -RestartCount 999 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
+    -StartWhenAvailable
+  $triggers = @()
   if ($AtStartup) {
-    Register-ScheduledTask -TaskName $Name -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $principal -Settings $settings -Force | Out-Null
-  } else {
-    Register-ScheduledTask -TaskName $Name -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+    $triggers += New-ScheduledTaskTrigger -AtStartup
   }
-  Write-Host "Configured task $Name"
+  $existing = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+  if ($existing) {
+    if ($triggers.Count) {
+      Set-ScheduledTask -TaskName $Name -Action $action -Trigger $triggers -Principal $principal -Settings $settings | Out-Null
+    }
+    else {
+      Set-ScheduledTask -TaskName $Name -Action $action -Principal $principal -Settings $settings | Out-Null
+    }
+    Write-Host "Updated task $Name"
+  } else {
+    if ($triggers.Count) {
+      Register-ScheduledTask -TaskName $Name -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
+    }
+    else {
+      Register-ScheduledTask -TaskName $Name -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+    }
+    Write-Host "Configured task $Name"
+  }
 }
 
 if (-not $SkipScheduledTasks) {

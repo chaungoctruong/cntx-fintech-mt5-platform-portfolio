@@ -40,3 +40,9 @@ class SlotExecutionAdapter(Protocol):
 
     def close_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
         ...
+
+    def cancel_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
+        ...
+
+    def cancel_pending_orders(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
+        ...

@@ -1,9 +1,10 @@
 param(
-    [string]$RepoRoot = "C:\hatang\hethongwindownsmt5",
+    [string]$RepoRoot = "",
     [string]$TemplateRoot = "",
     [string]$SlotsRoot = "",
     [switch]$IncludeAccountsDat,
-    [switch]$SkipGuardRestart
+    [switch]$SkipGuardRestart,
+    [string]$GuardTaskName = "CntxWarmSlotGuard"
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,6 +40,9 @@ function Test-TerminalUnderRoot([string]$RootPath) {
     return $matches
 }
 
+if (-not $RepoRoot) {
+    $RepoRoot = Join-Path $PSScriptRoot ".."
+}
 $RepoRoot = Resolve-StrictPath $RepoRoot
 
 if (-not $TemplateRoot) {
@@ -55,6 +59,7 @@ Assert-ChildPath $SlotsRoot $RepoRoot "SlotsRoot"
 
 $terminal = Join-Path $TemplateRoot "terminal64.exe"
 $servers = Join-Path $TemplateRoot "Config\servers.dat"
+$bridgeSourceEx5 = Join-Path $RepoRoot "labs\ea_bridge_minimal\mql5\Experts\CNTX\CNTX_EABridge_Lab.ex5"
 if (-not (Test-Path -LiteralPath $terminal -PathType Leaf)) {
     throw "Template missing terminal64.exe: $terminal"
 }
@@ -104,6 +109,9 @@ foreach ($slot in $slots) {
         if (-not $_.PSIsContainer -and ($excludeFiles -contains $_.Name)) {
             return
         }
+        if (-not $_.PSIsContainer -and $relative -ieq "MQL5\Experts\CNTX\CNTX_EABridge_Lab.mq5") {
+            return
+        }
         $target = Join-Path $slot.FullName $relative
         if ($_.PSIsContainer) {
             New-Item -ItemType Directory -Force -Path $target | Out-Null
@@ -113,14 +121,25 @@ foreach ($slot in $slots) {
         Copy-Item -LiteralPath $_.FullName -Destination $target -Force
     }
 
+    $bridgeTargetDir = Join-Path $slot.FullName "MQL5\Experts\CNTX"
+    New-Item -ItemType Directory -Force -Path $bridgeTargetDir | Out-Null
+    $bridgeTargetMq5 = Join-Path $bridgeTargetDir "CNTX_EABridge_Lab.mq5"
+    Remove-Item -LiteralPath $bridgeTargetMq5 -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $bridgeSourceEx5 -PathType Leaf) {
+        Copy-Item -LiteralPath $bridgeSourceEx5 -Destination (Join-Path $bridgeTargetDir "CNTX_EABridge_Lab.ex5") -Force
+    }
+    if (Test-Path -LiteralPath $bridgeTargetMq5) {
+        throw "Product slot still contains EA bridge source: $bridgeTargetMq5"
+    }
+
     Write-Host "Synced $($slot.Name)"
 }
 
 Write-Host "DONE. Backup: $backupRoot"
 if (-not $SkipGuardRestart) {
     try {
-        schtasks /Run /TN $guardTaskName | Out-Null
-        Write-Host "Restarted guard task: $guardTaskName"
+        schtasks /Run /TN $GuardTaskName | Out-Null
+        Write-Host "Restarted guard task: $GuardTaskName"
     } catch {
         Write-Host "Guard task not restarted: $($_.Exception.Message)"
     }

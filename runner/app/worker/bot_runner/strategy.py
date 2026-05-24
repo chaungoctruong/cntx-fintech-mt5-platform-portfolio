@@ -170,6 +170,38 @@ def _read_bootstrap_resource_hints(package_root: Path) -> dict[str, Any]:
     return {}
 
 
+def _strategy_package_aliases(job: dict[str, Any]) -> list[str]:
+    aliases: list[str] = []
+
+    def add(value: Any) -> None:
+        text = str(value or "").strip()
+        if text and text not in aliases:
+            aliases.append(text)
+
+    for source in (
+        job,
+        job.get("resource_hints") if isinstance(job.get("resource_hints"), dict) else {},
+        job.get("payload") if isinstance(job.get("payload"), dict) else {},
+    ):
+        if not isinstance(source, dict):
+            continue
+        add(source.get("package_dir"))
+        add(source.get("package"))
+        add(source.get("package_name"))
+        add(source.get("bot_code"))
+        add(source.get("bot_slug"))
+        add(source.get("strategy_id"))
+        add(source.get("bot_name"))
+        nested_hints = source.get("resource_hints")
+        if isinstance(nested_hints, dict):
+            add(nested_hints.get("package_dir"))
+            add(nested_hints.get("package"))
+            add(nested_hints.get("package_name"))
+            add(nested_hints.get("bot_code"))
+            add(nested_hints.get("bot_slug"))
+    return aliases
+
+
 def _resolve_strategy_symbol(job: dict[str, Any], package_root: Path) -> tuple[str, str]:
     payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
     strategy_params = job.get("strategy_params") if isinstance(job.get("strategy_params"), dict) else {}
@@ -574,8 +606,8 @@ def _run_strategy(strategy_id: str, job: dict, log, stop_event: threading.Event 
     try:
         from runner.app.engine_loader import add_engine_to_syspath, get_bot_trading_dir, get_engine_src_path
 
-        add_engine_to_syspath(strategy_id)
-        src = get_engine_src_path(strategy_id)
+        package_aliases = _strategy_package_aliases(job)
+        src = add_engine_to_syspath(strategy_id, aliases=package_aliases)
 
         if str(src) not in sys.path:
             sys.path.insert(0, str(src))

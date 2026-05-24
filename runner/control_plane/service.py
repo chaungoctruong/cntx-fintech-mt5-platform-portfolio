@@ -36,6 +36,13 @@ _QUEUE_LIST_PROCESSING_KEY_FIELD = "__runner_queue_processing_key__"
 _QUEUE_LIST_RAW_FIELD = "__runner_queue_raw__"
 _EVENT_RETRY_QUICK_SCAN_LIMIT = 500
 _EVENT_RETRY_FULL_SCAN_INTERVAL_SEC = 300.0
+_EVENT_RETRY_FULL_SCAN_LIMIT = 5000
+_EVENT_STORE_PRUNE_INTERVAL_SEC = 60.0
+_EVENT_STORE_PUBLISHED_RETENTION_SEC = 3600.0
+_EVENT_STORE_PUBLISHED_MAX_RECORDS = 2000
+_EVENT_STORE_PRUNE_SCAN_LIMIT = 5000
+_BACKEND_INACTIVE_DEPLOYMENT_STATES = frozenset({"stopped", "cancelled", "canceled", "failed"})
+_BACKEND_RELEASED_BINDING_STATES = frozenset({"released", "stopped", "cancelled", "canceled", "failed"})
 _IMMEDIATE_BACKEND_EVENT_TYPES = frozenset(
     {
         EventType.BOT_STARTED,
@@ -55,8 +62,6 @@ _IMMEDIATE_BACKEND_EVENT_TYPES = frozenset(
         EventType.SLOT_IPC_READY,
     }
 )
-_BACKEND_INACTIVE_DEPLOYMENT_STATES = frozenset({"stopped", "cancelled", "canceled", "failed"})
-_BACKEND_RELEASED_BINDING_STATES = frozenset({"released", "stopped", "cancelled", "canceled", "failed"})
 _BROKER_GUARDED_COMMAND_TYPES = frozenset({CommandType.START_BOT, CommandType.RESERVE_OR_LOGIN_SLOT})
 
 globals()["_" + "policy_target_session_id"] = policy_target_session_id
@@ -107,10 +112,27 @@ class BackendIntegratedEventPublisher:
         self._event_store = event_store or FileBackedIdempotencyStore(env.storage_dir / "control_plane", "events")
         self._alert_notifier = alert_notifier or TelegramErrorNotifier(env)
         self._retry_interval_sec = max(1.0, float(getattr(env, "runner_event_retry_sec", 5.0) or 5.0))
+        self._event_store_prune_interval_sec = max(
+            10.0,
+            float(getattr(env, "runner_event_store_prune_interval_sec", _EVENT_STORE_PRUNE_INTERVAL_SEC) or _EVENT_STORE_PRUNE_INTERVAL_SEC),
+        )
+        self._event_store_published_retention_sec = max(
+            60.0,
+            float(getattr(env, "runner_event_store_published_retention_sec", _EVENT_STORE_PUBLISHED_RETENTION_SEC) or _EVENT_STORE_PUBLISHED_RETENTION_SEC),
+        )
+        self._event_store_published_max_records = max(
+            100,
+            int(getattr(env, "runner_event_store_published_max_records", _EVENT_STORE_PUBLISHED_MAX_RECORDS) or _EVENT_STORE_PUBLISHED_MAX_RECORDS),
+        )
+        self._event_store_prune_scan_limit = max(
+            100,
+            int(getattr(env, "runner_event_store_prune_scan_limit", _EVENT_STORE_PRUNE_SCAN_LIMIT) or _EVENT_STORE_PRUNE_SCAN_LIMIT),
+        )
         self._stop = threading.Event()
         self._retry_wake = threading.Event()
         self._retry_thread: threading.Thread | None = None
         self._last_full_retry_scan_at = time.time()
+        self._last_event_store_prune_at = 0.0
 
     def _ensure_retry_thread(self) -> None:
         if not bool(self._backend_client.enabled):
@@ -125,6 +147,7 @@ class BackendIntegratedEventPublisher:
         if not bool(self._backend_client.enabled):
             return
         self._ensure_retry_thread()
+        self._maybe_prune_event_store(force=True)
 
     def stop(self) -> None:
         self._stop.set()
@@ -226,6 +249,7 @@ class BackendIntegratedEventPublisher:
     def retry_pending_once(self) -> int:
         if not bool(self._backend_client.enabled):
             return 0
+        self._maybe_prune_event_store()
         now = time.time()
         full_scan = now - self._last_full_retry_scan_at >= _EVENT_RETRY_FULL_SCAN_INTERVAL_SEC
         if full_scan:
@@ -233,7 +257,7 @@ class BackendIntegratedEventPublisher:
         retried = 0
         for event_id, record in self._event_store.iter_records(
             newest_first=not full_scan,
-            limit=None if full_scan else _EVENT_RETRY_QUICK_SCAN_LIMIT,
+            limit=_EVENT_RETRY_FULL_SCAN_LIMIT if full_scan else _EVENT_RETRY_QUICK_SCAN_LIMIT,
         ):
             if bool(record.get("published")):
                 continue
@@ -246,6 +270,29 @@ class BackendIntegratedEventPublisher:
             self._publish_attempt(event, existing=record)
             retried += 1
         return retried
+
+    def _maybe_prune_event_store(self, *, force: bool = False) -> None:
+        now = time.time()
+        if not force and now - self._last_event_store_prune_at < self._event_store_prune_interval_sec:
+            return
+        self._last_event_store_prune_at = now
+        try:
+            deleted = self._event_store.prune(
+                max_age_sec=self._event_store_published_retention_sec,
+                max_records=self._event_store_published_max_records,
+                published_only=True,
+                now=now,
+                scan_limit=self._event_store_prune_scan_limit,
+            )
+            if deleted:
+                log.info(
+                    "control_plane_event_store_pruned deleted=%s published_retention_sec=%s published_max_records=%s",
+                    deleted,
+                    self._event_store_published_retention_sec,
+                    self._event_store_published_max_records,
+                )
+        except Exception as exc:
+            log.debug("control_plane_event_store_prune_failed err=%s", exc, exc_info=True)
 
     def _publish_immediate_async(self, event: RunnerEvent, existing: dict[str, Any]) -> None:
         thread = threading.Thread(
@@ -594,6 +641,10 @@ class RunnerControlPlaneService:
                 payload["slot_id"] = slot_contract_id(result.get("slot_id"))
             if "accepted" in result:
                 payload["accepted"] = bool(result.get("accepted"))
+            for key, value in result.items():
+                if key == "slot_id" or key in payload:
+                    continue
+                payload[key] = value
         if error:
             payload["reason"] = error
             payload["error"] = error

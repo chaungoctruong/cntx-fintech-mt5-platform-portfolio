@@ -169,15 +169,22 @@ class MT5RecoveryCoordinator:
             return self._failed(plan, "active_job_missing")
         if not self._identity_matches(record, active_job):
             return self._failed(plan, "identity_mismatch")
+        backend_block, backend_package = self._backend_recovery_context(active_job, plan)
+        if backend_block:
+            return self._blocked(record, plan, backend_block)
+        self._refresh_recovery_credentials(active_job, backend_package, plan)
         non_recoverable = self._non_recoverable_active_job(active_job)
         if non_recoverable:
             return self._blocked(record, plan, non_recoverable)
-        backend_block = self._backend_recovery_block_reason(active_job, plan)
-        if backend_block:
-            return self._blocked(record, plan, backend_block)
 
         self._publish_runtime_log(record, plan, "recovery_started", message="MT5 recovery started")
         handoff_required, target_session_id = self._runtime_launcher.interactive_handoff_decision()
+        handoff_required, target_session_id = self._recovery_handoff_decision(
+            record,
+            plan,
+            handoff_required=handoff_required,
+            target_session_id=target_session_id,
+        )
         try:
             self._apply_pre_stop_updates(active_job, plan)
             self._stop_stack(record, active_job, plan, recycle_terminal=not handoff_required)
@@ -243,6 +250,30 @@ class MT5RecoveryCoordinator:
         except Exception as exc:
             return self._failed(plan, "recovery_exception", error=str(exc))
 
+    def _recovery_handoff_decision(
+        self,
+        record: SlotRuntimeRecord,
+        plan: MT5RecoveryPlan,
+        *,
+        handoff_required: bool,
+        target_session_id: int | None,
+    ) -> tuple[bool, int | None]:
+        if bool(getattr(self._env, "mt5_recovery_interactive_handoff_enabled", False)):
+            return handoff_required, target_session_id
+        plan.payload["interactive_handoff_bypassed"] = {
+            "target_session_id": target_session_id,
+            "reason": "recovery_direct_restart_preferred",
+        }
+        if self._log is not None:
+            self._log.warning(
+                "[MT5_RECOVERY] bypassing interactive handoff for direct service restart slot_id=%s account_id=%s deployment_id=%s target_session_id=%s",
+                record.slot_id,
+                record.account_id,
+                record.deployment_id,
+                target_session_id,
+            )
+        return False, None
+
     def _noop_plan(self, record: SlotRuntimeRecord, liveness: MT5LivenessReport) -> MT5RecoveryPlan:
         return MT5RecoveryPlan(
             plan_id="noop",
@@ -295,17 +326,17 @@ class MT5RecoveryCoordinator:
             return "fatal_runtime_state"
         return ""
 
-    def _backend_recovery_block_reason(self, active_job: dict[str, Any], plan: MT5RecoveryPlan) -> str:
+    def _backend_recovery_context(self, active_job: dict[str, Any], plan: MT5RecoveryPlan) -> tuple[str, dict[str, Any]]:
         client = self._backend_client
         deployment_id = str(plan.deployment_id or active_job.get("deployment_id") or "").strip()
         if not deployment_id:
-            return "backend_desired_state_missing_deployment"
+            return "backend_desired_state_missing_deployment", {}
         if client is None or not bool(getattr(client, "enabled", False)):
-            return "backend_desired_state_unavailable"
+            return "backend_desired_state_unavailable", {}
         try:
             package = client.fetch_deployment_package(deployment_id)
         except Exception as exc:
-            return f"backend_desired_state_fetch_failed:{type(exc).__name__}"
+            return f"backend_desired_state_fetch_failed:{type(exc).__name__}", {}
         if isinstance(package.get("data"), dict):
             package = {**package["data"], **package}
         deployment = dict(package.get("deployment") or {})
@@ -314,9 +345,44 @@ class MT5RecoveryCoordinator:
             for key in ("desired_state", "state", "status", "runtime_status")
         ]
         if "running" in states:
-            return ""
+            return "", dict(package)
         observed = ",".join(state for state in states if state) or "missing"
-        return f"backend_desired_state_not_running:{observed}"
+        return f"backend_desired_state_not_running:{observed}", dict(package)
+
+    def _refresh_recovery_credentials(
+        self,
+        active_job: dict[str, Any],
+        package: dict[str, Any],
+        plan: MT5RecoveryPlan,
+    ) -> None:
+        if not package:
+            return
+        account = dict(package.get("account") or {})
+        password = str(account.get("password") or package.get("password") or "").strip()
+        if not password:
+            return
+        login = str(account.get("login") or package.get("login") or active_job.get("login") or "").strip()
+        server = str(account.get("server") or package.get("server") or active_job.get("server") or "").strip()
+        broker = str(account.get("broker") or package.get("broker") or active_job.get("broker") or "").strip()
+        active_job.pop("credential_ref", None)
+        active_job["account_password"] = password
+        active_job["password_present"] = True
+        active_job["account_password_present"] = True
+        active_job["credential_ref_consumed"] = False
+        active_job["recovery_credentials_refreshed_at"] = time.time()
+        active_job["recovery_credentials_source"] = "backend_deployment_package"
+        if login:
+            active_job["login"] = login
+            active_job["account_login"] = login
+        if server:
+            active_job["server"] = server
+            active_job["account_server"] = server
+        if broker:
+            active_job["broker"] = broker
+        if str(active_job.get("last_failure_reason") or "").strip() == "missing_runtime_credentials":
+            active_job["last_failure_reason"] = ""
+            active_job["last_failure_message"] = ""
+        plan.payload["recovery_credentials_refreshed"] = True
 
     def _apply_pre_stop_updates(self, active_job: dict[str, Any], plan: MT5RecoveryPlan) -> None:
         profile_id = str(active_job.get("profile_id") or active_job.get("account_id") or "").strip()

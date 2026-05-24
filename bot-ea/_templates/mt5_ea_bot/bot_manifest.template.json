@@ -1,0 +1,48 @@
+{
+  "bot_id": "replace_me",
+  "bot_code": "replace_me",
+  "bot_name": "Replace Me EA",
+  "version": "0.0.0",
+  "catalog_lane": "bot_ea",
+  "runtime_language": "adapter",
+  "entrypoint": "mql5/Experts/CNTX/ReplaceMeEA.ex5",
+  "config_path": "config/default.json",
+  "profile_class": "normal",
+  "bot_type": "mt5_ea_runtime",
+  "execution_owner": "windows_runner",
+  "windows_role": "mt5_ea_runtime",
+  "tradingview_webhook_owner": "none",
+  "requires_executor_slot": true,
+  "strategy_tags": ["mt5", "ea", "windows-owned"],
+  "ea": {
+    "expert_name": "ReplaceMeEA",
+    "source_path": "mql5/Experts/CNTX/ReplaceMeEA.mq5",
+    "artifact_path": "mql5/Experts/CNTX/ReplaceMeEA.ex5",
+    "preset_template_path": "presets/default.set",
+    "chart_symbol_mode": "backend_or_user",
+    "chart_timeframe_default": "M1",
+    "compile_required_before_publish": true
+  },
+  "resource_hints": {
+    "lane": "bot_ea",
+    "windows_runtime": true,
+    "mt5_launch_required_for_catalog": false,
+    "webhook_server_on_windows": false,
+    "bot_type": "mt5_ea_runtime",
+    "execution_owner": "windows_runner",
+    "windows_role": "mt5_ea_runtime",
+    "requires_executor_slot": true,
+    "requires_mt5": true,
+    "requires_single_slot": true
+  },
+  "platform_contract": {
+    "receives_runtime_context": true,
+    "receives_stop_event": true,
+    "must_not_choose_terminal_path": true,
+    "must_not_store_account_credentials": true,
+    "must_not_call_redis_directly": true,
+    "must_not_write_postgres_core": true,
+    "lifecycle_managed_by_platform": true,
+    "tenant_isolated": true
+  }
+}

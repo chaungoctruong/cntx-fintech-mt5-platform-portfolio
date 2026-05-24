@@ -17,6 +17,7 @@ if str(APP) not in sys.path:
 try:
     from interactive_mt5_handoff import clear_launch_request, list_pending_requests, update_launch_request, write_launch_response
     from interactive_prewarm import _selected_slot_names
+    from orphan_terminal_reaper import reap_orphan_slot_terminals
     from session_shards import current_report_suffix, current_shard_name, suffixed_path
     from shared.config import RunnerEnv, ensure_required_env, load_env
     from runner_live_status import _current_process_session_id, _policy_target_session_id
@@ -24,6 +25,7 @@ try:
 except Exception:
     from runner.app.interactive_mt5_handoff import clear_launch_request, list_pending_requests, update_launch_request, write_launch_response
     from runner.app.interactive_prewarm import _selected_slot_names
+    from runner.app.orphan_terminal_reaper import reap_orphan_slot_terminals
     from runner.app.session_shards import current_report_suffix, current_shard_name, suffixed_path
     from runner.app.shared.config import RunnerEnv, ensure_required_env, load_env
     from runner.app.runner_live_status import _current_process_session_id, _policy_target_session_id
@@ -489,8 +491,46 @@ def _read_json(path: Path) -> dict[str, Any]:
     return dict(payload) if isinstance(payload, dict) else {}
 
 
+def _rotate_jsonl_if_needed(path: Path) -> None:
+    try:
+        max_bytes = int(os.getenv("WARM_SLOT_GUARD_HISTORY_MAX_BYTES", str(50 * 1024 * 1024)) or 0)
+    except Exception:
+        max_bytes = 50 * 1024 * 1024
+    if max_bytes <= 0:
+        return
+    try:
+        if not path.is_file() or path.stat().st_size < max_bytes:
+            return
+    except OSError:
+        return
+    try:
+        keep = max(1, int(os.getenv("WARM_SLOT_GUARD_HISTORY_KEEP_FILES", "5") or 5))
+    except Exception:
+        keep = 5
+    try:
+        for idx in range(keep, 0, -1):
+            src = path.with_name(f"{path.name}.{idx}")
+            dst = path.with_name(f"{path.name}.{idx + 1}")
+            if not src.exists():
+                continue
+            if idx >= keep:
+                src.unlink(missing_ok=True)
+            else:
+                if dst.exists():
+                    dst.unlink()
+                src.replace(dst)
+        first = path.with_name(f"{path.name}.1")
+        if first.exists():
+            first.unlink()
+        path.replace(first)
+    except OSError:
+        # A concurrent guard cycle may hold the file briefly. Skip this cycle.
+        return
+
+
 def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    _rotate_jsonl_if_needed(path)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
@@ -502,6 +542,8 @@ def _slot_is_idle_warm_candidate(row: dict[str, Any]) -> tuple[bool, str]:
         return False, "active_job"
     if bool(row.get("has_binding")):
         return False, "has_binding"
+    if str(row.get("last_reason") or "").strip() == "orphan_terminal_reaped":
+        return False, "orphan_terminal_reaped"
     if str(row.get("mode") or "warm").strip().lower() != "warm":
         return False, "non_warm_mode"
     slot_state = str(row.get("slot_state") or "").strip().upper()
@@ -1164,6 +1206,38 @@ def _guard_cycle(
             report_suffix=report_suffix,
         )
         initial_rows = list(initial_report.get("slots") or [])
+    orphan_reaper_payload: dict[str, Any] = {
+        "enabled": str(os.getenv("RUNNER_REAP_ORPHAN_SLOT_TERMINALS", "1")).strip().lower()
+        in ("1", "true", "yes", "on"),
+        "reaped_count": 0,
+        "actions": [],
+        "skipped": {},
+    }
+    if not paused:
+        try:
+            orphan_reaper = reap_orphan_slot_terminals(
+                env,
+                selected_slots=selected_slots,
+                log=None,
+            )
+            orphan_reaper_payload = orphan_reaper.to_dict()
+            if orphan_reaper.reaped_count:
+                initial_report = build_report(
+                    env,
+                    slots=len(selected_slots),
+                    slot_ids=",".join(selected_slots),
+                    shard_name=shard_name,
+                    report_suffix=report_suffix,
+                )
+                initial_rows = list(initial_report.get("slots") or [])
+        except Exception as exc:
+            orphan_reaper_payload = {
+                "enabled": True,
+                "reaped_count": 0,
+                "actions": [],
+                "skipped": {},
+                "error": f"{type(exc).__name__}:{exc}",
+            }
     initial_row_map = {str(row.get("slot_id") or "").strip().lower(): dict(row) for row in initial_rows}
     initially_running = int(initial_report.get("running_slots") or 0)
     for slot_id in list(selected_slots):
@@ -1350,6 +1424,7 @@ def _guard_cycle(
         "repair_slots": repair_slots,
         "repair_exit_code": repair_exit_code,
         "stale_bindings_cleared": stale_bindings_cleared,
+        "orphan_terminal_reaper": orphan_reaper_payload,
         "running_recovered_slots": running_recovered_slots,
         "mql_surface_cleanup_count": mql_surface_cleanup_count,
         "skipped": skipped,

@@ -1,0 +1,5 @@
+InpBridgeId=runner-win-01_template
+
+InpPollMs=50
+
+InpHeartbeatSec=1

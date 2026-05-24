@@ -68,17 +68,8 @@ for ($i = 1; $i -le $SlotCount; $i++) {
 Section "Create runtime directories"
 $dirs = @("active_jobs", "slot_registry", "control_plane\commands", "control_plane\events", "execution_requests", "execution_responses", "execution_snapshots")
 foreach ($rel in $dirs) { New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "runner\app\storage\$rel") | Out-Null }
-if (-not $SkipEaCompile) {
-    Section "Compile EA bridge prebuilt"
-    $mq5 = Join-Path $RepoRoot "labs\ea_bridge_minimal\mql5\Experts\CNTX\CNTX_EABridge_Lab.mq5"
-    $meta = Join-Path ${env:ProgramFiles} "MetaTrader 5\MetaEditor64.exe"
-    if ((Test-Path -LiteralPath $mq5) -and (Test-Path -LiteralPath $meta)) {
-        $log = Join-Path $RepoRoot "logs\cntx_ea_bridge_compile.log"
-        & $meta "/compile:$mq5" "/log:$log"
-        if ($LASTEXITCODE -ne 0) { throw "EA compile failed exit=$LASTEXITCODE log=$log" }
-        Get-Content -LiteralPath $log -Tail 5
-    } else { Write-Warning "EA compile skipped: mq5 or MetaEditor64.exe not found." }
-}
+Section "Deploy EA bridge runtime to slots"
+& (Join-Path $RepoRoot "tools\deploy_ea_bridge_to_slots.ps1") -RepoRoot $RepoRoot -SlotsRoot $SlotsRoot -SkipCompile:$SkipEaCompile
 Section "Install/start runner"
 if ($NoStart) {
     & (Join-Path $RepoRoot "scripts\install_system_watchdog_nssm.ps1") -ServiceName $ServiceName -RepoRoot $RepoRoot

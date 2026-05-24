@@ -23,12 +23,17 @@ from ..active_job_owner import can_update_active_job_from_worker, preserve_launc
 from ..env_helpers import _runner_env_storage, _warm_inbox_after_detach
 from ..events import _make_error_event, _push_event
 from ..execution_bridge import start_worker_execution_bridge
-from ..ea_bridge_runtime import (
+from runner.mt5_executor.ea_bridge_runtime import (
     check_ea_bridge_ready_once,
     ea_bridge_enabled,
     prepare_ea_bridge_slot,
     start_ea_file_execution_bridge,
     wait_for_ea_bridge_ready,
+)
+from runner.mt5_executor.direct_ea_runtime import (
+    direct_ea_runtime_allowed,
+    direct_ea_runtime_enabled,
+    prepare_direct_ea_slot,
 )
 from ..heartbeat import _heartbeat_extra_from_job, _heartbeat_loop
 from ..lifecycle import (
@@ -39,9 +44,15 @@ from ..lifecycle import (
     _read_detach_signal,
     _write_detach_ack_file,
 )
-from ..mt5_core import _safe_mt5_init_with_retry, _spawn_mt5_for_ea_bridge_and_wait, _wait_for_broker_connection
+from ..mt5_core import (
+    _safe_mt5_init_with_retry,
+    _spawn_mt5_for_ea_bridge_and_wait,
+    _wait_for_broker_connection,
+    classify_terminal_log_failure_reason,
+)
 from ..strategy import _run_strategy
 from .guards import local_bot_trading_is_locked
+from runner.schemas.bot_runtime_classifier import BotRuntimeKind, classify_bot_runtime
 
 try:
     from runner.app.shared.runtime_secrets import consume_runtime_password_secret
@@ -88,29 +99,14 @@ def _first_text(*values: Any) -> str:
 
 
 def _job_is_backend_executor_only(job: dict[str, Any]) -> bool:
-    payload = dict(job.get("payload") or {})
-    hints = dict(job.get("resource_hints") or {})
-    bot_type = _first_text(job.get("bot_type"), hints.get("bot_type"), payload.get("bot_type")).lower()
-    execution_owner = _first_text(
-        job.get("execution_owner"),
-        hints.get("execution_owner"),
-        payload.get("execution_owner"),
-    ).lower()
-    windows_role = _first_text(
-        job.get("windows_role"),
-        hints.get("windows_role"),
-        payload.get("windows_role"),
-    ).lower()
-    requires_executor_slot = (
-        _truthy(job.get("requires_executor_slot"))
-        or _truthy(hints.get("requires_executor_slot"))
-        or _truthy(payload.get("requires_executor_slot"))
-    )
-    return (
-        bot_type == "backend_webhook_signal"
-        and execution_owner == "linux_backend"
-        and (windows_role == "mt5_executor_only" or requires_executor_slot)
-    )
+    return classify_bot_runtime(job).is_backend_signal_executor
+
+
+def _job_runs_local_windows_strategy(job: dict[str, Any]) -> bool:
+    return classify_bot_runtime(job).kind in {
+        BotRuntimeKind.WINDOWS_PYTHON_MT5,
+        BotRuntimeKind.WINDOWS_RUNNER,
+    }
 
 
 def _read_text_auto(path: Path) -> str:
@@ -140,6 +136,23 @@ def _slot_terminal_log_contains(slot_dir: str, needle: str) -> bool:
         except Exception:
             continue
     return False
+
+
+def _slot_terminal_log_failure_reason(slot_dir: str) -> str:
+    candidates: list[Path] = []
+    for name in ("logs", "Logs"):
+        log_dir = Path(slot_dir) / name
+        if not log_dir.is_dir():
+            continue
+        candidates.extend(path for path in log_dir.glob("*.log") if len(path.stem) == 8 and path.stem.isdigit())
+    for path in sorted(candidates, key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)[:3]:
+        try:
+            reason = classify_terminal_log_failure_reason(_read_text_auto(path))
+        except Exception:
+            reason = ""
+        if reason:
+            return reason
+    return ""
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -1071,6 +1084,84 @@ def _hold_backend_executor_bridge(
     return None
 
 
+def _hold_direct_ea_runtime(
+    job: dict[str, Any],
+    log,
+    *,
+    profile_id: str,
+    slot_id: str,
+    terminal_path: str,
+    slot_dir: str,
+    stop_hb: threading.Event,
+) -> str | None:
+    """Keep a Windows-owned direct MT5 EA terminal alive until detach/stop."""
+
+    detach_requested = threading.Event()
+    hb_thread = threading.Thread(
+        target=_heartbeat_loop,
+        args=(
+            slot_id,
+            profile_id,
+            stop_hb,
+            float(os.getenv("HEARTBEAT_SEC", "5")),
+            _heartbeat_extra_from_job(
+                job,
+                cmd_type="start_bot",
+                prepared=False,
+                terminal_path=terminal_path,
+            ),
+        ),
+        daemon=True,
+    )
+    hb_thread.start()
+    threading.Thread(
+        target=_detach_signal_watcher,
+        args=(profile_id, stop_hb, detach_requested, log),
+        daemon=True,
+    ).start()
+    log.info(
+        "[DIRECT_EA] runtime_hold_start profile_id=%s slot_id=%s terminal_path=%s expert=%s",
+        profile_id,
+        slot_id,
+        terminal_path,
+        (job.get("direct_ea") or {}).get("expert") if isinstance(job.get("direct_ea"), dict) else "",
+    )
+
+    keep_prepared_after_stop = False
+    detach_cleanup_ok = False
+    try:
+        while not stop_hb.is_set():
+            if detach_requested.is_set():
+                break
+            time.sleep(0.15)
+    finally:
+        if detach_requested.is_set():
+            keep_prepared_after_stop = _stop_should_keep_prepared(profile_id)
+            if keep_prepared_after_stop:
+                detach_cleanup_ok = True
+            else:
+                try:
+                    detach_cleanup_ok = _perform_soft_detach_cleanup(job, log, terminal_path, slot_dir, profile_id, slot_id)
+                except Exception as exc:
+                    log.exception("[DIRECT_EA] soft_detach_cleanup_failed profile_id=%s err=%s", profile_id, exc)
+        stop_hb.set()
+        if hb_thread.is_alive():
+            hb_thread.join(timeout=1.0)
+
+    if detach_requested.is_set():
+        log.info(
+            "[DIRECT_EA] runtime_hold_stop profile_id=%s slot_id=%s cleanup_ok=%s keep_prepared=%s",
+            profile_id,
+            slot_id,
+            detach_cleanup_ok,
+            keep_prepared_after_stop,
+        )
+        if keep_prepared_after_stop:
+            return _hold_prepared_after_stop(job, log, terminal_path, slot_dir, profile_id, slot_id)
+        return "warm_loop" if detach_cleanup_ok and _warm_inbox_after_detach(_runner_env_storage()) else None
+    return None
+
+
 def _runtime_algo_config_enabled(terminal_path: str) -> bool:
     try:
         from pathlib import Path as _Path
@@ -1460,11 +1551,7 @@ def run_bot(
     init_retry_count = int(os.getenv("MT5_INIT_RETRY_COUNT", "2"))
     login_timeout_sec = float(os.getenv("MT5_LOGIN_TIMEOUT_SEC", "120"))
     templates_root = os.getenv("TEMPLATES_ROOT", "")
-    recovery_templates_root = str(
-        job.get("force_templates_root")
-        or os.getenv("RUNNER_RECOVERY_TEMPLATES_ROOT")
-        or ""
-    ).strip()
+    recovery_templates_root = job.get("force_templates_root") or os.getenv("RUNNER_RECOVERY_TEMPLATES_ROOT") or ""
     skip_attached_start_checks = _skip_attached_start_mt5_checks(
         cmd_type,
         already_initialized=already_initialized,
@@ -1491,7 +1578,8 @@ def run_bot(
         return
 
     runtime_start = cmd_type == "start_bot"
-    use_ea_bridge = ea_bridge_enabled(cmd_type)
+    direct_ea_runtime = runtime_start and direct_ea_runtime_enabled(job)
+    use_ea_bridge = ea_bridge_enabled(cmd_type) and not direct_ea_runtime
     if already_initialized and (runtime_start or prepare_only):
         owner_ok, owner_reason = _assert_exact_slot_terminal_owner(
             terminal_path=terminal_path,
@@ -1533,6 +1621,32 @@ def run_bot(
         )
         _mark_active_job_fatal(profile_id, log, reason=reason, message=reason, owner_job=job)
         _push_event(_make_error_event(job, reason))
+        return
+
+    if direct_ea_runtime and not direct_ea_runtime_allowed():
+        reason = "direct_ea_runtime_disabled"
+        log.error(
+            "[DIRECT_EA] start rejected profile_id=%s slot_id=%s bot_code=%s reason=%s",
+            profile_id,
+            slot_id,
+            job.get("bot_code") or job.get("strategy_id"),
+            reason,
+        )
+        _mark_active_job_fatal(profile_id, log, reason=reason, message=reason, owner_job=job)
+        _push_event(_make_error_event(job, reason, reason, cmd_type))
+        return
+
+    if direct_ea_runtime and already_initialized:
+        reason = "direct_ea_attached_terminal_not_supported"
+        log.error(
+            "[DIRECT_EA] start rejected profile_id=%s slot_id=%s bot_code=%s reason=%s",
+            profile_id,
+            slot_id,
+            job.get("bot_code") or job.get("strategy_id"),
+            reason,
+        )
+        _mark_active_job_fatal(profile_id, log, reason=reason, message=reason, owner_job=job)
+        _push_event(_make_error_event(job, reason, reason, cmd_type))
         return
 
     if prepare_only:
@@ -1758,6 +1872,41 @@ def run_bot(
             )
             return
 
+        if direct_ea_runtime:
+            try:
+                _ph("direct_ea_prepare_begin")
+                direct_ea = prepare_direct_ea_slot(
+                    slot_dir=slot_dir,
+                    config_path=config_path,
+                    job=job,
+                    log=log,
+                )
+                job["direct_ea"] = direct_ea
+                job["execution_bridge_mode"] = "direct_mt5_ea"
+                job["external_runtime_owns_mt5"] = True
+                _ph("direct_ea_prepare_end")
+            except Exception as exc:
+                _ph("direct_ea_prepare_end", "fail")
+                log.exception(
+                    "[DIRECT_EA] prepare failed profile_id=%s slot_id=%s err=%s",
+                    profile_id,
+                    slot_id,
+                    exc,
+                )
+                reason = str(exc).split(":", 1)[0].strip() or "direct_ea_prepare_failed"
+                _mark_active_job_fatal(profile_id, log, reason=reason, message=str(exc), owner_job=job)
+                _push_event(_make_error_event(job, reason, str(exc), cmd_type))
+                _cleanup_failed_mt5_session(
+                    job,
+                    log,
+                    terminal_path,
+                    slot_dir,
+                    profile_id,
+                    slot_id,
+                    reason=reason,
+                )
+                return
+
         if use_ea_bridge:
             try:
                 _ph("ea_bridge_prepare_begin")
@@ -1853,6 +2002,51 @@ def run_bot(
             )
             _ph("mt5_init_begin", "skipped")
             _ph("mt5_init_end", "skipped")
+        elif direct_ea_runtime:
+            _ph("mt5_init_begin", "direct_ea")
+            if not _spawn_mt5_for_ea_bridge_and_wait(
+                terminal_path=terminal_path,
+                slot_dir=slot_dir,
+                timeout_sec=effective_boot_timeout_sec,
+                config_path=config_path,
+                log=log,
+                login=login,
+                password=password,
+                server=server,
+                log_ready_login=login,
+                log_ready_server=server,
+            ):
+                err_msg = _slot_terminal_log_failure_reason(slot_dir) or "direct_ea_terminal_log_ready_failed"
+                log.error(
+                    "[DIRECT_EA] terminal launch/log-ready failed profile_id=%s slot_id=%s terminal_path=%s slot_dir=%s config_path=%s",
+                    profile_id,
+                    slot_id,
+                    terminal_path,
+                    slot_dir,
+                    config_path,
+                )
+                _mark_active_job_fatal(
+                    profile_id,
+                    log,
+                    reason=err_msg,
+                    message=err_msg,
+                    owner_job=job,
+                    runtime_state="fatal_trading_disabled_on_server"
+                    if err_msg == "trading_disabled_on_server"
+                    else "fatal_login_error",
+                )
+                _push_event(_make_error_event(job, err_msg, err_msg, cmd_type))
+                _cleanup_failed_mt5_session(
+                    job,
+                    log,
+                    terminal_path,
+                    slot_dir,
+                    profile_id,
+                    slot_id,
+                    reason=err_msg,
+                )
+                return
+            _ph("mt5_init_end", "direct_ea")
         elif use_ea_bridge:
             ea_bridge_ready_probe = None
             if _env_flag("RUNNER_EA_BRIDGE_HEARTBEAT_READY_BEFORE_LOG", True):
@@ -1892,11 +2086,7 @@ def run_bot(
                 log_ready_server=server,
                 ready_probe=ea_bridge_ready_probe,
             ):
-                err_msg = (
-                    "trading_disabled_on_server"
-                    if _slot_terminal_log_contains(slot_dir, "trading has been disabled")
-                    else "ea_bridge_terminal_log_ready_failed"
-                )
+                err_msg = _slot_terminal_log_failure_reason(slot_dir) or "ea_bridge_terminal_log_ready_failed"
                 log.error(
                     "[EA_BRIDGE] terminal launch/log-ready failed profile_id=%s slot_id=%s terminal_path=%s slot_dir=%s config_path=%s",
                     profile_id,
@@ -1941,11 +2131,7 @@ def run_bot(
                 log_ready_login=login,
                 log_ready_server=server,
             ):
-                err_msg = (
-                    "trading_disabled_on_server"
-                    if _slot_terminal_log_contains(slot_dir, "trading has been disabled")
-                    else "prepare_terminal_log_ready_failed"
-                )
+                err_msg = _slot_terminal_log_failure_reason(slot_dir) or "prepare_terminal_log_ready_failed"
                 log.error(
                     "[PREPARE_ACCOUNT] terminal launch/log-ready failed profile_id=%s slot_id=%s terminal_path=%s slot_dir=%s config_path=%s",
                     profile_id,
@@ -2012,7 +2198,7 @@ def run_bot(
 
             _ph("mt5_init_end")
         # Always call mt5.login after successful initialize. Hot-swap: timeout + verify; on hang/mismatch, cold restart.
-        if mt5 and not prepare_only and not skip_attached_start_checks and not use_ea_bridge:
+        if mt5 and not prepare_only and not skip_attached_start_checks and not use_ea_bridge and not direct_ea_runtime:
             _ph("mt5_login_begin")
             mode = "hot_swap" if already_initialized else "cold_start"
             login_timeout_sec = float(os.getenv("MT5_LOGIN_TIMEOUT_SEC", "120"))
@@ -2244,6 +2430,8 @@ def run_bot(
 
     if use_ea_bridge:
         _ph("broker_wait_end", "ea_bridge_skipped")
+    elif direct_ea_runtime:
+        _ph("broker_wait_end", "direct_ea_skipped")
     elif prepare_only:
         _ph("broker_wait_end", "terminal_log_ready_skipped")
     elif skip_attached_start_checks:
@@ -2488,7 +2676,28 @@ def run_bot(
             )
             return
 
-    if runtime_start and not use_ea_bridge:
+    if runtime_start and direct_ea_runtime:
+        if not _mark_active_job_running(
+            profile_id,
+            log,
+            job=job,
+            slot_id=slot_id,
+            terminal_path=terminal_path,
+            bridge_mode="direct_mt5_ea",
+        ):
+            _ph("active_job_running_mark", "stale")
+            _cleanup_failed_mt5_session(
+                job,
+                log,
+                terminal_path,
+                slot_dir,
+                profile_id,
+                slot_id,
+                reason="active_job_cancelled_during_bootstrap",
+            )
+            return
+
+    if runtime_start and not use_ea_bridge and not direct_ea_runtime:
         _ph("trade_ready_begin")
         if not _ensure_start_bot_trade_ready(
             job,
@@ -2642,8 +2851,26 @@ def run_bot(
                 pass
         return
 
+    if direct_ea_runtime:
+        log.info(
+            "[DIRECT_EA] local_strategy_skipped profile_id=%s slot_id=%s strategy_id=%s",
+            profile_id,
+            slot_id,
+            strategy_id,
+        )
+        return _hold_direct_ea_runtime(
+            job,
+            log,
+            profile_id=profile_id,
+            slot_id=slot_id,
+            terminal_path=terminal_path,
+            slot_dir=slot_dir,
+            stop_hb=stop_hb,
+        )
+
     if _job_is_backend_executor_only(job) or (
         use_ea_bridge
+        and not _job_runs_local_windows_strategy(job)
         and os.getenv("RUNNER_EA_BRIDGE_BACKEND_EXECUTOR_ONLY", "1").strip().lower() in ("1", "true", "yes", "on")
     ):
         log.info(

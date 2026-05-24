@@ -22,3 +22,8 @@ To add a backend-owned bot:
 
 Direct child folders starting with `_` or `.` are intentionally ignored by the
 Windows catalog scanner.
+
+For Windows-owned MT5 EA packages, use the separate `bot-ea` catalog lane. Do
+not place direct-EA bot packages in `bot-runner`; this keeps backend-owned
+TradingView signal bots and Windows-owned EA bots from drifting into the same
+runtime contract.

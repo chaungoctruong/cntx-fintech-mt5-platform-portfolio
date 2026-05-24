@@ -2,6 +2,6 @@
   "bot_id": "gsalgovip",
   "version": "0.3.0",
   "execution_owner": "linux_backend",
-  "windows_role": "catalog_and_execution_stub",
+  "windows_role": "mt5_executor_only",
   "trading_enabled_on_windows": false
 }

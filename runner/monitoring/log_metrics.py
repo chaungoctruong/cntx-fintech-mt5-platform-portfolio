@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from runner.app.shared.terminal_process import terminal_pids_for_path
 from runner.models.slot_runtime import SlotState
 
 
@@ -58,7 +59,12 @@ class LogMetricsCollector:
             elif record.state == SlotState.WARM_IDLE:
                 counts["slots_warm_idle"] += 1
             metadata = dict(getattr(record, "metadata", {}) or {})
-            if metadata.get("duplicate_terminal_pids"):
+            terminal_path = str(getattr(record, "terminal_path", "") or "").strip()
+            try:
+                duplicate_terminal_pids = terminal_pids_for_path(terminal_path) if terminal_path else []
+            except Exception:
+                duplicate_terminal_pids = list(metadata.get("duplicate_terminal_pids") or [])
+            if len(duplicate_terminal_pids) > 1:
                 counts["duplicate_terminal_slots"] += 1
             if metadata.get("resident_worker_owner") or metadata.get("resident_worker_pid"):
                 counts["resident_worker_slots"] += 1

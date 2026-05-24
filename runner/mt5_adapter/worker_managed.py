@@ -12,6 +12,8 @@ except ImportError:
     psutil = None
 
 from runner.app.shared.config import RunnerEnv
+from runner.app.shared.execution_bridge_files import read_json
+from runner.app.shared.execution_bridge_logic import execution_error_code_from_payload
 from runner.app.shared.logger import LogContext
 from runner.mt5_adapter.base import MT5OrderResult, MT5SlotSession
 from runner.mt5_adapter.file_bridge import FileBridgeClient
@@ -20,6 +22,22 @@ from runner.models.slot_runtime import SlotRuntimeRecord
 
 
 log = logging.getLogger("runner.mt5_adapter.worker_managed")
+
+_SNAPSHOT_READ_RETRY_SEC = 0.35
+_SNAPSHOT_READ_POLL_SEC = 0.025
+
+
+def _normalize_rejected_result(result: Any, *, default_reason: str = "execution_rejected") -> MT5OrderResult:
+    payload = dict(getattr(result, "payload", None) or {})
+    accepted = bool(getattr(result, "accepted", False))
+    reason = str(getattr(result, "reason", "") or "").strip()
+    if accepted:
+        return MT5OrderResult(True, reason=reason, payload=payload)
+    error_code = execution_error_code_from_payload(payload, default_reason=reason or default_reason)
+    payload["reason"] = error_code
+    payload["error_code"] = error_code
+    payload.setdefault("error", str(payload.get("retcode_message") or ""))
+    return MT5OrderResult(False, reason=error_code, payload=payload)
 
 
 class WorkerManagedMT5Adapter:
@@ -57,17 +75,23 @@ class WorkerManagedMT5Adapter:
         if not path.is_file():
             return {}
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            payload = read_json(
+                path,
+                deadline=time.time() + _SNAPSHOT_READ_RETRY_SEC,
+                poll_sec=_SNAPSHOT_READ_POLL_SEC,
+            )
+            return dict(payload or {})
         except Exception:
             log.warning(
                 "persisted snapshot unreadable; falling back to empty",
                 exc_info=True,
                 extra={
                     "phase": "snapshot_load",
-                    "reason": "snapshot_json_invalid",
+                    "reason": "snapshot_read_retry_exhausted",
                     "slot_id": slot_id,
                     "path": str(path),
-                    "hint": "snapshot writer crashed mid-write or disk error; bridge_available will be reported False",
+                    "retry_sec": _SNAPSHOT_READ_RETRY_SEC,
+                    "hint": "snapshot stayed locked or invalid after retry; bridge_available will be reported from fallback",
                 },
             )
             return {}
@@ -252,7 +276,7 @@ class WorkerManagedMT5Adapter:
                 trace_id=str(request.get("trace_id") or ""),
                 command_id=str(request.get("command_id") or ""),
             )
-            return MT5OrderResult(result.accepted, reason=result.reason, payload=dict(result.payload or {}))
+            return _normalize_rejected_result(result, default_reason="order_send_failed")
         except Exception as exc:
             log.error(
                 "place_order bridge call failed",
@@ -281,7 +305,7 @@ class WorkerManagedMT5Adapter:
                 trace_id=str(request.get("trace_id") or ""),
                 command_id=str(request.get("command_id") or ""),
             )
-            return MT5OrderResult(result.accepted, reason=result.reason, payload=dict(result.payload or {}))
+            return _normalize_rejected_result(result, default_reason="close_failed")
         except Exception as exc:
             log.error(
                 "close_order bridge call failed",
@@ -296,6 +320,67 @@ class WorkerManagedMT5Adapter:
                     "command_id": str(request.get("command_id") or ""),
                     "ticket": request.get("ticket"),
                     "hint": "IPC bridge raised before CLOSE_ORDER ack; position may still be open in MT5",
+                },
+            )
+            return self._unsupported(str(exc))
+
+    def cancel_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
+        try:
+            result = self._bridge.request(
+                session.slot_id,
+                "CANCEL_ORDER",
+                session=session,
+                request_payload=request,
+                trace_id=str(request.get("trace_id") or ""),
+                command_id=str(request.get("command_id") or ""),
+            )
+            return _normalize_rejected_result(result, default_reason="cancel_failed")
+        except Exception as exc:
+            log.error(
+                "cancel_order bridge call failed",
+                exc_info=True,
+                extra={
+                    "phase": "cancel_order",
+                    "reason": "bridge_error",
+                    "slot_id": session.slot_id,
+                    "account_id": session.account_id,
+                    "deployment_id": session.deployment_id,
+                    "trace_id": str(request.get("trace_id") or ""),
+                    "command_id": str(request.get("command_id") or ""),
+                    "ticket": request.get("ticket") or request.get("order"),
+                    "hint": "IPC bridge raised before CANCEL_ORDER ack; pending order may still exist in MT5",
+                },
+            )
+            return self._unsupported(str(exc))
+
+    def cancel_pending_orders(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
+        command_type = str(request.get("command_type") or "CANCEL_ALL_PENDING_BY_MAGIC").strip().upper()
+        try:
+            result = self._bridge.request(
+                session.slot_id,
+                command_type,
+                session=session,
+                request_payload=request,
+                trace_id=str(request.get("trace_id") or ""),
+                command_id=str(request.get("command_id") or ""),
+            )
+            return _normalize_rejected_result(result, default_reason="pending_cancel_failed")
+        except Exception as exc:
+            log.error(
+                "cancel_pending_orders bridge call failed",
+                exc_info=True,
+                extra={
+                    "phase": "cancel_pending_orders",
+                    "reason": "bridge_error",
+                    "slot_id": session.slot_id,
+                    "account_id": session.account_id,
+                    "deployment_id": session.deployment_id,
+                    "trace_id": str(request.get("trace_id") or ""),
+                    "command_id": str(request.get("command_id") or ""),
+                    "command_type": command_type,
+                    "symbol": request.get("symbol"),
+                    "magic": request.get("magic"),
+                    "hint": "IPC bridge raised before bulk pending cancel ack; verify via orders_get on next sync",
                 },
             )
             return self._unsupported(str(exc))
@@ -329,4 +414,10 @@ class MockExecutionAdapter:
         return MT5OrderResult(True, payload={"session": session.slot_id, "request": request})
 
     def close_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
+        return MT5OrderResult(True, payload={"session": session.slot_id, "request": request})
+
+    def cancel_order(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
+        return MT5OrderResult(True, payload={"session": session.slot_id, "request": request})
+
+    def cancel_pending_orders(self, session: MT5SlotSession, request: dict[str, Any]) -> MT5OrderResult:
         return MT5OrderResult(True, payload={"session": session.slot_id, "request": request})

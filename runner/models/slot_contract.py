@@ -202,6 +202,71 @@ def _supported_runtime_adapters(record: SlotRuntimeRecord) -> list[str]:
     return supported
 
 
+def _login_slot_reserved(record: SlotRuntimeRecord) -> bool:
+    return bool(record.metadata.get("prepare_account_pending")) or (
+        record.binding is not None
+        and str(record.binding.bot_name or "").strip().lower() == "prepare_account"
+    )
+
+
+def _login_slot_ttl_sec(record: SlotRuntimeRecord) -> int:
+    try:
+        return max(1, int(float(record.metadata.get("login_slot_ttl_sec") or 300)))
+    except Exception:
+        return 300
+
+
+def _login_slot_prepared_at(record: SlotRuntimeRecord) -> float:
+    return max(
+        _safe_float(record.metadata.get("login_slot_prepared_at")),
+        _safe_float(record.metadata.get("prepared_at")),
+    )
+
+
+def _login_slot_expires_at(record: SlotRuntimeRecord) -> float:
+    explicit = max(
+        _safe_float(record.metadata.get("login_slot_expires_at")),
+        _safe_float(record.metadata.get("prepared_expires_at")),
+    )
+    if explicit > 0.0:
+        return explicit
+    prepared_at = _login_slot_prepared_at(record)
+    if prepared_at > 0.0:
+        return prepared_at + float(_login_slot_ttl_sec(record))
+    return 0.0
+
+
+def _login_slot_claimable(record: SlotRuntimeRecord, *, now: float) -> bool:
+    if not _login_slot_reserved(record):
+        return False
+    if not (record.binding and str(record.binding.account_id or "").strip()):
+        return False
+    expires_at = _login_slot_expires_at(record)
+    if expires_at > 0.0 and float(now) >= expires_at:
+        return False
+    status = str(record.metadata.get("login_slot_status") or "").strip().lower()
+    return (
+        _truthy(record.metadata.get("login_slot_claimable"))
+        or _truthy(record.metadata.get("login_slot_ready_for_start"))
+        or status in {"prepared", "verified", "claimable"}
+        or _login_slot_prepared_at(record) > 0.0
+        or _safe_float(record.metadata.get("login_slot_verified_at")) > 0.0
+    )
+
+
+def _login_slot_status(record: SlotRuntimeRecord, *, now: float) -> str:
+    if not _login_slot_reserved(record):
+        return ""
+    expires_at = _login_slot_expires_at(record)
+    if expires_at > 0.0 and float(now) >= expires_at:
+        return "expired"
+    if _login_slot_claimable(record, now=now):
+        return "prepared"
+    if _safe_float(record.metadata.get("prepare_account_worker_started_at")) > 0.0 or int(record.worker_pid or 0) > 0:
+        return "preparing"
+    return "reserved"
+
+
 def _start_block_reason(
     record: SlotRuntimeRecord,
     *,
@@ -255,10 +320,29 @@ def slot_inventory_entry(
     bound_deployment_id = record.binding.deployment_id if record.binding else ""
     active_account_id = bound_account_id if record.binding and record.state == SlotState.ACTIVE else ""
     account_id = bound_account_id
+    login_slot_reserved = _login_slot_reserved(record)
+    login_slot_claimable = _login_slot_claimable(record, now=observed_at)
+    login_slot_status = _login_slot_status(record, now=observed_at)
+    login_slot_ttl_sec = _login_slot_ttl_sec(record) if login_slot_reserved else 0
+    login_slot_prepared_at = _login_slot_prepared_at(record) if login_slot_reserved else 0.0
+    login_slot_expires_at = _login_slot_expires_at(record) if login_slot_reserved else 0.0
     if not liveness_state and record.failure_category == SlotFailureCategory.MT5:
         liveness_state = "broken" if record.state == SlotState.BROKEN else "degraded"
     if not liveness_reason and record.failure_category == SlotFailureCategory.MT5:
         liveness_reason = str(record.last_reason or "").strip()
+    raw_liveness_state = liveness_state
+    raw_liveness_reason = liveness_reason
+    bootstrap_liveness_reason = liveness_reason in {"", "runtime_bootstrap_in_progress"}
+    if login_slot_reserved and liveness_state == "degraded" and bootstrap_liveness_reason:
+        if login_slot_claimable:
+            liveness_state = "healthy"
+            liveness_reason = "login_slot_prepared"
+        else:
+            liveness_state = "preparing"
+            liveness_reason = "login_slot_preparing"
+    elif login_slot_claimable and not liveness_state:
+        liveness_state = "healthy"
+        liveness_reason = "login_slot_prepared"
     retry_pending = retry_after > observed_at
     recently_recovered = last_recovered_at > 0.0 and (observed_at - last_recovered_at) <= max(30.0, float(recent_recovery_window_sec))
     terminal_preserved = _terminal_preserved(record)
@@ -287,6 +371,7 @@ def slot_inventory_entry(
         resident_worker_freshness_sec=resident_worker_freshness_sec,
         clean_slot_start_allowed=clean_slot_start_allowed,
     )
+    raw_start_block_reason = start_block_reason
     available_for_new_account = _available_for_new_account(
         record,
         now=observed_at,
@@ -297,13 +382,36 @@ def slot_inventory_entry(
     sticky_account_id = str(record.sticky_account_id or "").strip()
     if available_for_new_account and not record.binding:
         sticky_account_id = ""
+    if login_slot_claimable:
+        start_eligible = True
+        start_eligible_scope = "bound_account"
+        start_block_reason = ""
+    elif available_for_new_account:
+        start_eligible = True
+        start_eligible_scope = "new_account"
+    else:
+        start_eligible = False
+        start_eligible_scope = "none"
+        if login_slot_reserved:
+            start_block_reason = f"login_slot_{login_slot_status or 'reserved'}"
+    raw_control_plane_state = slot_control_plane_state(record.state)
+    control_plane_state = "ready" if login_slot_claimable else raw_control_plane_state
     if clean_slot_start_allowed and "python_mt5_clean_start" not in supported_runtime_adapters:
         supported_runtime_adapters.append("python_mt5_clean_start")
+    if login_slot_claimable and "python_mt5_prepared_login_slot" not in supported_runtime_adapters:
+        supported_runtime_adapters.append("python_mt5_prepared_login_slot")
+    login_reservation_id = str(
+        record.metadata.get("login_reservation_id")
+        or record.metadata.get("reservation_id")
+        or record.metadata.get("binding_id")
+        or ""
+    ).strip()
     return {
         "slot_id": slot_contract_id(record.slot_id),
         "storage_slot_id": slot_storage_id(record.slot_id),
         "runner_state": record.state.value,
-        "control_plane_state": slot_control_plane_state(record.state),
+        "control_plane_state": control_plane_state,
+        "raw_control_plane_state": raw_control_plane_state,
         "state_version": int(record.state_version or 0),
         "account_id": account_id,
         "active_account_id": active_account_id,
@@ -317,11 +425,26 @@ def slot_inventory_entry(
         "updated_at": record.updated_at,
         "has_binding": bool(record.binding),
         "available_for_new_account": available_for_new_account,
-        "start_eligible": available_for_new_account,
+        "start_eligible": start_eligible,
+        "start_eligible_scope": start_eligible_scope,
+        "start_eligible_account_id": bound_account_id if login_slot_claimable else "",
+        "start_eligible_deployment_id": bound_deployment_id if login_slot_claimable else "",
         "start_block_reason": start_block_reason,
+        "raw_start_block_reason": raw_start_block_reason,
         "supported_runtime_adapters": supported_runtime_adapters,
-        "requires_ipc_ready_before_start": True,
+        "requires_ipc_ready_before_start": not (bool(clean_slot_start_allowed) or login_slot_claimable),
         "ipc_ready": ipc_ready,
+        "login_slot_reserved": login_slot_reserved,
+        "login_slot_status": login_slot_status,
+        "login_slot_claimable": login_slot_claimable,
+        "login_slot_account_id": bound_account_id if login_slot_reserved else "",
+        "login_slot_deployment_id": bound_deployment_id if login_slot_reserved else "",
+        "login_slot_ttl_sec": login_slot_ttl_sec,
+        "login_slot_prepared_at": login_slot_prepared_at,
+        "login_slot_expires_at": login_slot_expires_at,
+        "login_reservation_id": login_reservation_id,
+        "reservation_id": str(record.metadata.get("reservation_id") or login_reservation_id).strip(),
+        "binding_id": str(record.metadata.get("binding_id") or "").strip(),
         "broker": str(record.metadata.get("broker") or "").strip(),
         "server": str(record.metadata.get("server") or "").strip(),
         "last_ipc_healthcheck_at": ipc_health_at,
@@ -341,6 +464,8 @@ def slot_inventory_entry(
         "mt5_observed": mt5_observed,
         "mt5_liveness_state": liveness_state,
         "mt5_liveness_reason": liveness_reason,
+        "mt5_liveness_original_state": raw_liveness_state,
+        "mt5_liveness_original_reason": raw_liveness_reason,
         "mt5_recycle_required": bool(recycle.get("required")),
         "mt5_recycle_scope": str(recycle.get("scope") or "").strip().lower(),
         "mt5_recovery_status": recovery_status,

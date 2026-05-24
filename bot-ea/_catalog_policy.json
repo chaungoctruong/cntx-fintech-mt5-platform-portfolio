@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "registry_role": "windows_ea_catalog_registry",
+  "catalog_lane": "bot_ea",
+  "manifest_required": true,
+  "manifest_name": "bot_manifest.json",
+  "skip_prefixes": ["_", "."],
+  "templates_not_scanned": true,
+  "no_secret": true,
+  "no_account": true,
+  "no_mt5_path": true,
+  "no_mt5_launch_in_catalog_phase": true,
+  "no_webhook_server_on_windows": true
+}

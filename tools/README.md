@@ -13,6 +13,8 @@ ChÃ­nh sÃ¡ch lá»‡nh/Redis cá»§a há»‡ thá»‘ng: [`../AGENTS.md`
 | `clear_runtime_logs_for_new_run.ps1` | Dá»n log runtime trÆ°á»›c phiÃªn cháº¡y má»›i. |
 | `log_query.py` | Truy váº¥n / lá»c log (CLI). |
 | `mt5_slot_lifecycle_probe.ps1` | ThÄƒm dÃ² vÃ²ng Ä‘á»i slot MT5. |
+| `request_runner_code_reload.ps1` | Ghi marker reload để watchdog restart nhẹ `node_control` và nạp code mới, không restart MT5 slot terminals. |
+| `deploy_ea_bridge_to_slots.ps1` | Compile EA bridge trong `labs` vÃ  deploy chá»‰ `.ex5` xuá»‘ng slot production. |
 | `setup_redis_host_178.ps1` | Thiáº¿t láº­p Redis trÃªn host (mÃ´i trÆ°á»ng 178). |
 | `ssh_tunnel_178.py` | Tunnel SSH (mÃ´i trÆ°á»ng 178). |
 | `sync_host_178_env.ps1` | Äá»“ng bá»™ biáº¿n mÃ´i trÆ°á»ng host 178. |

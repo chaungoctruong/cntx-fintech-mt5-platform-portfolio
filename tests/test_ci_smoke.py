@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -12,10 +13,11 @@ from unittest.mock import patch
 from runner._version import reset_cache_for_tests, runner_version_info
 from runner.app.shared.broker_routing import (
     broker_capabilities_payload,
+    broker_capability_tags,
     command_broker_key,
     runner_supports_command_broker,
 )
-from runner.app.shared.execution_bridge_files import write_json_atomic
+from runner.app.shared.execution_bridge_files import read_json, write_json_atomic
 from runner.models.slot_contract import slot_contract_id, slot_storage_id
 from runner.control_plane.service import RunnerControlPlaneService
 from runner.control_plane.registration import build_runner_registration_payload
@@ -45,6 +47,7 @@ class RunnerCiSmokeTests(unittest.TestCase):
         self.assertEqual(decision["runner_id"], "ci-runner")
         self.assertEqual(decision["active_users"], 0)
         self.assertTrue(decision["accepting_new_accounts"])
+        self.assertEqual(decision["active_limit"], 15)
         self.assertEqual(decision["available_soft_slots"], 13)
         self.assertEqual(decision["available_hard_slots"], 15)
 
@@ -63,6 +66,10 @@ class RunnerCiSmokeTests(unittest.TestCase):
         )
 
         self.assertEqual(broker_capabilities_payload(env)["runner_pool"], "dbg")
+        self.assertTrue(broker_capabilities_payload(env)["supports_pending_limit_orders"])
+        self.assertEqual(broker_capabilities_payload(env)["runner_order_contract_version"], 3)
+        self.assertEqual(broker_capabilities_payload(env)["supported_sl_tp_units"], ["price_distance"])
+        self.assertIn("pending_limit_orders", broker_capability_tags(env))
         self.assertEqual(command_broker_key({"payload": {"broker": "Exness"}}), "exness")
         self.assertFalse(runner_supports_command_broker({"payload": {"broker": "Exness"}}, env))
         self.assertTrue(
@@ -99,7 +106,14 @@ class RunnerCiSmokeTests(unittest.TestCase):
         self.assertEqual(payload["capabilities"]["runner_pool"], "dbg")
         self.assertEqual(payload["capabilities"]["supported_brokers"], ["dbg"])
         self.assertEqual(payload["capabilities"]["supported_mt5_servers"], ["DBGMarkets-Live"])
+        self.assertTrue(payload["capabilities"]["supports_pending_limit_orders"])
+        self.assertTrue(payload["capabilities"]["supports_limit_orders"])
+        self.assertTrue(payload["capabilities"]["supports_pending_orders"])
+        self.assertEqual(payload["capabilities"]["runner_order_contract_version"], 3)
+        self.assertEqual(payload["capabilities"]["supported_sl_tp_units"], ["price_distance"])
         self.assertIn("broker:dbg", payload["capability_tags"])
+        self.assertIn("pending_limit_orders", payload["capability_tags"])
+        self.assertIn("limit_orders", payload["capability_tags"])
 
     def test_control_plane_rejects_unsupported_login_broker(self) -> None:
         with TemporaryDirectory() as tmp_dir:
@@ -428,7 +442,10 @@ class RunnerCiSmokeTests(unittest.TestCase):
             SlotManager(),
             runner_id="runner-win-02",
             interval_sec=3.0,
-            capability_provider=lambda: broker_capabilities_payload(env),
+            capability_provider=lambda: {
+                **broker_capabilities_payload(env),
+                "capability_tags": broker_capability_tags(env),
+            },
         )
         publisher.agent = agent
         agent._run()
@@ -438,8 +455,13 @@ class RunnerCiSmokeTests(unittest.TestCase):
         self.assertEqual(heartbeat.payload["runner_pool"], "dbg")
         self.assertEqual(heartbeat.payload["supported_brokers"], ["dbg"])
         self.assertEqual(heartbeat.payload["supported_mt5_servers"], ["DBGMarkets-Live"])
+        self.assertTrue(heartbeat.payload["capabilities"]["supports_pending_limit_orders"])
+        self.assertEqual(heartbeat.payload["capabilities"]["runner_order_contract_version"], 3)
+        self.assertEqual(heartbeat.payload["capabilities"]["supported_sl_tp_units"], ["price_distance"])
+        self.assertIn("pending_limit_orders", heartbeat.payload["capability_tags"])
         self.assertEqual(heartbeat.payload["slot_inventory"][0]["runner_pool"], "dbg")
         self.assertEqual(heartbeat.payload["slot_inventory"][0]["supported_brokers"], ["dbg"])
+        self.assertTrue(heartbeat.payload["slot_inventory"][0]["capabilities"]["supports_limit_orders"])
 
     def test_print_version_cli(self) -> None:
         out = StringIO()
@@ -468,6 +490,39 @@ class RunnerCiSmokeTests(unittest.TestCase):
             self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
             self.assertEqual(calls["count"], 2)
             sleep_mock.assert_called_once()
+
+    def test_execution_bridge_read_json_retries_transient_locked_file(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            target = Path(tmp_dir) / "slot_06.json"
+            target.write_text(json.dumps({"ok": True}), encoding="utf-8")
+            original_read_text = Path.read_text
+            calls = {"count": 0}
+
+            def flaky_read_text(self: Path, *args, **kwargs) -> str:
+                if self == target and calls["count"] == 0:
+                    calls["count"] += 1
+                    raise PermissionError("target briefly locked")
+                calls["count"] += 1
+                return original_read_text(self, *args, **kwargs)
+
+            with (
+                patch.object(Path, "read_text", flaky_read_text),
+                patch("runner.app.shared.execution_bridge_files.time.sleep", return_value=None) as sleep_mock,
+            ):
+                payload = read_json(target, deadline=time.time() + 1.0, poll_sec=0.01)
+
+            self.assertEqual(payload, {"ok": True})
+            self.assertEqual(calls["count"], 2)
+            sleep_mock.assert_called_once()
+
+    def test_execution_bridge_read_json_accepts_utf8_bom(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            target = Path(tmp_dir) / "cleanup_pending_slot_06.json"
+            target.write_text(json.dumps({"ok": True}), encoding="utf-8-sig")
+
+            payload = read_json(target)
+
+            self.assertEqual(payload, {"ok": True})
 
 
 if __name__ == "__main__":

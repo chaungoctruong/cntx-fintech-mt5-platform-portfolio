@@ -16,6 +16,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, model_validator
 
 from runner.models.slot_runtime import RunnerProfileClass
+from runner.schemas.bot_runtime_classifier import classify_bot_runtime
 
 
 _risk_policy_log = logging.getLogger("runner.schemas.risk_policy")
@@ -34,6 +35,9 @@ class CommandType(StrEnum):
     UPDATE_BOT_CONFIG = "UPDATE_BOT_CONFIG"
     PLACE_ORDER = "PLACE_ORDER"
     CLOSE_ORDER = "CLOSE_ORDER"
+    CANCEL_ORDER = "CANCEL_ORDER"
+    CANCEL_ALL_PENDING_BY_MAGIC = "CANCEL_ALL_PENDING_BY_MAGIC"
+    CANCEL_PENDING_BY_SYMBOL_ACCOUNT = "CANCEL_PENDING_BY_SYMBOL_ACCOUNT"
     SYNC_STATE = "SYNC_STATE"
 
 
@@ -46,12 +50,16 @@ class AccountCredentials(BaseModel):
 
 
 class BotPackageSpec(BaseModel):
+    bot_id: str = ""
+    bot_code: str = ""
     bot_name: str
     bot_version: str = ""
+    version: str = ""
     runtime_language: RuntimeLanguage = RuntimeLanguage.PYTHON
     entrypoint: str
     config_path: str = ""
     profile_class: RunnerProfileClass = RunnerProfileClass.NORMAL
+    catalog_lane: str = ""
     bot_type: str = ""
     execution_owner: str = ""
     windows_role: str = ""
@@ -59,6 +67,12 @@ class BotPackageSpec(BaseModel):
     requires_executor_slot: bool = False
     strategy_tags: list[str] = Field(default_factory=list)
     resource_hints: dict[str, Any] = Field(default_factory=dict)
+    ea: dict[str, Any] = Field(default_factory=dict)
+    platform_contract: dict[str, Any] = Field(default_factory=dict)
+    package_dir: str = ""
+    catalog_root: str = ""
+    catalog_root_path: str = ""
+    manifest_source: str = ""
 
 
 _RISK_POLICY_DEFAULTS: dict[str, Any] = {
@@ -157,68 +171,12 @@ class RunnerCommand(BaseModel):
 
 
 def is_backend_webhook_signal_bot(command: RunnerCommand) -> bool:
-    bot = command.bot
-    payload = dict(command.payload or {})
-    hints = dict(bot.resource_hints or {}) if bot is not None else {}
-
-    bot_type = _first_string(
-        getattr(bot, "bot_type", "") if bot is not None else "",
-        hints.get("bot_type"),
-        payload.get("bot_type"),
-    ).lower()
-    execution_owner = _first_string(
-        getattr(bot, "execution_owner", "") if bot is not None else "",
-        hints.get("execution_owner"),
-        payload.get("execution_owner"),
-    ).lower()
-    windows_role = _first_string(
-        getattr(bot, "windows_role", "") if bot is not None else "",
-        hints.get("windows_role"),
-        payload.get("windows_role"),
-    ).lower()
-    requires_executor_slot = (
-        bool(getattr(bot, "requires_executor_slot", False) if bot is not None else False)
-        or _truthy(hints.get("requires_executor_slot"))
-        or _truthy(payload.get("requires_executor_slot"))
-    )
-
-    if windows_role == "mt5_executor_only":
-        return requires_executor_slot
-    if requires_executor_slot:
-        return True
-    if bot_type == "backend_webhook_signal":
-        return True
-    return execution_owner == "linux_backend" and windows_role in {
-        "signal_executor",
-        "webhook_signal_executor",
-        "backend_webhook_signal_executor",
-    }
+    return classify_bot_runtime(command).is_backend_signal_executor
 
 
 def is_mt5_executor_only_bot(command: RunnerCommand) -> bool:
-    bot = command.bot
-    payload = dict(command.payload or {})
-    hints = dict(bot.resource_hints or {}) if bot is not None else {}
-    windows_role = _first_string(
-        getattr(bot, "windows_role", "") if bot is not None else "",
-        hints.get("windows_role"),
-        payload.get("windows_role"),
-    ).lower()
-    requires_executor_slot = (
-        bool(getattr(bot, "requires_executor_slot", False) if bot is not None else False)
-        or _truthy(hints.get("requires_executor_slot"))
-        or _truthy(payload.get("requires_executor_slot"))
-    )
-    return windows_role == "mt5_executor_only" and requires_executor_slot
+    return classify_bot_runtime(command).is_mt5_executor_only
 
 
-def _first_string(*values: Any) -> str:
-    for value in values:
-        text = str(value or "").strip()
-        if text:
-            return text
-    return ""
-
-
-def _truthy(value: Any) -> bool:
-    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+def is_mt5_ea_runtime_bot(command: RunnerCommand) -> bool:
+    return classify_bot_runtime(command).is_mt5_ea_runtime

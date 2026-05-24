@@ -59,10 +59,29 @@ class HeartbeatAgent:
                 try:
                     summary = dict(summary)
                     caps = dict(self._capability_provider() or {})
+                    capability_tags = list(caps.pop("capability_tags", []) or [])
                     summary.update(caps)
+                    summary["capabilities"] = {
+                        **dict(summary.get("capabilities") or {}),
+                        **caps,
+                    }
+                    if capability_tags:
+                        summary["capability_tags"] = list(dict.fromkeys([
+                            *list(summary.get("capability_tags") or []),
+                            *capability_tags,
+                        ]))
                     for item in summary.get("slot_inventory") or []:
                         if isinstance(item, dict):
                             item.update(caps)
+                            item["capabilities"] = {
+                                **dict(item.get("capabilities") or {}),
+                                **caps,
+                            }
+                            if capability_tags:
+                                item["capability_tags"] = list(dict.fromkeys([
+                                    *list(item.get("capability_tags") or []),
+                                    *capability_tags,
+                                ]))
                 except Exception as exc:
                     summary = dict(summary)
                     summary["broker_capabilities_error"] = str(exc)

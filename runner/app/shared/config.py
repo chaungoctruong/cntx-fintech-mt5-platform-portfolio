@@ -200,6 +200,11 @@ def ensure_required_env() -> None:
         raise SystemExit("[FATAL] TEMPLATES_ROOT khong ton tai: %s" % templates_root)
     if not (templates_root / "terminal64.exe").is_file():
         raise SystemExit("[FATAL] TEMPLATES_ROOT thieu terminal64.exe: %s" % templates_root)
+    # Downstream worker code reads TEMPLATES_ROOT directly and may run with
+    # runner/app as cwd, so keep the inherited env absolute after validation.
+    templates_root_resolved = str(templates_root.resolve())
+    os.environ["RUNNER_TEMPLATES_ROOT"] = templates_root_resolved
+    os.environ["TEMPLATES_ROOT"] = templates_root_resolved
 
 
 def _env(name: str, default: str = "") -> str:
@@ -586,6 +591,11 @@ class RunnerEnv:
         self.mt5_auto_recovery_poll_sec = max(1.0, _env_float("RUNNER_MT5_AUTO_RECOVERY_POLL_SEC", 5.0))
         self.mt5_recovery_cooldown_sec = max(5.0, _env_float("RUNNER_MT5_RECOVERY_COOLDOWN_SEC", 15.0))
         self.mt5_recovery_max_attempts = max(1, _env_int("RUNNER_MT5_RECOVERY_MAX_ATTEMPTS", 3))
+        self.slot_process_pair_guard_enabled = _env_bool("RUNNER_SLOT_PROCESS_PAIR_GUARD_ENABLED", True)
+        self.mt5_recovery_interactive_handoff_enabled = _env_bool(
+            "RUNNER_MT5_RECOVERY_INTERACTIVE_HANDOFF_ENABLED",
+            False,
+        )
         self.mt5_recovery_boot_timeout_sec = max(
             self.mt5_boot_timeout_sec,
             _env_float("RUNNER_MT5_RECOVERY_BOOT_TIMEOUT_SEC", max(240.0, self.mt5_boot_timeout_sec * 4.0)),
@@ -634,6 +644,24 @@ class RunnerEnv:
         self.worker_python = str(worker_python if worker_python.exists() else Path(sys.executable).resolve())
         default_bot_trading_root = (find_project_root() / "bot-trading").resolve()
         self.bot_trading_root = str(_resolve_config_path(_env("BOT_TRADING_ROOT", str(default_bot_trading_root)), default_bot_trading_root))
+        default_bot_ea_root = (find_project_root() / "bot-ea").resolve()
+        self.bot_ea_root = str(_resolve_config_path(_env("BOT_EA_ROOT", str(default_bot_ea_root)), default_bot_ea_root))
+        bot_catalog_roots: list[str] = []
+
+        def _add_bot_catalog_root(path_value: str) -> None:
+            text = str(path_value or "").strip()
+            if not text:
+                return
+            key = text.casefold()
+            if key not in {item.casefold() for item in bot_catalog_roots}:
+                bot_catalog_roots.append(text)
+
+        _add_bot_catalog_root(self.bot_trading_root)
+        if os.getenv("BOT_EA_ROOT") is not None or Path(self.bot_ea_root).is_dir():
+            _add_bot_catalog_root(self.bot_ea_root)
+        for item in _env_list("RUNNER_BOT_CATALOG_EXTRA_ROOTS"):
+            _add_bot_catalog_root(str(_resolve_config_path(item, item)))
+        self.bot_catalog_roots = tuple(bot_catalog_roots)
         self.runner_bot_catalog_enabled = _env_bool("RUNNER_BOT_CATALOG_ENABLED", True)
         # XAU-60 is retired from the product catalog by default. Keep this as a config list so
         # future removals do not require editing the bot package or Linux backend from Windows.

@@ -89,6 +89,66 @@ def discover_bot_catalog(root: str | Path, *, enabled: bool = True, excluded_bot
     return result
 
 
+def discover_bot_catalogs(roots: Any, *, enabled: bool = True, excluded_bots: Any = None) -> dict[str, Any]:
+    """Scan one or more bot catalog roots without importing bot code.
+
+    `bot-runner` remains the backend-signal catalog. `bot-ea` can be added as a
+    sibling catalog root so EA bot packages are visible to Linux/backend without
+    mixing lanes in one directory.
+    """
+    root_items = _catalog_roots(roots)
+    if not root_items:
+        return discover_bot_catalog("", enabled=enabled, excluded_bots=excluded_bots)
+    if len(root_items) == 1:
+        return discover_bot_catalog(root_items[0], enabled=enabled, excluded_bots=excluded_bots)
+
+    excluded = parse_excluded_bots(excluded_bots)
+    result: dict[str, Any] = {
+        "source": "disk_multi",
+        "root_name": "multi",
+        "count": 0,
+        "bots": [],
+        "roots": [],
+    }
+    if excluded:
+        result["excluded_bots"] = sorted(excluded)
+    if not enabled:
+        result["disabled"] = True
+        return result
+
+    bots: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    duplicates: list[dict[str, str]] = []
+    for root in root_items:
+        catalog = discover_bot_catalog(root, enabled=enabled, excluded_bots=excluded_bots)
+        root_summary = {key: value for key, value in catalog.items() if key != "bots"}
+        root_summary["path"] = str(Path(root).expanduser())
+        result["roots"].append(root_summary)
+        for entry in list(catalog.get("bots") or []):
+            if not isinstance(entry, dict):
+                continue
+            key = _normalize_bot_key(entry.get("bot_code") or entry.get("bot_id") or entry.get("package_dir"))
+            if not key:
+                continue
+            if key in seen_keys:
+                duplicates.append({
+                    "bot_key": key,
+                    "catalog_root": str(catalog.get("root_name") or Path(root).name),
+                })
+                continue
+            seen_keys.add(key)
+            normalized = dict(entry)
+            normalized.setdefault("catalog_root", str(catalog.get("root_name") or Path(root).name))
+            normalized.setdefault("catalog_source", str(catalog.get("source") or "disk"))
+            bots.append(normalized)
+
+    result["count"] = len(bots)
+    result["bots"] = bots
+    if duplicates:
+        result["duplicate_bots_skipped"] = duplicates
+    return result
+
+
 def available_bot_codes(catalog: dict[str, Any]) -> list[str]:
     return [
         str(item.get("bot_code") or item.get("bot_id") or "").strip()
@@ -150,6 +210,9 @@ def _build_bot_entry(
     runtime_language = _string(merged.get("runtime_language") or merged.get("language") or "python").lower()
     strategy_tags = _strategy_tags(package_dir, merged.get("strategy_tags"))
     resource_hints = _safe_mapping(merged.get("resource_hints") or {})
+    catalog_lane = _string(merged.get("catalog_lane") or resource_hints.get("lane"))
+    ea_metadata = _safe_mapping(merged.get("ea") or {})
+    platform_contract = _safe_mapping(merged.get("platform_contract") or {})
 
     try:
         relative_path = str(package_dir.resolve().relative_to(root.resolve())).replace("\\", "/")
@@ -165,13 +228,17 @@ def _build_bot_entry(
         "entrypoint": entrypoint,
         "config_path": config_path,
         "profile_class": profile_class,
+        "catalog_lane": catalog_lane,
         "bot_type": _string(merged.get("bot_type")),
         "execution_owner": _string(merged.get("execution_owner")),
         "windows_role": _string(merged.get("windows_role")),
         "tradingview_webhook_owner": _string(merged.get("tradingview_webhook_owner")),
         "strategy_tags": strategy_tags,
         "resource_hints": resource_hints,
+        "ea": ea_metadata,
+        "platform_contract": platform_contract,
         "package_dir": relative_path,
+        "catalog_root_path": str(root.resolve()),
         "manifest_source": _string(merged.get("manifest_source") or "discovered"),
         "last_modified_at": round(package_dir.stat().st_mtime, 3),
     }
@@ -187,6 +254,30 @@ def _bot_entry_excluded(entry: dict[str, Any], excluded: set[str]) -> bool:
         entry.get("package_dir"),
     ]
     return bot_identifier_excluded(values, excluded)
+
+
+def _catalog_roots(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        text = str(value or "").strip()
+        if not text or text.lower() in {"0", "false", "no", "none", "off"}:
+            return []
+        raw_items = text.replace("\n", ";").replace(",", ";").split(";")
+    roots: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        root = str(item or "").strip()
+        if not root:
+            continue
+        key = root.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        roots.append(root)
+    return roots
 
 
 def _read_manifest(package_dir: Path, *, manifest_names: tuple[str, ...] = _MANIFEST_NAMES) -> dict[str, Any]:

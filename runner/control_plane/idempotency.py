@@ -121,6 +121,77 @@ class FileBackedIdempotencyStore:
         with self._lock:
             return self._write_locked(key, path, record)
 
+    def delete(self, key: str) -> bool:
+        path = self._path(key)
+        with self._lock:
+            try:
+                path.unlink()
+                return True
+            except FileNotFoundError:
+                return False
+
+    def prune(
+        self,
+        *,
+        max_age_sec: float | None = None,
+        max_records: int | None = None,
+        published_only: bool = True,
+        now: float | None = None,
+        scan_limit: int = 5000,
+    ) -> int:
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            paths = list(self._base_dir.glob("*.json"))
+            paths.sort(key=_path_mtime)
+            scan_limit = max(100, int(scan_limit or 5000))
+            scanned_all = len(paths) <= scan_limit
+            eligible: list[tuple[float, Path]] = []
+            delete_paths: set[Path] = set()
+            for path in paths[:scan_limit]:
+                if len(eligible) >= scan_limit:
+                    break
+                record = self._read_locked(path)
+                if record is None:
+                    continue
+                if published_only and not bool(record.get("published")):
+                    continue
+                try:
+                    raw_updated_at = record.get("updated_at")
+                    if raw_updated_at in (None, ""):
+                        updated_at = float(path.stat().st_mtime or 0.0)
+                    else:
+                        updated_at = float(raw_updated_at)
+                except Exception:
+                    updated_at = _path_mtime(path)
+                eligible.append((updated_at, path))
+                if max_age_sec is not None and max_age_sec > 0:
+                    if updated_at < now - float(max_age_sec):
+                        delete_paths.add(path)
+
+            if max_records is not None and int(max_records) > 0:
+                if scanned_all:
+                    excess = max(0, len(eligible) - int(max_records))
+                else:
+                    excess = max(0, len(paths) - int(max_records))
+                for _updated_at, path in eligible:
+                    if excess <= 0 or len(delete_paths) >= scan_limit:
+                        break
+                    if path in delete_paths:
+                        continue
+                    delete_paths.add(path)
+                    excess -= 1
+
+            deleted = 0
+            for path in delete_paths:
+                try:
+                    path.unlink()
+                    deleted += 1
+                except FileNotFoundError:
+                    pass
+                except Exception as exc:
+                    log.debug("idempotency_prune_delete_failed namespace=%s path=%s err=%s", self._namespace, path, exc)
+            return deleted
+
     def merge(self, key: str, payload: dict[str, Any]) -> dict[str, Any]:
         path = self._path(key)
         changes = dict(payload or {})

@@ -42,13 +42,13 @@ _VOLATILE_MT5_RUNTIME_DIRS = (
 
 def _chart_max_bars() -> int:
     try:
-        return max(100, int(os.getenv("MT5_CHART_MAX_BARS", "1000") or 1000))
+        return max(100, int(os.getenv("MT5_CHART_MAX_BARS", "500") or 500))
     except (TypeError, ValueError):
-        return 1000
+        return 500
 
 
 def _warm_chart_max_bars() -> int:
-    default_val = min(_chart_max_bars(), 500)
+    default_val = min(_chart_max_bars(), 100)
     try:
         return max(100, int(os.getenv("MT5_WARM_CHART_MAX_BARS", str(default_val)) or default_val))
     except (TypeError, ValueError):
@@ -57,8 +57,7 @@ def _warm_chart_max_bars() -> int:
 
 def _observation_ui_enabled(*, warm_mode: bool) -> bool:
     env_name = "MT5_WARM_OBSERVATION_UI_ENABLED" if warm_mode else "MT5_ACTIVE_OBSERVATION_UI_ENABLED"
-    default = False if warm_mode else True
-    return _env_flag(env_name, default)
+    return _env_flag(env_name, False)
 
 
 def _chart_history_enabled(*, warm_mode: bool) -> bool:
@@ -545,6 +544,16 @@ def _experts_enabled_for_mode(*, warm_mode: bool = False) -> bool:
     return True
 
 
+def _dll_import_enabled_for_mode(*, warm_mode: bool = False) -> bool:
+    # The SaaS executor EA uses the MQL5 file bridge only; DLL import stays off
+    # unless a future EA explicitly requires it at node configuration time.
+    return _env_flag("MT5_ALLOW_DLL_IMPORT", False)
+
+
+def _dll_import_value(*, warm_mode: bool = False) -> str:
+    return "1" if _dll_import_enabled_for_mode(warm_mode=warm_mode) else "0"
+
+
 def _warm_minimal_ui_enabled() -> bool:
     return _env_flag("MT5_WARM_MINIMAL_UI_ENABLED", False)
 
@@ -608,11 +617,12 @@ def _build_minimal_startup_profile(
     )
 
     if experts_enabled:
+        dll_import = _dll_import_value(warm_mode=False)
         experts_lines = [
             "[Experts]",
             "Enabled=1",
             "AllowLiveTrading=1",
-            "AllowDllImport=1",
+            f"AllowDllImport={dll_import}",
             "AllowConfirms=0",
             "ExpertsEnable=1",
         ]
@@ -804,7 +814,7 @@ def _write_active_login_common_profile(
         "Enabled=1",
         "ExpertsEnable=1",
         "AllowLiveTrading=1",
-        "AllowDllImport=1",
+        f"AllowDllImport={_dll_import_value(warm_mode=False)}",
         "AllowConfirms=0",
     ]
 
@@ -1211,10 +1221,11 @@ def write_config_ini(
     chart_history_enabled = _chart_history_enabled(warm_mode=warm_mode)
     chart_data_enabled = _chart_data_enabled(warm_mode=warm_mode)
     if _exp:
+        dll_import = _dll_import_value(warm_mode=warm_mode)
         _experts = [
             "[Experts]",
             "AllowLiveTrading=1",
-            "AllowDllImport=1",
+            f"AllowDllImport={dll_import}",
             "AllowConfirms=0",
             "ExpertsEnable=1",
             "Enabled=1",
@@ -1257,6 +1268,9 @@ def write_config_ini(
         f"ChartData={1 if chart_data_enabled else 0}",
         "AutoScroll=0",
         "PreloadCharts=0",
+        "TradeHistory=0",
+        "TradeLevels=0",
+        "TradeLevelsDrag=0",
         "",
         *_experts,
     ]
@@ -1382,6 +1396,7 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
     slot_dir = _slot_dir(terminal_path)
     patched = False
     experts_on = _experts_enabled_for_mode(warm_mode=warm_mode)
+    dll_import_value = _dll_import_value(warm_mode=warm_mode)
     chart_max_bars = _warm_chart_max_bars() if warm_mode else _chart_max_bars()
     chart_history_value = "1" if _chart_history_enabled(warm_mode=warm_mode) else "0"
     chart_data_value = "1" if _chart_data_enabled(warm_mode=warm_mode) else "0"
@@ -1420,12 +1435,12 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
         # experts_on set at start of patch_terminal_ini â€” must match write_config.ini (Python API bots).
         if experts_on:
             if "[Experts]" not in text:
-                text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n"
+                text += f"\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport={dll_import_value}\r\n"
             else:
                 text = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", text)
                 text = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", text)
                 text = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", text)
-                text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", text)
+                text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", f"AllowDllImport={dll_import_value}", text)
                 if not re.search(r"(?im)^Enabled\s*=", text):
                     text += "Enabled=1\r\n"
                 if not re.search(r"(?im)^AllowLiveTrading\s*=", text):
@@ -1433,7 +1448,7 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
                 if not re.search(r"(?im)^ExpertsEnable\s*=", text):
                     text += "ExpertsEnable=1\r\n"
                 if not re.search(r"(?im)^AllowDllImport\s*=", text):
-                    text += "AllowDllImport=1\r\n"
+                    text += f"AllowDllImport={dll_import_value}\r\n"
         else:
             if "[Experts]" not in text:
                 text += "\r\n[Experts]\r\nEnabled=0\r\nAllowLiveTrading=0\r\nExpertsEnable=0\r\nAllowDllImport=0\r\n"
@@ -1571,7 +1586,7 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
 
         with open(fallback, "w", encoding="utf-16le", newline="") as f:
             if experts_on:
-                f.write("[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n")
+                f.write(f"[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport={dll_import_value}\r\n")
             else:
                 f.write("[Experts]\r\nEnabled=0\r\nAllowLiveTrading=0\r\nExpertsEnable=0\r\nAllowDllImport=0\r\n")
 
@@ -1584,6 +1599,7 @@ def patch_terminal_ini(terminal_path: str, *, warm_mode: bool = False) -> None:
 def set_experts_disabled_for_detach(terminal_path: str, runtime_log: logging.Logger | None = None) -> None:
     """Legacy hook name; runner policy keeps MT5 Algo/AutoTrading ON."""
     slot_dir = _slot_dir(terminal_path)
+    dll_import_value = _dll_import_value(warm_mode=False)
     for name in ("config", "Config"):
         ini_path = slot_dir / name / "terminal.ini"
         if not ini_path.exists():
@@ -1602,11 +1618,11 @@ def set_experts_disabled_for_detach(terminal_path: str, runtime_log: logging.Log
                 continue
         text = (text or "").rstrip() + "\r\n"
         if "[Experts]" not in text:
-            text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n"
+            text += f"\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport={dll_import_value}\r\n"
         else:
             text = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", text)
             text = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", text)
-            text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", text)
+            text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", f"AllowDllImport={dll_import_value}", text)
             text = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", text)
             if not re.search(r"(?im)^Enabled\s*=", text):
                 text += "Enabled=1\r\n"
@@ -1615,7 +1631,7 @@ def set_experts_disabled_for_detach(terminal_path: str, runtime_log: logging.Log
             if not re.search(r"(?im)^AllowLiveTrading\s*=", text):
                 text += "AllowLiveTrading=1\r\n"
             if not re.search(r"(?im)^AllowDllImport\s*=", text):
-                text += "AllowDllImport=1\r\n"
+                text += f"AllowDllImport={dll_import_value}\r\n"
         with open(ini_path, "w", encoding="utf-16le", newline="") as f:
             f.write(text)
         try:
@@ -1640,18 +1656,18 @@ def set_experts_disabled_for_detach(terminal_path: str, runtime_log: logging.Log
                 t2 = ""
         t2 = (t2 or "").rstrip() + "\r\n"
         if "[Experts]" not in t2:
-            t2 += "\r\n[Experts]\r\nExpertsEnable=1\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDllImport=1\r\n"
+            t2 += f"\r\n[Experts]\r\nExpertsEnable=1\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDllImport={dll_import_value}\r\n"
         else:
             t2 = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", t2)
             t2 = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", t2)
             t2 = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", t2)
-            t2 = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", t2)
+            t2 = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", f"AllowDllImport={dll_import_value}", t2)
             if not re.search(r"(?im)^ExpertsEnable\s*=", t2):
                 t2 += "ExpertsEnable=1\r\n"
             if not re.search(r"(?im)^AllowLiveTrading\s*=", t2):
                 t2 += "AllowLiveTrading=1\r\n"
             if not re.search(r"(?im)^AllowDllImport\s*=", t2):
-                t2 += "AllowDllImport=1\r\n"
+                t2 += f"AllowDllImport={dll_import_value}\r\n"
         tmp = cfg_path.with_suffix(".ini.tmp")
         with open(tmp, "w", encoding="utf-16le", newline="") as f:
             f.write(t2)
@@ -1662,6 +1678,7 @@ def set_experts_disabled_for_detach(terminal_path: str, runtime_log: logging.Log
 def set_experts_enabled_for_runtime(terminal_path: str, runtime_log: logging.Logger | None = None) -> None:
     """Algo Trading ON: enable Experts/EAs in terminal.ini and config.ini (UTF-16LE)."""
     slot_dir = _slot_dir(terminal_path)
+    dll_import_value = _dll_import_value(warm_mode=False)
     for name in ("config", "Config"):
         ini_path = slot_dir / name / "terminal.ini"
         if not ini_path.exists():
@@ -1680,11 +1697,11 @@ def set_experts_enabled_for_runtime(terminal_path: str, runtime_log: logging.Log
                 continue
         text = (text or "").rstrip() + "\r\n"
         if "[Experts]" not in text:
-            text += "\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport=1\r\n"
+            text += f"\r\n[Experts]\r\nEnabled=1\r\nAllowLiveTrading=1\r\nExpertsEnable=1\r\nAllowDllImport={dll_import_value}\r\n"
         else:
             text = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", text)
             text = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", text)
-            text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", text)
+            text = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", f"AllowDllImport={dll_import_value}", text)
             text = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", text)
             if not re.search(r"(?im)^Enabled\s*=", text):
                 text += "Enabled=1\r\n"
@@ -1693,7 +1710,7 @@ def set_experts_enabled_for_runtime(terminal_path: str, runtime_log: logging.Log
             if not re.search(r"(?im)^ExpertsEnable\s*=", text):
                 text += "ExpertsEnable=1\r\n"
             if not re.search(r"(?im)^AllowDllImport\s*=", text):
-                text += "AllowDllImport=1\r\n"
+                text += f"AllowDllImport={dll_import_value}\r\n"
         with open(ini_path, "w", encoding="utf-16le", newline="") as f:
             f.write(text)
         try:
@@ -1719,12 +1736,12 @@ def set_experts_enabled_for_runtime(terminal_path: str, runtime_log: logging.Log
                 t2 = ""
         t2 = (t2 or "").rstrip() + "\r\n"
         if "[Experts]" not in t2:
-            t2 += "\r\n[Experts]\r\nExpertsEnable=1\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDllImport=1\r\n"
+            t2 += f"\r\n[Experts]\r\nExpertsEnable=1\r\nEnabled=1\r\nAllowLiveTrading=1\r\nAllowDllImport={dll_import_value}\r\n"
         else:
             t2 = re.sub(r"(?im)^ExpertsEnable\s*=\s*\d+\s*$", "ExpertsEnable=1", t2)
             t2 = re.sub(r"(?im)^Enabled\s*=\s*\d+\s*$", "Enabled=1", t2)
             t2 = re.sub(r"(?im)^AllowLiveTrading\s*=\s*\d+\s*$", "AllowLiveTrading=1", t2)
-            t2 = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", "AllowDllImport=1", t2)
+            t2 = re.sub(r"(?im)^AllowDllImport\s*=\s*\d+\s*$", f"AllowDllImport={dll_import_value}", t2)
             if not re.search(r"(?im)^ExpertsEnable\s*=", t2):
                 t2 += "ExpertsEnable=1\r\n"
             if not re.search(r"(?im)^Enabled\s*=", t2):
@@ -1732,7 +1749,7 @@ def set_experts_enabled_for_runtime(terminal_path: str, runtime_log: logging.Log
             if not re.search(r"(?im)^AllowLiveTrading\s*=", t2):
                 t2 += "AllowLiveTrading=1\r\n"
             if not re.search(r"(?im)^AllowDllImport\s*=", t2):
-                t2 += "AllowDllImport=1\r\n"
+                t2 += f"AllowDllImport={dll_import_value}\r\n"
         tmp = cfg_path.with_suffix(".ini.tmp")
         with open(tmp, "w", encoding="utf-16le", newline="") as f:
             f.write(t2)

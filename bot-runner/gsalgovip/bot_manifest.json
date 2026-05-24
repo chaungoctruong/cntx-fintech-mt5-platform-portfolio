@@ -12,7 +12,12 @@
   "windows_role": "mt5_executor_only",
   "tradingview_webhook_owner": "linux",
   "requires_executor_slot": true,
-  "strategy_tags": ["gsalgo", "vip", "tradingview", "backend-owned"],
+  "strategy_tags": [
+    "gsalgo",
+    "vip",
+    "tradingview",
+    "backend-owned"
+  ],
   "resource_hints": {
     "windows_runtime": false,
     "mt5_launch_required_for_catalog": false,
@@ -20,7 +25,8 @@
     "bot_type": "backend_webhook_signal",
     "execution_owner": "linux_backend",
     "windows_role": "mt5_executor_only",
-    "requires_executor_slot": true
+    "requires_executor_slot": true,
+    "catalog_lane": "backend_webhook_signal"
   },
   "platform_contract": {
     "receives_runtime_context": true,
@@ -33,5 +39,6 @@
     "must_not_hardcode_production_paths": true,
     "lifecycle_managed_by_platform": true,
     "tenant_isolated": true
-  }
+  },
+  "catalog_lane": "backend_webhook_signal"
 }

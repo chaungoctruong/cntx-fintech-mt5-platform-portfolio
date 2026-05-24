@@ -15,6 +15,22 @@ from runner.schemas.commands import RiskPolicy
 _log = logging.getLogger("runner.risk_guard.local")
 
 
+_EXECUTION_IDEMPOTENT_COMMANDS = {
+    "PLACE_ORDER",
+    "CLOSE_ORDER",
+    "CANCEL_ORDER",
+    "CANCEL_ALL_PENDING_BY_MAGIC",
+    "CANCEL_PENDING_BY_SYMBOL_ACCOUNT",
+}
+
+_EXECUTION_CANCEL_COMMANDS = {
+    "CLOSE_ORDER",
+    "CANCEL_ORDER",
+    "CANCEL_ALL_PENDING_BY_MAGIC",
+    "CANCEL_PENDING_BY_SYMBOL_ACCOUNT",
+}
+
+
 @dataclass(slots=True)
 class GuardDecision:
     allowed: bool
@@ -133,7 +149,7 @@ class LocalRiskGuard:
                     extra={
                         "phase": "risk_guard_idempotency",
                         "reason": "missing_idempotency_key",
-                        "hint": "PLACE_ORDER/CLOSE_ORDER must include idempotency_key; check command_channel translation",
+                    "hint": "execution commands must include idempotency_key; check command_channel translation",
                     },
                 )
                 return GuardDecision(False, "missing_idempotency_key")
@@ -171,7 +187,7 @@ class LocalRiskGuard:
     def validate_command(self, command_type: str, *, basket_count: int = 0, idempotency_key: str = "") -> GuardDecision:
         upper = str(command_type or "").upper()
         key = str(idempotency_key or "").strip()
-        if upper in {"PLACE_ORDER", "CLOSE_ORDER"}:
+        if upper in _EXECUTION_IDEMPOTENT_COMMANDS:
             idempotency = self._check_idempotency(key)
             if not idempotency.allowed:
                 return idempotency
@@ -180,6 +196,6 @@ class LocalRiskGuard:
             if decision.allowed:
                 self._mark_idempotency(key)
             return decision
-        if upper == "CLOSE_ORDER":
+        if upper in _EXECUTION_CANCEL_COMMANDS:
             self._mark_idempotency(key)
         return GuardDecision(True)

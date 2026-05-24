@@ -1474,7 +1474,47 @@ def _terminal_log_ready_flags(
     }
 
 
+def classify_terminal_log_failure_reason(text: str, flags: dict[str, bool] | None = None) -> str:
+    """Return a stable product reason for clear terminal-log failures.
+
+    This is intentionally conservative: only terminal messages that are already
+    final broker/account rejections fail fast. Slow network/broker startup still
+    falls through to the normal readiness timeout.
+    """
+    lower = str(text or "").lower()
+    if not lower:
+        return ""
+
+    if flags and bool(flags.get("ready_ok")):
+        return ""
+
+    if "trading has been disabled" in lower or "trading disabled" in lower:
+        return "trading_disabled_on_server"
+
+    authorization_failed = (
+        ("authorization on" in lower and "failed" in lower)
+        or "authorization failed" in lower
+        or "authentication failed" in lower
+    )
+    if authorization_failed:
+        if "invalid account" in lower or "account invalid" in lower or "account not found" in lower:
+            return "mt5_invalid_account"
+        if "invalid password" in lower or "wrong password" in lower or "bad password" in lower:
+            return "mt5_invalid_password"
+        if "account disabled" in lower or "account is disabled" in lower:
+            return "mt5_account_disabled"
+        return "mt5_authorization_failed"
+
+    if flags and bool(flags.get("open_account_seen")):
+        return "mt5_open_account_wizard"
+
+    return ""
+
+
 def _terminal_log_early_exit_reason(text: str, flags: dict[str, bool]) -> str:
+    failure_reason = classify_terminal_log_failure_reason(text, flags)
+    if failure_reason:
+        return failure_reason
     if bool(flags.get("ready_ok")) or bool(flags.get("authorized_seen")):
         return ""
     lower = str(text or "").lower()
@@ -1594,8 +1634,15 @@ def _wait_for_terminal_log_ready(
             log.info("[MT5_INIT] terminal_log_ready_tail lines=%s", tail)
             last_tail = tail
         early_exit_reason = ""
-        if int(snapshot.get("new_bytes_read") or 0) > 0:
-            early_exit_reason = _terminal_log_early_exit_reason(chunk, flags)
+        new_text = str(snapshot.get("new_text") or "")
+        if int(snapshot.get("new_bytes_read") or 0) > 0 and new_text:
+            new_flags = _terminal_log_ready_flags(
+                new_text,
+                login_text=login_text,
+                server_text=server_text,
+                allow_auth_only_ready=allow_auth_only_ready,
+            )
+            early_exit_reason = _terminal_log_early_exit_reason(new_text, new_flags)
         if early_exit_reason:
             log.error(
                 "[MT5_INIT] terminal_log_early_exit login=%s server=%s reason=%s tail=%s",

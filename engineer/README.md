@@ -1,5 +1,7 @@
 # Engineer Runtime: Template và Slot
 
+Runbook agent bắt buộc đọc trước khi chuẩn bị template/slot MT5: [MT5_TEMPLATE_SLOT_RUNBOOK.md](MT5_TEMPLATE_SLOT_RUNBOOK.md)
+
 Thư mục `engineer/` chỉ dùng để lưu **template MT5 gốc** và **slot MT5 production** cho Windows runner. Khi scale thêm node, nhân viên hoặc agent chỉ cần bám theo hai phần này.
 
 ## 1. Template

@@ -27,7 +27,7 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 def read_json(path: Path, *, deadline: float | None = None, poll_sec: float = 0.05) -> dict[str, Any]:
     while True:
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(path.read_text(encoding="utf-8-sig"))
         except (PermissionError, json.JSONDecodeError):
             if deadline is None or time.time() >= deadline:
                 raise

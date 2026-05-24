@@ -14,7 +14,7 @@
       "const": "linux_backend"
     },
     "windows_role": {
-      "const": "catalog_and_execution_stub"
+      "const": "mt5_executor_only"
     },
     "trading_enabled_on_windows": {
       "const": false

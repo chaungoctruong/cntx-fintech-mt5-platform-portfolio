@@ -9,7 +9,7 @@ from typing import Any, Iterable
 
 from runner.app.shared.broker_routing import broker_capabilities_payload, broker_capability_tags
 from runner._version import runner_version_info
-from runner.control_plane.bot_catalog import bot_catalog_payload_fields, discover_bot_catalog
+from runner.control_plane.bot_catalog import bot_catalog_payload_fields, discover_bot_catalogs
 from runner.models.slot_contract import slot_contract_id, slot_control_plane_state, slot_inventory_entry
 from runner.models.slot_runtime import RunnerProfileClass, SlotRuntimeRecord, runner_profile_supports
 
@@ -55,6 +55,7 @@ def _slot_registration(record: SlotRuntimeRecord, *, env, runner_profile: str, n
         "storage_slot_id": inventory["storage_slot_id"],
         "runner_state": inventory["runner_state"],
         "control_plane_state": inventory["control_plane_state"],
+        "raw_control_plane_state": inventory.get("raw_control_plane_state"),
         "registration_status": status,
         "state_version": inventory["state_version"],
         "observed_at": now,
@@ -62,10 +63,25 @@ def _slot_registration(record: SlotRuntimeRecord, *, env, runner_profile: str, n
         "active_account_id": inventory["active_account_id"],
         "available_for_new_account": inventory["available_for_new_account"],
         "start_eligible": inventory["start_eligible"],
+        "start_eligible_scope": inventory.get("start_eligible_scope"),
+        "start_eligible_account_id": inventory.get("start_eligible_account_id"),
+        "start_eligible_deployment_id": inventory.get("start_eligible_deployment_id"),
         "start_block_reason": inventory["start_block_reason"],
+        "raw_start_block_reason": inventory.get("raw_start_block_reason"),
         "supported_runtime_adapters": inventory["supported_runtime_adapters"],
         "ipc_ready": inventory["ipc_ready"],
         "requires_ipc_ready_before_start": inventory["requires_ipc_ready_before_start"],
+        "login_slot_reserved": inventory.get("login_slot_reserved"),
+        "login_slot_status": inventory.get("login_slot_status"),
+        "login_slot_claimable": inventory.get("login_slot_claimable"),
+        "login_slot_account_id": inventory.get("login_slot_account_id"),
+        "login_slot_deployment_id": inventory.get("login_slot_deployment_id"),
+        "login_slot_ttl_sec": inventory.get("login_slot_ttl_sec"),
+        "login_slot_prepared_at": inventory.get("login_slot_prepared_at"),
+        "login_slot_expires_at": inventory.get("login_slot_expires_at"),
+        "login_reservation_id": inventory.get("login_reservation_id"),
+        "reservation_id": inventory.get("reservation_id"),
+        "binding_id": inventory.get("binding_id"),
         "resident_worker_owner": inventory["resident_worker_owner"],
         "resident_worker_status": inventory["resident_worker_status"],
     }
@@ -77,6 +93,10 @@ def _slot_registration(record: SlotRuntimeRecord, *, env, runner_profile: str, n
         metadata["deployment_id"] = inventory["deployment_id"]
     if inventory.get("mt5_liveness_state"):
         metadata["mt5_liveness_state"] = inventory["mt5_liveness_state"]
+    if inventory.get("mt5_liveness_original_state"):
+        metadata["mt5_liveness_original_state"] = inventory["mt5_liveness_original_state"]
+    if inventory.get("mt5_liveness_original_reason"):
+        metadata["mt5_liveness_original_reason"] = inventory["mt5_liveness_original_reason"]
     if inventory.get("mt5_recovery_status"):
         metadata["mt5_recovery_status"] = inventory["mt5_recovery_status"]
     if inventory.get("mt5_last_recovery_error"):
@@ -104,8 +124,8 @@ def build_runner_registration_payload(
         for record in records
     ]
     version = runner_version_info()
-    bot_catalog = discover_bot_catalog(
-        getattr(env, "bot_trading_root", ""),
+    bot_catalog = discover_bot_catalogs(
+        getattr(env, "bot_catalog_roots", getattr(env, "bot_trading_root", "")),
         enabled=bool(getattr(env, "runner_bot_catalog_enabled", True)),
         excluded_bots=getattr(env, "runner_bot_catalog_excluded_bots", []),
     )

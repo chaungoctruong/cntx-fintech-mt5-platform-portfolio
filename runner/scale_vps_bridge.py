@@ -91,6 +91,7 @@ def _fallback_evaluate_scale_vps(
         "active_users": active_users,
         "soft_redirect_at": soft_limit,
         "hard_limit": hard_cap,
+        "active_limit": hard_cap,
         "shift_to_other_vps": shift,
         "accepting_new_accounts": accepting_new_accounts,
         "sticky_reuse_only": sticky_reuse_only,

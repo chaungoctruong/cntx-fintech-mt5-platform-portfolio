@@ -9,12 +9,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from runner.app.orchestrator.process_manager import ProcessManager
-from runner.app.shared.broker_routing import broker_capabilities_payload
+from runner.app.shared.broker_routing import broker_capabilities_payload, broker_capability_tags
 from runner.app.shared.config import RunnerEnv, load_env, ensure_required_env
 from runner.app.shared.logger import close_logger_handlers, setup_isolated_logger
 from runner.command_channel.local_queue import AccountCommandQueue
 from runner.control_plane.client import LinuxBackendClient
-from runner.control_plane.bot_catalog import discover_bot_catalog
+from runner.control_plane.bot_catalog import discover_bot_catalogs
 from runner.event_publisher.publisher import RedisEventPublisher
 from runner.monitoring.heartbeat import HeartbeatAgent
 from runner.mt5_adapter.worker_managed import WorkerManagedMT5Adapter
@@ -133,12 +133,15 @@ class RunnerManager:
             self.slot_manager,
             runner_id=self.env.node_id,
             interval_sec=float(self.env.heartbeat_sec),
-            bot_catalog_provider=lambda: discover_bot_catalog(
-                self.env.bot_trading_root,
+            bot_catalog_provider=lambda: discover_bot_catalogs(
+                getattr(self.env, "bot_catalog_roots", self.env.bot_trading_root),
                 enabled=bool(self.env.runner_bot_catalog_enabled),
                 excluded_bots=getattr(self.env, "runner_bot_catalog_excluded_bots", []),
             ),
-            capability_provider=lambda: broker_capabilities_payload(self.env),
+            capability_provider=lambda: {
+                **broker_capabilities_payload(self.env),
+                "capability_tags": broker_capability_tags(self.env),
+            },
         )
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -357,7 +360,14 @@ class RunnerManager:
             return self.slot_manager.stop_bot(command)
         if command.command_type == CommandType.UPDATE_BOT_CONFIG:
             return self.slot_manager.update_bot_config(command)
-        if command.command_type in {CommandType.PLACE_ORDER, CommandType.CLOSE_ORDER, CommandType.SYNC_STATE}:
+        if command.command_type in {
+            CommandType.PLACE_ORDER,
+            CommandType.CLOSE_ORDER,
+            CommandType.CANCEL_ORDER,
+            CommandType.CANCEL_ALL_PENDING_BY_MAGIC,
+            CommandType.CANCEL_PENDING_BY_SYMBOL_ACCOUNT,
+            CommandType.SYNC_STATE,
+        }:
             return self.slot_manager.route_execution_command(command, request=dict(command.payload))
         raise RuntimeError("unsupported_command")
 

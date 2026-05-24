@@ -22,10 +22,32 @@ def _normalize_error_reason(reason: str, message: str | None = None) -> str:
     raw_message = str(message or "").strip().lower()
     text = f"{raw_reason} {raw_message}".strip()
 
+    direct_map = {
+        "mt5_invalid_account": "mt5_invalid_account",
+        "mt5_invalid_password": "mt5_invalid_password",
+        "mt5_account_disabled": "mt5_account_disabled",
+        "mt5_authorization_failed": "mt5_authorization_failed",
+        "mt5_open_account_wizard": "mt5_open_account_wizard",
+        "trading_disabled_on_server": "trading_disabled_on_server",
+        "mt5_initialize_failed": "mt5_initialize_failed",
+        "prepare_terminal_failed": "prepare_terminal_failed",
+        "mt5_login_failed": "mt5_login_failed",
+        "hot_swap_login_failed": "mt5_login_failed",
+        "connection_timeout": "mt5_server_not_responding",
+        "login_timeout": "mt5_server_not_responding",
+        "verify_server_mismatch": "mt5_server_not_responding",
+        "verify_login_mismatch": "mt5_invalid_account",
+        "verify_account_info_none": "mt5_invalid_account",
+        "verify_no_account_info": "mt5_invalid_account",
+        "missing_credentials": "mt5_invalid_credentials",
+    }
+    if raw_reason in direct_map:
+        return direct_map[raw_reason]
+
     if any(token in text for token in ("invalid password", "wrong password", "authorization failed")):
-        return "invalid password"
+        return "mt5_invalid_password"
     if any(token in text for token in ("invalid account", "account not found", "account invalid")):
-        return "invalid account"
+        return "mt5_invalid_account"
     if any(token in text for token in ("server mismatch", "login timeout", "connection timeout", "no connection", "not connected", "broker")):
         return "mt5_server_not_responding"
     if "initialize" in text:
@@ -34,20 +56,6 @@ def _normalize_error_reason(reason: str, message: str | None = None) -> str:
         return "prepare_terminal_failed"
     if raw_reason in {"missing_credentials", "verify_login_mismatch", "verify_account_info_none"}:
         return "mt5_invalid_credentials"
-
-    direct_map = {
-        "mt5_initialize_failed": "mt5_initialize_failed",
-        "prepare_terminal_failed": "prepare_terminal_failed",
-        "mt5_login_failed": "mt5_login_failed",
-        "hot_swap_login_failed": "mt5_login_failed",
-        "connection_timeout": "mt5_server_not_responding",
-        "login_timeout": "mt5_server_not_responding",
-        "verify_server_mismatch": "mt5_server_not_responding",
-        "verify_login_mismatch": "invalid account",
-        "verify_account_info_none": "invalid account",
-        "verify_no_account_info": "invalid account",
-        "missing_credentials": "mt5_invalid_credentials",
-    }
     return direct_map.get(raw_reason, raw_reason or "mt5_login_failed")
 
 
@@ -89,7 +97,16 @@ def _make_error_event(job: dict, reason: str, message: str | None = None, cmd_ty
 
 def _login_slot_reason(reason: str) -> str:
     text = str(reason or "").strip().lower()
-    if text in {"invalid password", "invalid account", "mt5_invalid_credentials", "mt5_login_failed"}:
+    if text in {
+        "invalid password",
+        "invalid account",
+        "mt5_invalid_password",
+        "mt5_invalid_account",
+        "mt5_account_disabled",
+        "mt5_authorization_failed",
+        "mt5_invalid_credentials",
+        "mt5_login_failed",
+    }:
         return "mt5_auth_failed"
     if text in {"mt5_server_not_responding", "connection_timeout", "login_timeout"}:
         return "mt5_server_unreachable"

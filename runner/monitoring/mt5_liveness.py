@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -26,8 +25,12 @@ except ImportError:
     psutil = None
 
 from runner.app.shared.config import RunnerEnv
+from runner.app.shared.execution_bridge_files import read_json
 from runner.models.slot_contract import slot_contract_id, slot_storage_id
 from runner.models.slot_runtime import SlotRuntimeRecord
+
+_JSON_READ_RETRY_SEC = 0.25
+_JSON_READ_POLL_SEC = 0.025
 
 
 class MT5LivenessState(StrEnum):
@@ -258,6 +261,9 @@ class MT5TerminalLivenessWatchdog:
         adapter_alive = self._process_probe.pid_alive(resolved_adapter_pid)
         terminal_running = self._process_probe.executable_running(resolved_terminal_path)
         snapshot_terminal_running = self._bool_or_none((snapshot or {}).get("terminal_running"))
+        snapshot_bridge_available = self._bool_or_none((snapshot or {}).get("bridge_available"))
+        snapshot_slot_adapter_ready = self._bool_or_none((snapshot or {}).get("slot_adapter_ready"))
+        snapshot_bridge_reason = self._snapshot_bridge_reason(snapshot)
 
         details = {
             "active_job_path": str(active_job_path) if active_job_path else "",
@@ -273,6 +279,9 @@ class MT5TerminalLivenessWatchdog:
             "launcher_pid": self._int_or_none((active_job or {}).get("launcher_pid")),
             "runtime_worker_pid": self._int_or_none((active_job or {}).get("runtime_worker_pid")),
             "external_bot_pid": self._int_or_none((active_job or {}).get("external_bot_pid")),
+            "snapshot_bridge_available": snapshot_bridge_available,
+            "snapshot_slot_adapter_ready": snapshot_slot_adapter_ready,
+            "snapshot_bridge_reason": snapshot_bridge_reason,
         }
 
         reasons: list[str] = []
@@ -351,6 +360,17 @@ class MT5TerminalLivenessWatchdog:
                 recycle = self._full_recycle("execution_snapshot_hung")
             elif requires_execution_snapshot and snapshot_age_sec > self._snapshot_stale_sec:
                 reasons.append("execution_snapshot_stale")
+
+            if requires_execution_snapshot and snapshot and not recycle.required:
+                bridge_unavailable_reason = self._snapshot_bridge_unavailable_reason(
+                    snapshot,
+                    bridge_available=snapshot_bridge_available,
+                    slot_adapter_ready=snapshot_slot_adapter_ready,
+                    bridge_reason=snapshot_bridge_reason,
+                )
+                if bridge_unavailable_reason:
+                    reasons.append(bridge_unavailable_reason)
+                    recycle = self._full_recycle(bridge_unavailable_reason)
 
             if requires_execution_snapshot and snapshot_terminal_running is False and terminal_running and not recycle.required:
                 reasons.append("snapshot_reports_terminal_down")
@@ -456,7 +476,13 @@ class MT5TerminalLivenessWatchdog:
         try:
             if not path.exists() or not path.is_file():
                 return None
-            return dict(json.loads(path.read_text(encoding="utf-8")))
+            return dict(
+                read_json(
+                    path,
+                    deadline=time.time() + _JSON_READ_RETRY_SEC,
+                    poll_sec=_JSON_READ_POLL_SEC,
+                )
+            )
         except Exception:
             return None
 
@@ -521,6 +547,48 @@ class MT5TerminalLivenessWatchdog:
             or data.get("mt5_recovery_mode")
             or self._truthy(data.get("force_spawn_terminal"))
         )
+
+    def _snapshot_bridge_reason(self, snapshot: dict[str, Any] | None) -> str:
+        data = snapshot or {}
+        for key in ("bridge_reason", "reason", "bridge_error", "error"):
+            text = str(data.get(key) or "").strip().lower()
+            if text:
+                return text
+        terminal_info = data.get("terminal_info")
+        if isinstance(terminal_info, dict):
+            for key in ("bridge_reason", "reason", "bridge_error", "error"):
+                text = str(terminal_info.get(key) or "").strip().lower()
+                if text:
+                    return text
+        return ""
+
+    def _snapshot_bridge_unavailable_reason(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        bridge_available: bool | None,
+        slot_adapter_ready: bool | None,
+        bridge_reason: str,
+    ) -> str:
+        mode = str(snapshot.get("mode") or "").strip().lower()
+        unavailable = bridge_available is False or (mode == "ea_file_bridge" and slot_adapter_ready is False)
+        if not unavailable:
+            return ""
+
+        reason = str(bridge_reason or "").strip().lower()
+        if "heartbeat_stale" in reason:
+            return "ea_bridge_heartbeat_stale"
+        if "heartbeat_missing" in reason:
+            return "ea_bridge_heartbeat_missing"
+        if "heartbeat_read_failed" in reason:
+            return "ea_bridge_heartbeat_read_failed"
+        if "response_timeout" in reason:
+            return "ea_bridge_response_timeout"
+        if reason:
+            safe_reason = "".join(ch if ch.isalnum() else "_" for ch in reason).strip("_")
+            if safe_reason:
+                return f"ea_bridge_unavailable_{safe_reason}"[:96]
+        return "ea_bridge_unavailable"
 
     def _int_or_none(self, *values: Any) -> int | None:
         for value in values:

@@ -1643,11 +1643,14 @@ class RuntimeLauncher:
         self._validate_runtime_credentials_for_start(command)
         resource_policy = resolve_runner_resource_policy(record.runner_profile, self._env.max_slots)
         symbols = self._resolve_job_symbols(command)
-        bot_name = str(bot.bot_name or "").strip()
+        bot_code = str(getattr(bot, "bot_code", "") or bot.bot_name or "").strip()
+        bot_name = str(bot.bot_name or bot_code).strip()
+        bot_version = str(bot.bot_version or getattr(bot, "version", "") or "").strip()
         is_gsalgo_runtime = self._is_gsalgo_external_runtime(command)
         if not symbols and is_gsalgo_runtime:
             symbols = self._resolve_gsalgo_default_symbols(command)
-        if not symbols and bot_name in {"mt5_runner_canary", "mt5_canary_noop_bot"}:
+        bot_identifier = (bot_code or bot_name).strip()
+        if not symbols and bot_identifier in {"mt5_runner_canary", "mt5_canary_noop_bot"}:
             symbols = ["XAUUSD"]
         payload = {
             "cmd_id": command.command_id,
@@ -1670,16 +1673,29 @@ class RuntimeLauncher:
             "account_password_present": True,
             "symbol": symbols[0] if symbols else "",
             "symbols": symbols,
-            "strategy_id": bot_name,
-            "bot_code": bot_name,
+            "strategy_id": bot_code or bot_name,
+            "bot_id": str(getattr(bot, "bot_id", "") or bot_code or bot_name).strip(),
+            "bot_code": bot_code or bot_name,
             "bot_name": bot_name,
-            "bot_version": bot.bot_version,
+            "bot_version": bot_version,
             "runtime_language": bot.runtime_language.value,
             "entrypoint": bot.entrypoint,
             "config_path": bot.config_path,
             "profile_class": bot.profile_class.value,
+            "catalog_lane": getattr(bot, "catalog_lane", ""),
+            "bot_type": bot.bot_type,
+            "execution_owner": bot.execution_owner,
+            "windows_role": bot.windows_role,
+            "tradingview_webhook_owner": bot.tradingview_webhook_owner,
+            "requires_executor_slot": bot.requires_executor_slot,
             "strategy_tags": bot.strategy_tags,
             "resource_hints": bot.resource_hints,
+            "ea": getattr(bot, "ea", {}) or {},
+            "platform_contract": getattr(bot, "platform_contract", {}) or {},
+            "package_dir": getattr(bot, "package_dir", ""),
+            "catalog_root": getattr(bot, "catalog_root", ""),
+            "catalog_root_path": getattr(bot, "catalog_root_path", ""),
+            "manifest_source": getattr(bot, "manifest_source", ""),
             "runner_resource_policy": resource_policy.to_dict(),
             "risk_policy": command.risk_policy.model_dump(mode="json"),
             "payload": command.payload,

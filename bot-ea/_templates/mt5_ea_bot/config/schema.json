@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MT5 EA bot catalog config",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "bot_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "catalog_lane": {
+      "const": "bot_ea"
+    },
+    "execution_owner": {
+      "const": "windows_runner"
+    },
+    "windows_role": {
+      "const": "mt5_ea_runtime"
+    },
+    "requires_executor_slot": {
+      "const": true
+    },
+    "trading_enabled_on_catalog_scan": {
+      "const": false
+    },
+    "default_symbol": {
+      "type": "string"
+    },
+    "default_timeframe": {
+      "type": "string"
+    },
+    "input_defaults": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "bot_id",
+    "catalog_lane",
+    "execution_owner",
+    "windows_role",
+    "requires_executor_slot",
+    "trading_enabled_on_catalog_scan"
+  ]
+}

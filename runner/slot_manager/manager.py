@@ -36,6 +36,7 @@ from runner.schemas.events import EventType, RunnerEvent
 from runner.state_sync.service import StateSyncService
 from runner.monitoring.mt5_liveness import MT5LivenessReport, MT5LivenessState, MT5TerminalLivenessWatchdog
 from runner.services.mt5_recovery_coordinator import MT5RecoveryCoordinator
+from runner.services.slot_process_pair_guard import SlotProcessPairGuardian
 from runner.control_plane.bot_catalog import bot_identifier_excluded
 from runner.executor_lifecycle import ExecutorBindingStore
 
@@ -63,6 +64,13 @@ def _sticky_release_cutoff_ts(*, timezone_name: str, now_ts: float | None = None
     return local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
+def _float_or_zero(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except Exception:
+        return 0.0
+
+
 class SlotManager:
     def __init__(
         self,
@@ -79,6 +87,7 @@ class SlotManager:
         state_sync: StateSyncService | None = None,
         mt5_liveness: MT5TerminalLivenessWatchdog | None = None,
         mt5_recovery: MT5RecoveryCoordinator | None = None,
+        slot_process_guard: SlotProcessPairGuardian | None = None,
         backend_client=None,
     ) -> None:
         self._env = env
@@ -105,6 +114,11 @@ class SlotManager:
             backend_client=backend_client,
             log=self._log,
         )
+        self._slot_process_guard = slot_process_guard or SlotProcessPairGuardian(
+            self._process_manager,
+            log=self._log,
+        )
+        self._backend_client = backend_client
         self._lock = threading.RLock()
 
     def _publish_event(self, event: RunnerEvent) -> None:
@@ -299,6 +313,7 @@ class SlotManager:
         from runner.monitoring.log_metrics import LogMetricsCollector
 
         self._refresh_records_from_store()
+        self._refresh_login_slot_statuses_from_active_jobs()
         records = self.list_records()
         observed_at = time.time()
         recent_recovery_window_sec = max(60.0, float(getattr(self._env, "mt5_recovery_cooldown_sec", 15.0)) * 4.0)
@@ -420,6 +435,49 @@ class SlotManager:
             )
         )
 
+    def _enforce_slot_process_pair_guard(
+        self,
+        record: SlotRuntimeRecord,
+        report: MT5LivenessReport,
+        *,
+        now: float,
+    ) -> list[dict[str, Any]]:
+        if not bool(getattr(self._env, "slot_process_pair_guard_enabled", True)):
+            return []
+        actions = self._slot_process_guard.enforce(record, report)
+        if not actions:
+            return []
+        action_payloads = [action.to_dict() for action in actions]
+        record.metadata["slot_process_pair_guard_last_at"] = float(now)
+        record.metadata["slot_process_pair_guard_last_reason"] = report.reason
+        record.metadata["slot_process_pair_guard_last_actions"] = action_payloads
+        record.metadata["mt5_recovery_status"] = "pair_guarded"
+        record.metadata["last_mt5_recovery_reason"] = report.reason
+        if record.state != SlotState.BROKEN:
+            machine = self._machine(record)
+            machine.transition(
+                SlotState.BROKEN,
+                reason=report.reason or "slot_process_pair_guard",
+                failure_category=SlotFailureCategory.MT5,
+                metadata={
+                    "mt5_liveness": report.to_debug_dict(),
+                    "slot_process_pair_guard": action_payloads,
+                },
+            )
+        else:
+            self._state_store.save(record)
+        self._runtime_log(
+            record,
+            status="slot_process_pair_guarded",
+            reason=report.reason,
+            message="Slot process pair guard cleaned a worker/MT5 orphan condition",
+            payload={
+                "report": report.to_debug_dict(),
+                "actions": action_payloads,
+            },
+        )
+        return action_payloads
+
     def _publish_bot_start_failed(
         self,
         command: RunnerCommand,
@@ -532,6 +590,8 @@ class SlotManager:
             return None
         if not record.binding:
             return None
+        if self._stale_cleanup_blocked_by_recovery(record, now=now):
+            return None
 
         previous = {
             "account_id": record.binding.account_id,
@@ -569,6 +629,19 @@ class SlotManager:
         machine = self._machine(record)
         machine.transition(SlotState.READY, reason="execution_snapshot_stale_recovered")
         return record.clone()
+
+    @staticmethod
+    def _stale_cleanup_blocked_by_recovery(record: SlotRuntimeRecord, *, now: float) -> bool:
+        recovery_status = str(record.metadata.get("mt5_recovery_status") or "").strip().lower()
+        if recovery_status in {"recovering", "handoff_pending"}:
+            return True
+        if not bool(record.metadata.get("interactive_handoff_pending")):
+            return False
+        try:
+            deadline_at = float(record.metadata.get("interactive_handoff_deadline_at") or 0.0)
+        except Exception:
+            deadline_at = 0.0
+        return deadline_at <= 0.0 or now < deadline_at
 
     def _overlay_stop_active_job(
         self,
@@ -798,6 +871,8 @@ class SlotManager:
             SlotState.EXECUTOR_STOPPING,
             SlotState.EXECUTOR_BROKEN,
         }:
+            if self._backend_controlled_restart_allowed(record, account_id, command):
+                return ""
             return f"slot_not_available:{record.state.value}"
         if record.binding and record.account_id and record.account_id != account_id:
             return "slot_bound_to_other_account"
@@ -837,9 +912,75 @@ class SlotManager:
         for key in (
             "prepare_account_pending", "prepare_account_requested_at", "prepare_account_command_type",
             "prepare_account_worker_started_at", "login_reservation_id", "reservation_id",
-            "binding_id", "login_slot_ttl_sec", "degraded_at",
+            "binding_id", "login_slot_ttl_sec", "degraded_at", "login_slot_status",
+            "login_slot_claimable", "login_slot_ready_for_start", "login_slot_prepared_at",
+            "login_slot_verified_at", "login_slot_expires_at", "login_slot_active_job_state",
+            "prepared_at", "prepared_expires_at",
         ):
             record.metadata.pop(key, None)
+
+    def _refresh_login_slot_status_from_active_job(self, record: SlotRuntimeRecord, *, now: float | None = None) -> bool:
+        if not self._is_login_slot_record(record) or not record.binding:
+            return False
+        load_active_job = getattr(self._runtime_launcher, "load_active_job", None)
+        if not callable(load_active_job):
+            return False
+        try:
+            active_job = dict(load_active_job(record.account_id) or {})
+        except Exception:
+            return False
+        if not active_job:
+            return False
+        active_slot_id = slot_storage_id(active_job.get("slot_id"))
+        if active_slot_id and active_slot_id != record.slot_id:
+            return False
+        cmd_type = str(
+            active_job.get("cmd_type")
+            or active_job.get("requested_cmd_type")
+            or active_job.get("_incoming_cmd_type")
+            or ""
+        ).strip().lower()
+        if cmd_type not in {"prepare_account", "reserve_or_login_slot"}:
+            return False
+        runtime_state = str(active_job.get("runtime_state") or "").strip().lower()
+        prepared_at = _float_or_zero(active_job.get("prepared_at"))
+        prepared_expires_at = _float_or_zero(active_job.get("prepared_expires_at"))
+        is_prepared = runtime_state in {"prepared_waiting", "starting_from_prepared"} or prepared_at > 0.0 or prepared_expires_at > 0.0
+        changed = False
+
+        def set_if_changed(key: str, value: Any) -> None:
+            nonlocal changed
+            if record.metadata.get(key) != value:
+                record.metadata[key] = value
+                changed = True
+
+        if runtime_state:
+            set_if_changed("login_slot_active_job_state", runtime_state)
+        if is_prepared:
+            observed_at = float(now if now is not None else time.time())
+            set_if_changed("login_slot_status", "prepared")
+            set_if_changed("login_slot_claimable", True)
+            set_if_changed("login_slot_ready_for_start", True)
+            if _float_or_zero(record.metadata.get("login_slot_verified_at")) <= 0.0:
+                set_if_changed("login_slot_verified_at", observed_at)
+            if prepared_at > 0.0:
+                set_if_changed("login_slot_prepared_at", prepared_at)
+                set_if_changed("prepared_at", prepared_at)
+            if prepared_expires_at > 0.0:
+                set_if_changed("login_slot_expires_at", prepared_expires_at)
+                set_if_changed("prepared_expires_at", prepared_expires_at)
+        elif not record.metadata.get("login_slot_claimable"):
+            set_if_changed("login_slot_status", "preparing" if record.worker_pid else "reserved")
+        if changed:
+            record.updated_at = float(now if now is not None else time.time())
+        return changed
+
+    def _refresh_login_slot_statuses_from_active_jobs(self) -> None:
+        observed_at = time.time()
+        with self._lock:
+            for record in self._candidate_slots():
+                if self._refresh_login_slot_status_from_active_job(record, now=observed_at):
+                    self._state_store.save(record)
 
     def _release_login_slot_record(self, record: SlotRuntimeRecord, *, reason: str, cleanup_runtime: bool = False) -> None:
         if cleanup_runtime:
@@ -863,6 +1004,145 @@ class SlotManager:
         else:
             record.last_reason = reason
             self._state_store.save(record)
+
+    @staticmethod
+    def _backend_controlled_restart_allowed(
+        record: SlotRuntimeRecord,
+        account_id: str,
+        command: RunnerCommand | None,
+    ) -> bool:
+        if command is None or command.command_type != CommandType.START_BOT:
+            return False
+        if record.state != SlotState.BROKEN:
+            return False
+        if str(record.metadata.get("mt5_recovery_status") or "").strip().lower() != "backend_controlled":
+            return False
+        requested_slot_id = slot_storage_id(command.slot_id) if command.slot_id else ""
+        if not requested_slot_id or requested_slot_id != record.slot_id:
+            return False
+        requested_account_id = str(account_id or command.account_id or "").strip()
+        known_account_ids = {
+            str(record.account_id or "").strip(),
+            str(record.sticky_account_id or "").strip(),
+            str(record.metadata.get("execution_snapshot_stale_recovered_account_id") or "").strip(),
+        }
+        known_account_ids.discard("")
+        if known_account_ids and requested_account_id not in known_account_ids:
+            return False
+        return bool(requested_account_id)
+
+    def _prepare_backend_controlled_broken_slot_for_start(
+        self,
+        record: SlotRuntimeRecord,
+        command: RunnerCommand,
+    ) -> None:
+        if not self._backend_controlled_restart_allowed(record, command.account_id, command):
+            return
+        previous = {
+            "state": record.state.value,
+            "account_id": record.account_id,
+            "deployment_id": record.deployment_id,
+            "worker_pid": record.worker_pid,
+            "terminal_path": record.terminal_path,
+            "mt5_recovery_status": record.metadata.get("mt5_recovery_status"),
+            "mt5_recovery_backend_required_at": record.metadata.get("mt5_recovery_backend_required_at"),
+        }
+        self._runtime_log(
+            record,
+            status="mt5_recovery_backend_start_claimed",
+            reason="backend_start_bot_for_backend_controlled_slot",
+            message="Backend START_BOT claimed a backend-controlled broken MT5 slot.",
+            payload={"previous": previous, "command_deployment_id": command.deployment_id},
+        )
+        if self._state_sync is not None:
+            self._state_sync.unwatch_slot(record.slot_id)
+        self._risk_guards.pop(record.slot_id, None)
+        self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
+        record.clear_binding(keep_sticky=True)
+        record.worker_pid = None
+        record.terminal_path = ""
+        record.metadata["mt5_recovery_status"] = "backend_start_claimed"
+        record.metadata["mt5_recovery_backend_start_claimed_at"] = time.time()
+        record.metadata["mt5_recovery_backend_start_claimed_deployment_id"] = command.deployment_id
+        record.metadata["last_mt5_recovery_error"] = ""
+        machine = self._machine(record)
+        machine.transition(
+            SlotState.REBUILDING,
+            reason="backend_controlled_start_requested",
+            error="",
+            failure_category="",
+        )
+        machine = self._machine(record)
+        machine.transition(
+            SlotState.READY,
+            reason="backend_controlled_start_ready",
+            error="",
+            failure_category="",
+        )
+
+    def _release_backend_controlled_broken_bindings_for_start(
+        self,
+        command: RunnerCommand,
+        *,
+        keep_slot_id: str = "",
+    ) -> None:
+        keep_slot_id = slot_storage_id(keep_slot_id) if keep_slot_id else ""
+        account_id = str(command.account_id or "").strip()
+        deployment_id = str(command.deployment_id or "").strip()
+        if not account_id or not deployment_id:
+            return
+        for candidate in self._candidate_slots():
+            if keep_slot_id and candidate.slot_id == keep_slot_id:
+                continue
+            if candidate.state != SlotState.BROKEN:
+                continue
+            if str(candidate.metadata.get("mt5_recovery_status") or "").strip().lower() != "backend_controlled":
+                continue
+            if str(candidate.account_id or "").strip() != account_id:
+                continue
+            if str(candidate.deployment_id or "").strip() != deployment_id:
+                continue
+            previous = {
+                "slot_id": candidate.slot_id,
+                "state": candidate.state.value,
+                "account_id": candidate.account_id,
+                "deployment_id": candidate.deployment_id,
+                "worker_pid": candidate.worker_pid,
+                "terminal_path": candidate.terminal_path,
+                "mt5_recovery_status": candidate.metadata.get("mt5_recovery_status"),
+            }
+            self._runtime_log(
+                candidate,
+                status="mt5_recovery_backend_old_slot_released",
+                reason="backend_start_bot_for_new_slot",
+                message="Backend START_BOT selected another slot; releasing old backend-controlled broken slot.",
+                payload={"previous": previous, "command_slot_id": command.slot_id},
+            )
+            if self._state_sync is not None:
+                self._state_sync.unwatch_slot(candidate.slot_id)
+            self._risk_guards.pop(candidate.slot_id, None)
+            self._runtime_launcher.cleanup_slot(candidate, clear_runtime_snapshot=True)
+            candidate.clear_binding(keep_sticky=True)
+            candidate.worker_pid = None
+            candidate.terminal_path = ""
+            candidate.metadata["mt5_recovery_status"] = "backend_old_slot_released"
+            candidate.metadata["mt5_recovery_backend_old_slot_released_at"] = time.time()
+            candidate.metadata["mt5_recovery_backend_old_slot_released_for_slot"] = slot_contract_id(command.slot_id)
+            candidate.metadata["last_mt5_recovery_error"] = ""
+            machine = self._machine(candidate)
+            machine.transition(
+                SlotState.REBUILDING,
+                reason="backend_controlled_old_slot_release",
+                error="",
+                failure_category="",
+            )
+            machine = self._machine(candidate)
+            machine.transition(
+                SlotState.READY,
+                reason="backend_controlled_old_slot_released",
+                error="",
+                failure_category="",
+            )
 
     def _start_unavailable_reason(self, record: SlotRuntimeRecord, account_id: str) -> str:
         if record.state in {SlotState.BROKEN, SlotState.REBUILDING, SlotState.PREPARING, SlotState.VERIFYING, SlotState.ACTIVE, SlotState.STOPPING, SlotState.DEGRADED, SlotState.EXECUTOR_PREPARING, SlotState.EXECUTOR_READY, SlotState.LISTENING, SlotState.EXECUTOR_STOPPING, SlotState.EXECUTOR_BROKEN}:
@@ -1750,6 +2030,7 @@ class SlotManager:
                     "prepare_account_pending": True,
                     "prepare_account_requested_at": time.time(),
                     "prepare_account_command_type": command.command_type.value,
+                    "login_slot_status": "reserved",
                     "login_reservation_id": login_reservation_id,
                     "reservation_id": login_reservation_id,
                     "binding_id": str(command_payload.get("binding_id") or ""),
@@ -1823,6 +2104,9 @@ class SlotManager:
                 record.worker_pid = launch.worker_pid
             if launch.adapter_pid:
                 record.metadata["adapter_pid"] = launch.adapter_pid
+            if launch.worker_pid:
+                record.metadata["prepare_account_worker_started_at"] = time.time()
+                record.metadata["login_slot_status"] = "preparing"
             self._state_store.save(record)
             return SlotCommandResult(record=record.clone(), message="account_login_prepare_pending")
 
@@ -1889,6 +2173,9 @@ class SlotManager:
                     raise RuntimeError(reason)
 
             record = reuse_record or self._select_slot(command)
+            self._release_backend_controlled_broken_bindings_for_start(command, keep_slot_id=record.slot_id)
+            if record.state == SlotState.BROKEN:
+                self._prepare_backend_controlled_broken_slot_for_start(record, command)
             previous_record = record.clone()
             if reuse_record is not None:
                 reuse_payload = dict(command.payload or {})
@@ -2284,6 +2571,7 @@ class SlotManager:
                         record.metadata["adapter_pid"] = launch.adapter_pid
                     if expected_state == SlotState.PREPARING and bool(record.metadata.get("prepare_account_pending")):
                         record.metadata["prepare_account_worker_started_at"] = time.time()
+                        record.metadata["login_slot_status"] = "preparing"
                         self._clear_interactive_handoff_metadata(record)
                         self._state_store.save(record)
                         resumed.append(record.clone())
@@ -2604,6 +2892,7 @@ class SlotManager:
                     enriched_request[key] = raw_request[key]
         enriched_request.setdefault("trace_id", command.trace_id)
         enriched_request.setdefault("command_id", command.command_id)
+        enriched_request.setdefault("command_type", command.command_type.value)
         enriched_request.setdefault("account_id", command.account_id)
         enriched_request.setdefault("deployment_id", command.deployment_id)
         enriched_request.setdefault("slot_id", record.slot_id)
@@ -2644,6 +2933,12 @@ class SlotManager:
         elif command.command_type == CommandType.CLOSE_ORDER:
             result = self._execution_adapter.close_order(session, enriched_request)
             event_type = EventType.ORDER_FILLED if result.accepted else EventType.ORDER_REJECTED
+        elif command.command_type == CommandType.CANCEL_ORDER:
+            result = self._execution_adapter.cancel_order(session, enriched_request)
+            event_type = EventType.ORDER_SENT if result.accepted else EventType.ORDER_REJECTED
+        elif command.command_type in {CommandType.CANCEL_ALL_PENDING_BY_MAGIC, CommandType.CANCEL_PENDING_BY_SYMBOL_ACCOUNT}:
+            result = self._execution_adapter.cancel_pending_orders(session, enriched_request)
+            event_type = EventType.ORDER_SENT if result.accepted else EventType.ORDER_REJECTED
         else:
             if self._state_sync is not None:
                 result = self._state_sync.sync_once(
@@ -2706,12 +3001,14 @@ class SlotManager:
                 if len(terminal_pids) > 1:
                     reason = "duplicate_slot_terminal"
                     record.metadata["duplicate_terminal_pids"] = terminal_pids
-                elif worker_alive and adapter_pid and not adapter_alive:
-                    reason = "adapter_missing"
-                elif worker_alive and (not adapter_pid or adapter_alive):
-                    continue
                 else:
-                    reason = "worker_missing"
+                    record.metadata.pop("duplicate_terminal_pids", None)
+                    if worker_alive and adapter_pid and not adapter_alive:
+                        reason = "adapter_missing"
+                    elif worker_alive and (not adapter_pid or adapter_alive):
+                        continue
+                    else:
+                        reason = "worker_missing"
                 if reason == "worker_missing" and self._is_login_slot_record(record):
                     self._release_login_slot_record(
                         record,
@@ -2761,8 +3058,7 @@ class SlotManager:
         return rebuilt
 
     def recover_mt5_failures(self) -> list[SlotRuntimeRecord]:
-        if not bool(getattr(self._env, "mt5_auto_recovery_enabled", True)):
-            return []
+        auto_recovery_enabled = bool(getattr(self._env, "mt5_auto_recovery_enabled", True))
         recovered: list[SlotRuntimeRecord] = []
         now = time.time()
         max_recovery_attempts = max(1, int(getattr(self._env, "mt5_recovery_max_attempts", 3) or 3))
@@ -2770,7 +3066,14 @@ class SlotManager:
             for record in self._candidate_slots():
                 if not record.binding:
                     continue
-                if record.state not in {SlotState.PREPARING, SlotState.READY, SlotState.ACTIVE, SlotState.DEGRADED, SlotState.BROKEN}:
+                if record.state not in {
+                    SlotState.PREPARING,
+                    SlotState.READY,
+                    SlotState.ACTIVE,
+                    SlotState.DEGRADED,
+                    SlotState.BROKEN,
+                    SlotState.REBUILDING,
+                }:
                     continue
                 if record.failure_category == SlotFailureCategory.COMMAND and record.state in {
                     SlotState.PREPARING,
@@ -2789,15 +3092,30 @@ class SlotManager:
                 report = self._mt5_liveness.inspect_record(record)
                 record.metadata["mt5_liveness"] = report.to_debug_dict()
                 self._state_store.save(record)
+                self._enforce_slot_process_pair_guard(record, report, now=now)
 
                 stale_recovered = self._recover_stale_inactive_execution_record(record, report, now=now)
                 if stale_recovered is not None:
                     recovered.append(stale_recovered)
                     continue
 
+                stopped_reason = self._backend_desired_state_not_running_reason(record) if (
+                    record.state in {SlotState.BROKEN, SlotState.REBUILDING, SlotState.DEGRADED}
+                    and report.state == MT5LivenessState.BROKEN
+                ) else ""
+                if stopped_reason and self._release_stopped_recovery_slot(
+                    record,
+                    result=None,
+                    report=report,
+                    reason=stopped_reason,
+                ):
+                    recovered.append(record.clone())
+                    continue
+
                 if report.state == MT5LivenessState.HEALTHY:
                     record.metadata["mt5_recovery_status"] = "healthy"
                     record.metadata["mt5_recovery_attempts"] = 0
+                    record.metadata["mt5_recovery_retry_after"] = 0.0
                     record.metadata["mt5_last_healthy_at"] = now
                     record.metadata["last_mt5_recovery_error"] = ""
                     if report.worker_pid:
@@ -2831,6 +3149,10 @@ class SlotManager:
                             failure_category=SlotFailureCategory.MT5,
                             metadata={"mt5_liveness": report.to_debug_dict()},
                         )
+                    continue
+
+                if not auto_recovery_enabled:
+                    self._defer_mt5_recovery_to_backend(record, report, now=now)
                     continue
 
                 retry_after = float(record.metadata.get("mt5_recovery_retry_after") or 0.0)
@@ -2909,6 +3231,9 @@ class SlotManager:
                     )
                     continue
                 if not result.recovered:
+                    if self._release_stopped_recovery_slot(record, result=result, report=report):
+                        recovered.append(record.clone())
+                        continue
                     record.metadata["mt5_recovery_status"] = "failed"
                     record.metadata["mt5_recovery_last_failed_at"] = time.time()
                     record.metadata["last_mt5_recovery_error"] = result.error or result.reason
@@ -2927,12 +3252,150 @@ class SlotManager:
                     record.metadata["adapter_pid"] = result.adapter_pid
                 machine = self._machine(record)
                 machine.transition(SlotState.REBUILDING, reason="mt5_auto_recovery_started")
-                recovered.append(
-                    self._activate_recovered_slot(
-                        record=record,
-                        launch=result,
-                        reason=report.reason,
-                        plan_payload={"report": report.to_debug_dict(), "plan": result.plan.to_dict()},
+                try:
+                    recovered.append(
+                        self._activate_recovered_slot(
+                            record=record,
+                            launch=result,
+                            reason=report.reason,
+                            plan_payload={"report": report.to_debug_dict(), "plan": result.plan.to_dict()},
+                        )
                     )
-                )
+                except Exception as exc:
+                    record.metadata["mt5_recovery_status"] = "failed"
+                    record.metadata["mt5_recovery_last_failed_at"] = time.time()
+                    record.metadata["last_mt5_recovery_error"] = str(exc) or "recovery_activation_failed"
+                    record.metadata["last_mt5_recovery_reason"] = report.reason
+                    machine = self._machine(record)
+                    if record.state != SlotState.BROKEN:
+                        machine.transition(
+                            SlotState.BROKEN,
+                            reason="mt5_auto_recovery_activation_failed",
+                            error=str(exc),
+                            failure_category=SlotFailureCategory.MT5,
+                            metadata={"mt5_liveness": report.to_debug_dict()},
+                        )
+                    else:
+                        self._state_store.save(record)
+                    self._runtime_log(
+                        record=record,
+                        status="mt5_recovery_activation_failed",
+                        reason=report.reason,
+                        message="MT5 auto recovery started but the recovered runtime did not become healthy",
+                        payload={"report": report.to_debug_dict(), "plan": result.plan.to_dict(), "error": str(exc)},
+                    )
+                    continue
         return recovered
+
+    def _defer_mt5_recovery_to_backend(
+        self,
+        record: SlotRuntimeRecord,
+        report: MT5LivenessReport,
+        *,
+        now: float,
+    ) -> None:
+        report_payload = report.to_debug_dict()
+        if self._state_sync is not None:
+            self._state_sync.unwatch_slot(record.slot_id)
+
+        previous_signature = str(record.metadata.get("mt5_recovery_backend_deferred_signature") or "")
+        signature = f"{record.state.value if hasattr(record.state, 'value') else record.state}:{report.reason}:{report.recycle.scope}"
+        should_log = previous_signature != signature
+
+        record.metadata["mt5_recovery_status"] = "backend_controlled"
+        record.metadata["mt5_recovery_backend_required_at"] = now
+        record.metadata["mt5_recovery_backend_required_reason"] = report.reason
+        record.metadata["mt5_recovery_backend_deferred_signature"] = signature
+        record.metadata["mt5_recovery_retry_after"] = 0.0
+        record.metadata["last_mt5_recovery_reason"] = report.reason
+        record.metadata["last_mt5_recovery_error"] = "auto_recovery_disabled"
+
+        if record.state != SlotState.BROKEN:
+            machine = self._machine(record)
+            machine.transition(
+                SlotState.BROKEN,
+                reason=report.reason,
+                failure_category=SlotFailureCategory.MT5,
+                metadata={"mt5_liveness": report_payload},
+            )
+            should_log = True
+        else:
+            record.metadata["mt5_liveness"] = report_payload
+            self._state_store.save(record)
+
+        if should_log:
+            self._runtime_log(
+                record,
+                status="mt5_recovery_deferred_to_backend",
+                reason=report.reason,
+                message="MT5 liveness failure detected; backend must issue a restart command.",
+                payload={
+                    "auto_recovery_enabled": False,
+                    "backend_restart_required": True,
+                    "report": report_payload,
+                },
+            )
+
+    def _release_stopped_recovery_slot(
+        self,
+        record: SlotRuntimeRecord,
+        *,
+        result,
+        report: MT5LivenessReport,
+        reason: str = "",
+    ) -> bool:
+        reason = str(reason or getattr(result, "reason", "") or "").strip()
+        if not reason.startswith("backend_desired_state_not_running:"):
+            return False
+        payload = {"report": report.to_debug_dict()}
+        plan = getattr(result, "plan", None)
+        if plan is not None:
+            payload["plan"] = plan.to_dict()
+        self._runtime_log(
+            record,
+            status="mt5_recovery_stopped_by_backend_desired_state",
+            reason=reason,
+            message="MT5 recovery stopped because backend desired state is no longer running",
+            payload=payload,
+        )
+        if self._state_sync is not None:
+            self._state_sync.unwatch_slot(record.slot_id)
+        self._risk_guards.pop(record.slot_id, None)
+        self._runtime_launcher.cleanup_slot(record, clear_runtime_snapshot=True)
+        machine = self._machine(record)
+        if record.state != SlotState.REBUILDING:
+            machine.transition(
+                SlotState.REBUILDING,
+                reason="mt5_recovery_stopped_by_backend_desired_state",
+                metadata={"mt5_liveness": report.to_debug_dict()},
+            )
+        record.clear_binding(keep_sticky=True)
+        record.metadata["mt5_recovery_status"] = "stopped_by_backend"
+        record.metadata["mt5_recovery_stopped_reason"] = reason
+        record.metadata["mt5_recovery_stopped_at"] = time.time()
+        machine = self._machine(record)
+        machine.transition(SlotState.READY, reason="mt5_recovery_stopped_by_backend_desired_state")
+        return True
+
+    def _backend_desired_state_not_running_reason(self, record: SlotRuntimeRecord) -> str:
+        client = self._backend_client
+        if client is None or not bool(getattr(client, "enabled", False)):
+            return ""
+        deployment_id = str(record.deployment_id or "").strip()
+        if not deployment_id:
+            return ""
+        try:
+            package = client.fetch_deployment_package(deployment_id)
+        except Exception:
+            return ""
+        if isinstance(package.get("data"), dict):
+            package = {**package["data"], **package}
+        deployment = dict(package.get("deployment") or {})
+        states = [
+            str(deployment.get(key) or package.get(key) or "").strip().lower()
+            for key in ("desired_state", "state", "status", "runtime_status")
+        ]
+        if "running" in states:
+            return ""
+        observed = ",".join(state for state in states if state) or "missing"
+        return f"backend_desired_state_not_running:{observed}"
